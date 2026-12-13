@@ -1,0 +1,129 @@
+name: Bug or crash
+description: Something broke, crashed, looks wrong or runs badly.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Reports with **logs and specs** get fixed far faster; without them we usually can't do anything.
+
+        **Before you post:** update to the latest VODKA (launcher sidebar → Check updates) and open **PC Setup** in the launcher; it fixes the most common causes of crashes (pagefile, NVIDIA profile, GPU choice).
+
+        VODKA is **NVIDIA only**. On AMD, please use [LarpCity's AMD build](https://github.com/larpcity/larp/releases).
+
+  - type: input
+    id: version
+    attributes:
+      label: VODKA version
+      description: Shown at the bottom of the launcher sidebar.
+      placeholder: v0.4.13
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and VRAM
+      placeholder: RTX 3070 8 GB
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: NVIDIA driver version
+      description: Shown in PC Setup, or NVIDIA App → Drivers.
+      placeholder: "621.47"
+    validations:
+      required: true
+
+  - type: input
+    id: cpu-ram
+    attributes:
+      label: CPU and RAM
+      placeholder: Ryzen 7 5800X, 32 GB
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: console
+    attributes:
+      label: Console profile
+      options:
+        - Series S
+        - Series X
+    validations:
+      required: true
+
+  - type: input
+    id: settings
+    attributes:
+      label: Resolution, upscaler and frame generation
+      placeholder: 1920x1080, DLSS Quality, Frame Gen off
+    validations:
+      required: true
+
+  - type: dropdown
+    id: when
+    attributes:
+      label: When does it happen?
+      options:
+        - Preparing shaders
+        - Starting the game / loading screen
+        - In game (gameplay)
+        - In a cutscene
+        - In the launcher
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you expected, what happened instead, and the exact error message (e.g. "Play ended with exit code ... (0x...)"). Screenshots or short videos help.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      placeholder: |
+        1. Load a save in chapter 2
+        2. Drive to the bar
+        3. Crash after ~10 minutes
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (required)
+      description: |
+        **Drag and drop the files into this box** (zip them if GitHub refuses a file):
+        - `launcher.log`: launcher → **Console → Open Logs Folder**
+        - `crashes.log` (if it crashed): `<your data folder>\7952987A\crashes.log` (data folder is in Settings → Game & Paths)
+      placeholder: Drop launcher.log and crashes.log here
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I'm on the latest VODKA version.
+          required: true
+        - label: I opened PC Setup and applied the recommended fixes (or say below why not).
+          required: false
+        - label: I use an NVIDIA graphics card.
+          required: true
