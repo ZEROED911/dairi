@@ -518,8 +518,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_OWNED", owned.join(","));
     }
 
+    let rt_val = if launch.rt == "off" { "off" } else { "hardware" };
     child
-        .env("LARP_RT", "hardware")
+        .env("LARP_RT", rt_val)
+        .env("DAIRI_RT", rt_val)
         .env(
             "LARP_SUBRENDER_WORKERS",
             launch.subrender_workers.to_string(),
@@ -612,6 +614,16 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.arg("-skipToIIS");
     }
     Ok(child)
+}
+
+/// Applies single-run recovery overrides for **Launch Safe Mode** without
+/// mutating saved launcher config or deleting anything in `mods\`.
+pub(crate) fn apply_safe_mode_overrides(child: &mut Command) {
+    child
+        .env("DAIRI_NO_MODS", "1")
+        .env("LARP_NO_MODS", "1")
+        .env("DAIRI_SUBMIT_AHEAD", "0")
+        .env("LARP_SUBMIT_AHEAD", "0");
 }
 
 fn progress(text: &str) -> Option<(u64, u64)> {
@@ -722,13 +734,17 @@ impl Runner {
         config: Config,
         kind: Kind,
         changes: Values,
+        safe_mode: bool,
     ) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        let first = prepare_command(&config, &root, kind)?;
-        if kind == Kind::Play {
+        let mut first = prepare_command(&config, &root, kind)?;
+        if safe_mode && kind == Kind::Play {
+            apply_safe_mode_overrides(&mut first);
+        }
+        if kind == Kind::Play && !safe_mode {
             settings::save(&config.paths.data_dir, &changes)?;
         }
         let logs = base.join("logs");
@@ -761,10 +777,16 @@ impl Runner {
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
             output.note(format!(
-                "{} • {}",
+                "{}{} • {}",
                 kind.label(),
+                if safe_mode && kind == Kind::Play { " (Safe Mode)" } else { "" },
                 config.paths.larp_exe.display()
             ));
+            if safe_mode && kind == Kind::Play {
+                output.note(
+                    "Safe Mode active: DAIRI_NO_MODS=1, DAIRI_SUBMIT_AHEAD=0 (your mods folder and saved settings are untouched).",
+                );
+            }
             let result = runner.run(first, &config, &root, &mut output);
             if kind == Kind::Play && config.launch.auto_minimize {
                 if let Some(window) = output.app.get_webview_window("main") {
@@ -1077,6 +1099,75 @@ fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
     Some((module, u64::from_str_radix(offset, 16).ok()?))
 }
 
+/// Scans the exception header and every stack frame (`#0`, `#5 dxgi.dll+0x...`)
+/// for an external proxy DLL (`dxgi.dll`, `version.dll`, `dinput8.dll`, `winmm.dll`,
+/// `d3d12.dll`) or a loaded `mods\` `.dll`/`.asi` module. Returns `(module_name, is_proxy_dll)`.
+fn detect_proxy_or_mod_stack_module(crash_tail: &str, log_tail: &str) -> Option<(String, bool)> {
+    const PROXY_DLLS: &[&str] = &["dxgi.dll", "version.dll", "dinput8.dll", "winmm.dll", "d3d12.dll"];
+    let mut loaded_mods: Vec<String> = Vec::new();
+    for line in log_tail.lines().chain(crash_tail.lines()) {
+        let lower = line.to_ascii_lowercase();
+        for sep in ["mods\\", "mods/"] {
+            let mut rest = lower.as_str();
+            while let Some(idx) = rest.find(sep) {
+                let tail = &rest[idx + sep.len()..];
+                let name: String = tail
+                    .chars()
+                    .take_while(|c| {
+                        !matches!(c, '\\' | '/' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ')' | ']' | ',' | ';')
+                    })
+                    .collect();
+                if (name.ends_with(".dll") || name.ends_with(".asi")) && !loaded_mods.contains(&name) {
+                    loaded_mods.push(name);
+                }
+                rest = tail;
+            }
+        }
+    }
+    let mut first_proxy: Option<String> = None;
+    let mut first_mod: Option<String> = None;
+    for line in crash_tail.lines().chain(log_tail.lines()) {
+        let trimmed = line.trim();
+        let is_stack_or_fault = trimmed.starts_with('#')
+            || trimmed.to_ascii_lowercase().contains("unhandled exception ");
+        if !is_stack_or_fault {
+            continue;
+        }
+        for raw_token in trimmed.split_whitespace() {
+            let token = raw_token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | ':'));
+            let Some((module_raw, offset)) = token.rsplit_once("+0x") else {
+                continue;
+            };
+            if offset.is_empty() || !offset.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let module = module_raw
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(module_raw)
+                .trim();
+            let lower = module.to_ascii_lowercase();
+            if lower.is_empty() || lower.starts_with("larp-image-") || lower == "d3d12core.dll" {
+                continue;
+            }
+            if lower.contains("nighthawk")
+                || lower.ends_with(".asi")
+                || loaded_mods.iter().any(|m| m == &lower)
+            {
+                if first_mod.is_none() {
+                    first_mod = Some(module.to_owned());
+                }
+            } else if PROXY_DLLS.contains(&lower.as_str()) && first_proxy.is_none() {
+                first_proxy = Some(module.to_owned());
+            }
+        }
+    }
+    if let Some(m) = first_mod {
+        return Some((m, false));
+    }
+    first_proxy.map(|p| (p, true))
+}
+
 fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: &str) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
@@ -1129,7 +1220,17 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
             "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
         }
         0xC000_0005 => {
-            if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
+            if let Some((culprit, is_proxy)) = detect_proxy_or_mod_stack_module(crash_tail, "") {
+                if is_proxy && culprit.eq_ignore_ascii_case("dxgi.dll") {
+                    format!(
+                        "External Mod / Proxy DLL Crash (0xC0000005 in {culprit}): An external dxgi.dll proxy mod collided with D3D12/Streamline. Rename/switch dxgi.dll to version.dll or remove the conflicting mod, or use Launch Safe Mode."
+                    )
+                } else {
+                    format!(
+                        "External Mod / Proxy DLL Crash (0xC0000005 in {culprit}): Disable or update {culprit} in the Mods tab, or use Launch Safe Mode to confirm."
+                    )
+                }
+            } else if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
             } else if module == "amdxc64.dll" {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
@@ -1138,7 +1239,7 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
             } else if game_offset.is_some() {
                 "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
             } else {
-                "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
+                "Crash (0xC0000005 access violation): Ensure Windows pagefile is System Managed, test Launch Safe Mode if you use mods, and check crashes.log in Open Logs Folder.".into()
             }
         }
         0xC000_0409 => {
@@ -1323,9 +1424,8 @@ pub(crate) fn analyze_crash_doctor(
         _ => "unknown".into(),
     };
     let combined = format!("{diag_summary}\n{crash_tail}\n{log_tail}").to_ascii_lowercase();
-    let mod_fault = fault_site(&combined, hex.unwrap_or(0))
-        .is_some_and(|(m, _)| m.contains("nighthawk") || m.ends_with(".asi"));
-    let (category, title, suggestion) = if matches!(hex, Some(0x887A_0005..=0x887A_0007))
+    let proxy_or_mod = detect_proxy_or_mod_stack_module(crash_tail, log_tail);
+    let (category, title, suggestion): (String, String, String) = if matches!(hex, Some(0x887A_0005..=0x887A_0007))
         || combined.contains("dred")
         || combined.contains("aftermath")
         || combined.contains("host gpu failure")
@@ -1333,9 +1433,9 @@ pub(crate) fn analyze_crash_doctor(
         || combined.contains("dxgi_error_device_hung")
     {
         (
-            "GPU TDR",
-            "GPU Timeout / Device Removed",
-            "Apply NVIDIA Shader Profile in Settings -> Game & Paths, update GPU drivers, lower VRAM preset if on 6-8 GB cards, and disable conflicting overlays (RivaTuner/Afterburner).",
+            "GPU TDR".into(),
+            "GPU Timeout / Device Removed".into(),
+            "Apply NVIDIA Shader Profile in Settings -> Game & Paths, update GPU drivers, lower VRAM preset if on 6-8 GB cards, and disable conflicting overlays (RivaTuner/Afterburner).".into(),
         )
     } else if combined.contains("os error 1455")
         || combined.contains("paging file is too small")
@@ -1346,21 +1446,34 @@ pub(crate) fn analyze_crash_doctor(
         || combined.contains("8007000e")
     {
         (
-            "VRAM Pressure",
-            "Memory or Pagefile Exhausted",
-            "Set Windows pagefile to System Managed (20+ GB free on OS drive), close browsers/heavy apps, and select the matching VRAM preset on the Play tab.",
+            "VRAM Pressure".into(),
+            "Memory or Pagefile Exhausted".into(),
+            "Set Windows pagefile to System Managed (20+ GB free on OS drive), close browsers/heavy apps, and select the matching VRAM preset on the Play tab.".into(),
         )
-    } else if mod_fault
-        || combined.contains("mods\\")
-        || combined.contains("mods/")
-        || combined.contains("nighthawk.dll")
-        || combined.contains("mod load")
-        || combined.contains(".asi+")
-    {
+    } else if let Some((culprit, is_proxy)) = proxy_or_mod {
+        let advice = if is_proxy && culprit.eq_ignore_ascii_case("dxgi.dll") {
+            format!(
+                "External proxy DLL '{culprit}' appeared in the crash stack. Switch your proxy loader from dxgi.dll to version.dll (or remove dxgi.dll beside dairi.exe), check the Mods tab, or click Launch Safe Mode."
+            )
+        } else if is_proxy {
+            format!(
+                "External proxy DLL '{culprit}' appeared in the crash stack. Remove or update '{culprit}' beside dairi.exe, disable conflicting mods in the Mods tab, or click Launch Safe Mode."
+            )
+        } else {
+            format!(
+                "Mod module '{culprit}' appeared in the crash stack. Open the Mods tab to temporarily disable '{culprit}', or click Launch Safe Mode to verify stock stability."
+            )
+        };
         (
-            "Mod Crash",
-            "Mod Compatibility Fault Detected",
-            "Open the Mods tab to temporarily disable recently added .dll/.asi mods and verify whether the crash clears.",
+            "External Mod / Proxy DLL Crash".into(),
+            format!("External Mod / Proxy DLL Fault ({culprit})"),
+            advice,
+        )
+    } else if combined.contains("mod load") || combined.contains(".asi+") {
+        (
+            "External Mod / Proxy DLL Crash".into(),
+            "External Mod Compatibility Fault Detected".into(),
+            "Open the Mods tab to temporarily disable recently added .dll/.asi mods, or click Launch Safe Mode to verify.".into(),
         )
     } else if hex == Some(0xC000_0135)
         || combined.contains("d3d12 xdxr error")
@@ -1371,9 +1484,9 @@ pub(crate) fn analyze_crash_doctor(
         || combined.contains("dll not found")
     {
         (
-            "Missing Runtime",
-            "Required Runtime or DLL Missing",
-            "Open the Runtimes tab to verify Direct3D 12 Agility SDK, SDL3, and DLSS/Streamline files, and ensure the full dairi-win64.zip archive was extracted.",
+            "Missing Runtime".into(),
+            "Required Runtime or DLL Missing".into(),
+            "Open the Runtimes tab to verify Direct3D 12 Agility SDK, SDL3, and DLSS/Streamline files, and ensure the full dairi-win64.zip archive was extracted.".into(),
         )
     } else if combined.contains("nvwgf2umx.dll")
         || combined.contains("amdxc64.dll")
@@ -1382,15 +1495,15 @@ pub(crate) fn analyze_crash_doctor(
         || combined.contains("driver reset")
     {
         (
-            "Driver Reset",
-            "Graphics Driver or Frame Gen Reset",
-            "Update your GPU driver, test with Frame Generation / MFG-Unlocker turned off, and click Play again.",
+            "Driver Reset".into(),
+            "Graphics Driver or Frame Gen Reset".into(),
+            "Update your GPU driver, test with Frame Generation / MFG-Unlocker turned off, and click Play again.".into(),
         )
     } else {
         (
-            "Crash",
-            "Unexpected Process Exit",
-            "Review the summary below, click Copy Sanitized Bug Report to share safely without personal paths, or inspect launcher.log.",
+            "Crash".into(),
+            "Unexpected Process Exit".into(),
+            "Review the summary below, try Launch Safe Mode if you use mods, or click Copy Sanitized Bug Report to share safely without personal paths.".into(),
         )
     };
 
@@ -1899,7 +2012,7 @@ mod tests {
         );
         assert_eq!(oom.category, "VRAM Pressure");
 
-        // Category 3: Mod Crash
+        // Category 3: External Mod / Proxy DLL Crash (NightHAWK.dll)
         let mod_crash = analyze_crash_doctor(
             Kind::Play,
             Some(0xC000_0005_u32 as i32),
@@ -1909,7 +2022,34 @@ mod tests {
             "RTX 4080 (16 GB VRAM)",
             None,
         );
-        assert_eq!(mod_crash.category, "Mod Crash");
+        assert_eq!(mod_crash.category, "External Mod / Proxy DLL Crash");
+        assert!(mod_crash.title.contains("NightHAWK.dll"));
+
+        // Category 3b: Exact v1.2.0 regression — #5 dxgi.dll+0x1d0f7c proxy crash MUST NOT blame MFG-Unlocker.
+        let dxgi_stack = concat!(
+            "larp: unhandled exception 0xc0000005 at ntdll.dll+0x44a10\n",
+            "  #0  ntdll.dll+0x44a10\n",
+            "  #1  dairi.exe+0x110200\n",
+            "  #5  dxgi.dll+0x1d0f7c\n",
+        );
+        let dxgi_diag = diagnose_run(Kind::Play, Some(0xC000_0005_u32 as i32), None, dxgi_stack);
+        assert!(dxgi_diag.contains("dxgi.dll"), "{dxgi_diag}");
+        assert!(dxgi_diag.contains("version.dll"), "{dxgi_diag}");
+        assert!(!dxgi_diag.contains("MFG-Unlocker"), "must never falsely blame MFG-Unlocker: {dxgi_diag}");
+
+        let dxgi_report = analyze_crash_doctor(
+            Kind::Play,
+            Some(0xC000_0005_u32 as i32),
+            &dxgi_diag,
+            dxgi_stack,
+            "",
+            "RTX 5060 Ti (16 GB VRAM)",
+            None,
+        );
+        assert_eq!(dxgi_report.category, "External Mod / Proxy DLL Crash");
+        assert!(dxgi_report.title.contains("dxgi.dll"));
+        assert!(dxgi_report.suggestion.contains("version.dll"));
+        assert!(!dxgi_report.suggestion.contains("MFG-Unlocker"));
 
         // Category 4: Missing Runtime
         let rt = analyze_crash_doctor(
@@ -1934,5 +2074,39 @@ mod tests {
             None,
         );
         assert_eq!(drv.category, "Driver Reset");
+    }
+
+    #[test]
+    fn safe_mode_and_rt_off_apply_expected_env_without_mutating_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("bin");
+        let game = temp.path().join("game");
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("dairi.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.rt = "off".into();
+        config.launch.submit_ahead = true;
+        let saved_before = config.clone();
+
+        let mut cmd = prepare_command(&config, &root, Kind::Play).unwrap();
+        apply_safe_mode_overrides(&mut cmd);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(envs[std::ffi::OsStr::new("DAIRI_RT")], Some(std::ffi::OsStr::new("off")));
+        assert_eq!(envs[std::ffi::OsStr::new("LARP_RT")], Some(std::ffi::OsStr::new("off")));
+        assert_eq!(envs[std::ffi::OsStr::new("DAIRI_NO_MODS")], Some(std::ffi::OsStr::new("1")));
+        assert_eq!(envs[std::ffi::OsStr::new("LARP_NO_MODS")], Some(std::ffi::OsStr::new("1")));
+        assert_eq!(envs[std::ffi::OsStr::new("DAIRI_SUBMIT_AHEAD")], Some(std::ffi::OsStr::new("0")));
+        assert_eq!(config, saved_before, "safe mode must not mutate saved config");
     }
 }

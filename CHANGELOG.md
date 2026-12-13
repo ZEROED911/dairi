@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.3.0
+
+### Core CPU & Frame-Pacing Breakthroughs
+- **Multi-Queue Work-Stealing & Adaptive Chunk Splitting (`list/thin.rs`):** Replaced the single global `READY` mutex with a cache-line-aligned 4-shard + urgent work-stealing scheduler (`ReadyQueues`), dynamic chunk splitting (`384 -> 256 -> 192` words under backlog/waiters), and cross-queue single-chunk work-stealing from waiting relay/submit threads to crush worst-case `thin_wait_ms` spikes.
+- **Title Fence Wait Tuning (`apps/larp/src/hooks.rs`):** Added adaptive spin-before-sleep (`FenceWaitPolicy`) with automatic sleep-trimming and escalating `WaitOnAddress` safety-net timeout (`50 -> 100 -> 200 ms`) to eliminate fence wait timeout spikes (`DAIRI_OPT_FENCE_WAIT`).
+- **Windows 1 ms High-Res Timer & MMCSS `"Games"` Scheduling (`placement.rs`, `apps/larp/src/run.rs`):** Acquired `timeBeginPeriod(1)` with RAII `timeEndPeriod(1)` cleanup (`DAIRI_HIGH_RES_TIMER=0` opt-out) and registered latency-critical GPU relay/present threads with Windows MMCSS (`AvSetMmThreadCharacteristicsW("Games")`, `DAIRI_MMCSS=0` opt-out) so frame-wait loops never overshoot Windows 15.6 ms timer ticks.
+- **Thread-Local Staging Ring, Zero-Alloc `tablefill` & `sendprep` Fast Path (`staging.rs`, `host.rs`, `list.rs`, `tablefill.rs`, `host/sendprep.rs`):** Added O(1) ring-cursor arena scanning, bounded `TlsChunkRing` epoch-synced with VRAM trims, `HostList::upload_aligned()` sub-allocation (`<= 256 KiB`), direct spare-capacity zero-alloc `tablefill::with_tls_entries()`, and a zero-alloc `sendprep` fast path for trivial single-group submissions (`order_violations = 0`).
+- **Lock, Hash & Allocator Churn Elimination (`texevents.rs`, `shadow.rs`, `rt.rs`, `draw.rs`):** Replaced global `SHAPES` `Mutex<BTreeMap>` with `RwLock<FastMap>` + 16-entry thread-local cache, replaced `shadow.rs` SipHash `HashMap` with `FastMap` + reused thread-local scratch vectors, migrated `rt.rs` `SLOTS`/`OFF_SLOTS` to `RwLock<FastMap/FastSet>` with `DAIRI_RT` + `LARP_RT`, and switched `draw.rs` `reuse_built_vec` from `Vec::new()` to bounded `clear()`/`shrink_to()`.
+- **One-Click PGO Build Helper (`scripts/pgo-build.ps1`):** Automates `-PgoGenerate`, `llvm-profdata merge`, and `-PgoUse` release builds on top of `scripts/build-release.ps1`.
+
+### Zero-Warning Hygiene, Smart Diagnostics & Live Rescue
+- **Zero Frame-0 Streamline Warnings (`streamline.rs`, `dlssfg.rs`, `host.rs`):** Deferred Frame-0 `slDLSSGSetOptions(On)` until after the first completed present with real swapchain/buffer DXGI formats, and sanitized DLSS-G copy descriptors (`Alignment = 0`, stripping invalid `ALLOW_DEPTH_STENCIL` on non-`D*` copies) to eliminate `0x0` extent and `cloneResource` alignment warnings.
+- **Zero-Count UAV & Indirect Execution Hygiene (`descriptor/host.rs`, `list.rs`):** Fast-pathed `count == 0` unordered buffer views silently to the null slot at `debug`, short-circuited `max == 0` indirect executions, and separated transient skipped-PSO single-arg indirect drops from unsupported signatures.
+- **Proxy-DLL & Mod-Aware Crash Doctor + Pre-Launch Mod Conflict Guard (`launcher/src-tauri/src/process.rs`, `power.rs`):** Detects external proxy DLLs (`dxgi.dll`, `version.dll`, `dinput8.dll`, `winmm.dll`) and `mods\` frames in crash stacks (never falsely blaming MFG-Unlocker), adds pre-launch amber warnings for `dxgi.dll` proxies and multi-trainer setups on Play & Mods, and adds one-click **Launch Safe Mode** (`DAIRI_NO_MODS=1`, `DAIRI_SUBMIT_AHEAD=0`) without modifying user mods or settings.
+- **Live Emergency VRAM Purge & F10 Quick Profiles (`cardmem.rs`, `gameinput.rs`, `settings/menu.rs`):** Added safe frame-boundary VRAM reclamation triggered via `Ctrl+Shift+F9` or the new **F10 → Quick** page alongside live **Competitive / Balanced / Ultra** quick profiles and one-click 30-second F11 benchmark trigger.
+
+### Open Showcase Hero, Launcher Power Suite, F9 Sparkline & Build-Time OpSec Gate
+- **Unobstructed Showcase Hero Banner & Multi-Backdrop Switcher:** Redesigned the Play tab `.stealth-hero` into an open `min-height: 245px` zero-blur showcase banner framing the subject cleanly in the center-right (mirrored for RTL) with text-edge directional scrim and Quick Hardware Presets cleanly below; added **DAIRI Classic 16:9 / Pure Crimson Carbon / Custom Image** switcher + opacity slider across all 13 locales.
+- **Elite Graphics Controls, Benchmark History, Quick Actions & Storage Inspector:** Promoted **Ray Tracing (`Hardware` / `Off — Max FPS`)**, **DLSS Preset (`Auto` / `J` / `K` / legacy)**, **NVIDIA Reflex**, and **Upscaler Sharpener (`Auto` / `RCAS` / `CAS`)** to the Graphics tab; added F11 Benchmark History (latest 10 runs + deltas vs previous run + **Copy Benchmark Card** + sanitized **Copy PortWatch Report**), Play **Quick Actions** (`Logs`, `Saves`, `Shader Cache`, `.dairi-profile.json` Export/Import with backups), and **Cache & Storage Inspector** with safe **Clear Stale Temp**.
+- **Live F9 120-Frame Frametime Sparkline (`overlay.rs`, `overlay/perf.rs`):** Added a crisp 120-frame Crimson Carbon `#e11d48` live frametime sparkline with `16.7 ms` (60 FPS) and `33.3 ms` (30 FPS) horizontal dashed reference guides to the Full F9 HUD.
+- **Hard Build-Time OpSec Gate (`scripts/build-release.ps1`):** Automatically scans packaged `dairi.exe` and `dairi-launcher.exe` (both ASCII/UTF-8 and even/odd-aligned UTF-16LE) for local usernames and checkout paths, failing the build if any leak is detected.
+- **0% Shader Cache Invalidation:** `crates/larp-shader/` and `shaders/replace/` remain completely untouched.
+
+---
+
 ## 1.2.0 - Work-Stealing Relay, L3 Topology Isolation, F11 Benchmark, Crash Doctor & Signature Hero Backdrop
 
 ### CPU & Frame-Time Breakthroughs

@@ -17,9 +17,13 @@ function git {
     & git.exe @args
 }
 
-function Assert-PackageFailure([string]$Pattern) {
+function Assert-PackageFailure([string]$Pattern, [switch]$AllowDirtyFlag) {
     try {
-        & $packager -TargetDir $target -SkipBuild -SkipInstaller
+        if ($AllowDirtyFlag) {
+            & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty
+        } else {
+            & $packager -TargetDir $target -SkipBuild -SkipInstaller
+        }
     } catch {
         if ($_.Exception.Message -notmatch $Pattern) { throw }
         return
@@ -100,6 +104,20 @@ try {
     Set-FixtureFile 'shaders/replace/local.hlsli' 'untracked'
     Assert-PackageFailure '\?\? shaders/replace/local\.hlsli'
     Set-FixtureFile 'target/shader-replace/bbbbbbbbbbbbbbbb.compute.dxil' ('1' * 32)
+    # OpSec gate must reject local username or checkout path leaks (ASCII and UTF-16LE).
+    if ($env:USERNAME -and $env:USERNAME.Length -ge 3) {
+        Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/dairi.exe' ($id + " C:\Users\$($env:USERNAME)\leak")
+        Assert-PackageFailure 'OpSec gate failed' -AllowDirtyFlag
+        $utf16Leak = [Text.Encoding]::ASCII.GetBytes($id) + [Text.Encoding]::Unicode.GetBytes("C:\Users\$($env:USERNAME)\utf16")
+        [IO.File]::WriteAllBytes((Join-Path $fixture 'target/x86_64-pc-windows-msvc/release/dairi.exe'), $utf16Leak)
+        Assert-PackageFailure 'OpSec gate failed' -AllowDirtyFlag
+        Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/dairi.exe' $id
+    }
+    $checkoutLeaf = Split-Path -Leaf $fixture
+    $checkoutParent = Split-Path -Leaf (Split-Path -Parent $fixture)
+    Set-FixtureFile 'target/launcher/release/larp-launcher.exe' ($id + " $checkoutParent\$checkoutLeaf")
+    Assert-PackageFailure 'OpSec gate failed' -AllowDirtyFlag
+    Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
     & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty
     Write-Host 'Release packaging checks passed.'
 } finally {

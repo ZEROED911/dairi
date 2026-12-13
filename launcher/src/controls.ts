@@ -250,11 +250,21 @@ export const launchFields: LaunchFieldMeta[] = [
     placeholder: 'DAIRI_TRAINER=1',
   },
   {
+    key: 'rt',
+    label: 'Ray Tracing',
+    description: 'Hardware enables full ray-traced lighting and reflections. Turn Off for maximum FPS on mid-range GPUs and CPUs.',
+    control: 'segmented',
+    choices: [
+      ['hardware', 'Hardware'],
+      ['off', 'Off — Max FPS'],
+    ],
+  },
+  {
     key: 'dlssPreset',
-    label: 'DLSS model preset',
-    description: 'Changes how DLSS rebuilds the image. Leave on Auto if unsure.',
+    label: 'DLSS Preset',
+    description: 'Selects the DLSS transformer/CNN model preset (Auto, J, K, or legacy).',
     control: 'select',
-    choices: [['default', 'Default (K)'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+    choices: [['default', 'Auto'], ...pairChoices('K', 'J', 'M', 'L', 'E', 'D', 'C', 'B', 'A')],
   },
   {
     key: 'dlssInt8',
@@ -454,6 +464,10 @@ export const graphicsTabFields: string[] = [
   'allowTearing',
   'vsync',
   'frame_rate',
+  'rt',
+  'dlssPreset',
+  'reflex',
+  'upscaler_sharpener',
   'texture_detail',
   'gamma',
   'perfOverlay',
@@ -495,9 +509,7 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
-  'dlssPreset',
   'dlssInt8',
-  'upscaler_sharpener',
   'asyncCompute',
   'submitAhead',
   'lazyPipelines',
@@ -585,7 +597,8 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'on', label: 'On' },
   ],
   upscaler_sharpener: [
-    { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
+    { value: 'default', label: 'Auto' },
+    { value: 'rcas', label: 'RCAS' },
     { value: 'cas', label: 'CAS' },
   ],
   frame_generation: [

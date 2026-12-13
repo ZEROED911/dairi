@@ -58,9 +58,30 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads (384:
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
 const CHUNK: usize = 384;
+/// Tighter chunk thresholds under queue backlog or active submission waits so
+/// workers and waiting relay threads split streams into finer units and avoid
+/// multi-hundred-millisecond tail stalls.
+const CHUNK_MEDIUM: usize = 256;
+const CHUNK_FINE: usize = 192;
 
 fn chunk() -> usize {
     CHUNK
+}
+
+#[inline]
+fn adaptive_chunk_words(backlog: usize, has_waiters: bool) -> usize {
+    if has_waiters || backlog > 6 {
+        CHUNK_FINE
+    } else if backlog >= 3 {
+        CHUNK_MEDIUM
+    } else {
+        CHUNK
+    }
+}
+
+#[inline]
+fn adaptive_chunk_limit() -> usize {
+    adaptive_chunk_words(READY_QUEUES.backlog(), READY_QUEUES.has_waiters())
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -278,7 +299,7 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        if self.words.len() >= adaptive_chunk_limit() {
             self.hand_over();
         }
     }
@@ -287,6 +308,11 @@ impl Front {
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        let limit = adaptive_chunk_limit();
+        let needed = 1 + args.len() + blobs.iter().map(|b| b.len().div_ceil(8)).sum::<usize>();
+        if !self.words.is_empty() && self.words.len().saturating_add(needed) > limit {
+            self.hand_over();
         }
         let at = self.words.len();
         self.words.push(0);
@@ -301,7 +327,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        if self.words.len() >= limit {
             self.hand_over();
         }
     }
@@ -343,8 +369,7 @@ impl Front {
             recording.clone().run_guarded();
             return;
         }
-        held(&READY).push_back(recording.clone());
-        WORK.notify_one();
+        READY_QUEUES.push(recording.clone());
     }
 
     fn close(&mut self) {
@@ -461,9 +486,133 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
+/// Sharded work-stealing ready queues: eliminates single-mutex contention
+/// across recording threads and translator workers while giving blocking
+/// submissions a dedicated urgent queue drained first by every worker and thief.
+const READY_SHARDS: usize = 4;
+
+#[repr(align(64))]
+struct ReadyShard(Mutex<VecDeque<Arc<Recording>>>);
+
+struct ReadyQueues {
+    urgent: Mutex<VecDeque<Arc<Recording>>>,
+    shards: [ReadyShard; READY_SHARDS],
+    next_shard: std::sync::atomic::AtomicUsize,
+    queued_count: std::sync::atomic::AtomicUsize,
+    active_waiters: std::sync::atomic::AtomicUsize,
+    sleeping: std::sync::atomic::AtomicUsize,
+    wake_lock: Mutex<()>,
+    work: Condvar,
+}
+
+impl ReadyQueues {
+    const fn new() -> Self {
+        ReadyQueues {
+            urgent: Mutex::new(VecDeque::new()),
+            shards: [const { ReadyShard(Mutex::new(VecDeque::new())) }; READY_SHARDS],
+            next_shard: std::sync::atomic::AtomicUsize::new(0),
+            queued_count: std::sync::atomic::AtomicUsize::new(0),
+            active_waiters: std::sync::atomic::AtomicUsize::new(0),
+            sleeping: std::sync::atomic::AtomicUsize::new(0),
+            wake_lock: Mutex::new(()),
+            work: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn backlog(&self) -> usize {
+        self.queued_count.load(Relaxed)
+    }
+
+    #[inline]
+    fn has_waiters(&self) -> bool {
+        self.active_waiters.load(Relaxed) > 0
+    }
+
+    fn push(&self, rec: Arc<Recording>) {
+        let idx = self.next_shard.fetch_add(1, Relaxed) & (READY_SHARDS - 1);
+        held(&self.shards[idx].0).push_back(rec);
+        self.queued_count.fetch_add(1, SeqCst);
+        if self.sleeping.load(SeqCst) > 0 {
+            let _guard = held(&self.wake_lock);
+            self.work.notify_one();
+        }
+    }
+
+    fn pop_or_steal(&self, preferred_shard: usize) -> Option<Arc<Recording>> {
+        if self.queued_count.load(Acquire) == 0 {
+            return None;
+        }
+        if let Some(rec) = held(&self.urgent).pop_front() {
+            self.queued_count.fetch_sub(1, SeqCst);
+            return Some(rec);
+        }
+        let base = preferred_shard & (READY_SHARDS - 1);
+        for offset in 0..READY_SHARDS {
+            let idx = (base + offset) & (READY_SHARDS - 1);
+            if let Some(rec) = held(&self.shards[idx].0).pop_front() {
+                self.queued_count.fetch_sub(1, SeqCst);
+                return Some(rec);
+            }
+        }
+        None
+    }
+
+    fn wait_for_work(&self, preferred_shard: usize) -> Arc<Recording> {
+        loop {
+            if let Some(rec) = self.pop_or_steal(preferred_shard) {
+                return rec;
+            }
+            let guard = held(&self.wake_lock);
+            self.sleeping.fetch_add(1, SeqCst);
+            if self.queued_count.load(SeqCst) > 0 {
+                self.sleeping.fetch_sub(1, SeqCst);
+                drop(guard);
+                continue;
+            }
+            let _guard = self.work.wait(guard).unwrap_or_else(|e| e.into_inner());
+            self.sleeping.fetch_sub(1, SeqCst);
+        }
+    }
+
+    /// Promotes any still-queued recordings in `pending` from worker shards into
+    /// the front of `urgent` (preserving batch order) so workers drain blocking
+    /// submissions ahead of next-frame lists.
+    fn promote_batch(&self, pending: &[Arc<Recording>], scratch: &mut Vec<Arc<Recording>>) {
+        scratch.clear();
+        if self.queued_count.load(Acquire) == 0 {
+            return;
+        }
+        for shard in &self.shards {
+            let mut q = held(&shard.0);
+            if q.is_empty() {
+                continue;
+            }
+            for rec in pending {
+                if !rec.done()
+                    && let Some(pos) = q.iter().position(|r| Arc::ptr_eq(r, rec))
+                    && let Some(r) = q.remove(pos)
+                {
+                    scratch.push(r);
+                }
+            }
+        }
+        if !scratch.is_empty() {
+            let mut urgent = held(&self.urgent);
+            for r in scratch.iter().rev() {
+                urgent.push_front(r.clone());
+            }
+            drop(urgent);
+            if self.sleeping.load(SeqCst) > 0 {
+                let _guard = held(&self.wake_lock);
+                self.work.notify_all();
+            }
+        }
+    }
+}
+
 /// Recordings with words to translate, waiting for a thread.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
-static WORK: Condvar = Condvar::new();
+static READY_QUEUES: ReadyQueues = ReadyQueues::new();
 
 
 /// Lists of ours no recording uses.
@@ -517,12 +666,14 @@ struct WaiterGuard<'a>(&'a Arc<Recording>);
 impl<'a> WaiterGuard<'a> {
     fn new(rec: &'a Arc<Recording>) -> Self {
         rec.waiters.fetch_add(1, AcqRel);
+        READY_QUEUES.active_waiters.fetch_add(1, Relaxed);
         Self(rec)
     }
 }
 
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
+        READY_QUEUES.active_waiters.fetch_sub(1, Relaxed);
         if self.0.waiters.fetch_sub(1, AcqRel) == 1 {
             let requeue = {
                 let mut inner = held(&self.0.inner);
@@ -534,8 +685,7 @@ impl Drop for WaiterGuard<'_> {
                 }
             };
             if requeue {
-                held(&READY).push_back(self.0.clone());
-                WORK.notify_one();
+                READY_QUEUES.push(self.0.clone());
             }
         }
     }
@@ -594,6 +744,95 @@ impl Recording {
             crate::host::fail(format_args!("a thread that translates lists panicked"));
         }
         true
+    }
+
+    /// Executes at most one pending chunk from a stolen recording (outside the
+    /// current blocking batch) on a waiting relay thread, then re-queues any
+    /// remaining chunks to `queues` so the waiter promptly re-checks its own
+    /// batch without getting trapped in a long unrelated stream.
+    fn run_one_chunk_stolen_with<F>(self: &Arc<Self>, queues: &ReadyQueues, mut exec: F) -> bool
+    where
+        F: FnMut(This, &[u64], &AtomicBool) -> (u64, bool),
+    {
+        struct ActiveCleanup<'a>(&'a Recording, bool);
+        impl Drop for ActiveCleanup<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let mut inner = held(&self.0.inner);
+                    inner.active = false;
+                    drop(inner);
+                    self.0.moved.notify_all();
+                }
+            }
+        }
+        let (chunk, back) = {
+            let mut inner = held(&self.inner);
+            inner.queued = false;
+            if inner.active || inner.chunks.is_empty() {
+                return false;
+            }
+            inner.active = true;
+            let chunk = inner.chunks.pop_front().unwrap();
+            if inner.back == 0 {
+                let b = back_list(self.kind) as usize;
+                inner.back = b;
+                self.back_ptr.store(b, Release);
+            }
+            (chunk, inner.back as This)
+        };
+        let mut active_guard = ActiveCleanup(self, true);
+        let (_calls, closed) = exec(back, &chunk, &self.abandoned);
+        let (wake, kept, refs, requeue) = {
+            let mut inner = held(&self.inner);
+            inner.kept.push(chunk);
+            self.translated.fetch_add(1, Release);
+            let wake = self.waiters.load(Acquire) != 0;
+            inner.active = false;
+            active_guard.1 = false;
+            let has_more = !inner.chunks.is_empty();
+            if closed {
+                inner.closed = true;
+                let kept = std::mem::take(&mut inner.kept);
+                let refs = if !has_more { std::mem::take(&mut inner.refs) } else { Vec::new() };
+                self.done.store(true, Release);
+                let requeue = has_more && !inner.queued;
+                if requeue {
+                    inner.queued = true;
+                }
+                (wake, kept, refs, requeue)
+            } else {
+                let requeue = has_more && !inner.queued;
+                if requeue {
+                    inner.queued = true;
+                }
+                (wake, Vec::new(), Vec::new(), requeue)
+            }
+        };
+        if wake {
+            self.moved.notify_all();
+        }
+        if requeue {
+            queues.push(self.clone());
+        }
+        give_back(kept);
+        if !refs.is_empty() {
+            release_refs(refs);
+        }
+        true
+    }
+
+    fn try_steal_one_chunk(self: &Arc<Self>) -> bool {
+        if REWRITING.get() {
+            return false;
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_one_chunk_stolen_with(&READY_QUEUES, translate)
+        })) {
+            Ok(ran) => ran,
+            Err(_) => {
+                crate::host::fail(format_args!("a thread that translates lists panicked"));
+            }
+        }
     }
 
     /// Waits until the chunks handed over so far are translated (and with
@@ -757,8 +996,7 @@ impl Recording {
                             drop(inner);
                             self.moved.notify_all();
                             if requeue {
-                                held(&READY).push_back(self.clone());
-                                WORK.notify_one();
+                                READY_QUEUES.push(self.clone());
                             }
                             return;
                         }
@@ -915,15 +1153,7 @@ fn start() {
                 }
             }
             loop {
-                let recording = {
-                    let mut ready = held(&READY);
-                    loop {
-                        if let Some(r) = ready.pop_front() {
-                            break r;
-                        }
-                        ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
-                    }
-                };
+                let recording = READY_QUEUES.wait_for_work(i);
                 recording.run_guarded();
             }
         };
@@ -1027,33 +1257,21 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     if !pending.is_empty() {
-        // Promote every queued recording in this blocking submission to the
-        // front of `READY` (preserving batch order) so workers focus on this
-        // submission first while the submitting thread steals chunks inline.
+        // Promote every queued recording in this blocking submission from worker
+        // shards into the front of `urgent` (preserving batch order) so workers
+        // focus on this submission first while the submitting thread steals
+        // chunks inline.
         let mut promoted = SUBMIT_PROMOTED.take();
-        promoted.clear();
-        {
-            let mut ready = held(&READY);
-            if !ready.is_empty() {
-                for rec in &pending {
-                    if !rec.done()
-                        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
-                        && let Some(r) = ready.remove(pos)
-                    {
-                        promoted.push(r);
-                    }
-                }
-                for r in promoted.iter().rev() {
-                    ready.push_front(r.clone());
-                }
-            }
-        }
+        READY_QUEUES.promote_batch(&pending, &mut promoted);
         promoted.clear();
         SUBMIT_PROMOTED.set(promoted);
 
         // Drain all remaining incomplete recordings: steal pending chunks
         // inline on the submitting/relay thread rather than sleeping passively
-        // behind normal-priority workers.
+        // behind normal-priority workers. When every pending recording in this
+        // batch is actively mid-chunk on a worker, steal one ready chunk across
+        // the sharded ready queues to clear worker backlog instead of idling.
+        let mut steal_cursor = 0usize;
         loop {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
@@ -1069,15 +1287,31 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if stole_any {
                 continue;
             }
+            if !REWRITING.get() {
+                let mut helped = false;
+                for _ in 0..READY_SHARDS {
+                    let Some(other) = READY_QUEUES.pop_or_steal(steal_cursor) else {
+                        break;
+                    };
+                    steal_cursor = steal_cursor.wrapping_add(1);
+                    if other.try_steal_one_chunk() {
+                        helped = true;
+                        break;
+                    }
+                }
+                if helped {
+                    continue;
+                }
+            }
             // All remaining recordings are actively mid-chunk on `larp-list-*`
-            // workers: register as a waiter on the first one so the worker
-            // yields remaining chunks back to us immediately after its current
-            // chunk finishes.
+            // workers and no other ready chunks exist: register as a waiter on
+            // the first one so the worker yields remaining chunks back to us
+            // immediately after its current chunk finishes.
             let target = &pending[0];
             let _waiter = WaiterGuard::new(target);
             let inner = held(&target.inner);
             if !target.done() && (REWRITING.get() || inner.active || inner.chunks.is_empty()) {
-                let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
+                let res = target.moved.wait_timeout(inner, std::time::Duration::from_micros(500));
                 drop(res);
             }
         }
@@ -2317,6 +2551,84 @@ mod upload_tests {
             assert!(dropped.load(Ordering::SeqCst), "round {round}: COM object must be released after CLOSE");
 
             // Clear sentinel back pointer so `Recording::drop` does not close or free `0x1000`.
+            super::held(&rec.inner).back = 0;
+            rec.back_ptr.store(0, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn adaptive_chunk_words_shrinks_under_backlog_and_waiters() {
+        assert_eq!(super::adaptive_chunk_words(0, false), super::CHUNK);
+        assert_eq!(super::adaptive_chunk_words(2, false), super::CHUNK);
+        assert_eq!(super::adaptive_chunk_words(3, false), super::CHUNK_MEDIUM);
+        assert_eq!(super::adaptive_chunk_words(6, false), super::CHUNK_MEDIUM);
+        assert_eq!(super::adaptive_chunk_words(7, false), super::CHUNK_FINE);
+        assert_eq!(super::adaptive_chunk_words(0, true), super::CHUNK_FINE);
+    }
+
+    #[test]
+    fn multi_queue_stealing_drains_urgent_first_and_requeues_remaining_chunks() {
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
+
+        let queues = super::ReadyQueues::new();
+        let make_rec = |chunks: &[u64]| {
+            let rec = Arc::new(super::Recording::new(0));
+            {
+                let mut inner = super::held(&rec.inner);
+                inner.back = 0x2000;
+                rec.back_ptr.store(0x2000, Ordering::Release);
+                for (idx, &tag) in chunks.iter().enumerate() {
+                    inner.chunks.push_back(vec![tag, u64::from(idx + 1 == chunks.len())]);
+                }
+                inner.queued = true;
+            }
+            rec.handed.store(chunks.len() as u64, Ordering::Release);
+            rec
+        };
+
+        let bg0 = make_rec(&[10, 11]);
+        let bg1 = make_rec(&[20, 21]);
+        let urgent_rec = make_rec(&[99]);
+        queues.push(Arc::clone(&bg0));
+        queues.push(Arc::clone(&bg1));
+        queues.push(Arc::clone(&urgent_rec));
+        assert_eq!(queues.backlog(), 3);
+
+        // Promote `urgent_rec` into the urgent queue: any worker shard pops it first.
+        let mut scratch = Vec::new();
+        queues.promote_batch(&[Arc::clone(&urgent_rec)], &mut scratch);
+        let first = queues.pop_or_steal(2).expect("urgent recording must pop first");
+        assert!(Arc::ptr_eq(&first, &urgent_rec));
+
+        // Steal strictly ONE chunk from the next ready recording and verify its
+        // second chunk is automatically re-queued back into `queues`.
+        let next = queues.pop_or_steal(3).expect("should steal across shards");
+        let executed = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let exec_log = Arc::clone(&executed);
+        assert!(next.run_one_chunk_stolen_with(&queues, |_back, chunk, _abandoned| {
+            exec_log.lock().unwrap().push(chunk[0]);
+            (1, chunk[1] != 0)
+        }));
+        assert!(!next.done(), "only one of two chunks should have run");
+        assert_eq!(executed.lock().unwrap().len(), 1);
+        assert_eq!(queues.backlog(), 2, "remaining chunk must be re-queued");
+
+        // Drain all remaining chunks across all shards.
+        while let Some(rec) = queues.pop_or_steal(0) {
+            let exec_log = Arc::clone(&executed);
+            rec.run_one_chunk_stolen_with(&queues, |_back, chunk, _abandoned| {
+                exec_log.lock().unwrap().push(chunk[0]);
+                (1, chunk[1] != 0)
+            });
+        }
+        assert!(bg0.done() && bg1.done());
+        assert_eq!(queues.backlog(), 0);
+        let mut seen = executed.lock().unwrap().clone();
+        seen.sort_unstable();
+        assert_eq!(seen, vec![10, 11, 20, 21]);
+
+        for rec in [bg0, bg1, urgent_rec] {
             super::held(&rec.inner).back = 0;
             rec.back_ptr.store(0, Ordering::Release);
         }

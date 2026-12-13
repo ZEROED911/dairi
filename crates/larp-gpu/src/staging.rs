@@ -83,6 +83,8 @@ pub(crate) struct Staging<B = ID3D12Resource> {
     arenas: Vec<Option<Arena<B>>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
+    /// Ring cursor for O(1) amortized reusable-arena scanning.
+    next_probe: usize,
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
@@ -94,13 +96,75 @@ pub(crate) struct Staging<B = ID3D12Resource> {
 // free-threaded.
 unsafe impl<B: Send> Send for Staging<B> {}
 
+/// Thread-local sub-slice upload ring carved from a parent arena/buffer once
+/// to serve repeated small aligned uploads with zero lock acquisitions and
+/// zero per-upload heap allocations.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct LocalUploadRing<B> {
+    buffer: B,
+    base_offset: u64,
+    data: *mut u8,
+    capacity: u64,
+    used: u64,
+}
+
+impl<B: Clone> LocalUploadRing<B> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn new(buffer: B, base_offset: u64, data: *mut u8, capacity: u64) -> Self {
+        Self { buffer, base_offset, data, capacity, used: 0 }
+    }
+
+    /// Cuts `len` bytes aligned to `align` (must be power-of-two, >= 1) from
+    /// this thread-local ring slice, returning `(buffer, offset, cpu_ptr)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn alloc(&mut self, len: u64, align: u64) -> Option<(B, u64, *mut u8)> {
+        let align = align.max(1);
+        let start = self.used.next_multiple_of(align);
+        let end = start.checked_add(len.max(1))?;
+        if end > self.capacity {
+            return None;
+        }
+        self.used = end;
+        // SAFETY: `start < end <= self.capacity`, staying inside the slice's mapped region.
+        let ptr = if self.data.is_null() { std::ptr::null_mut() } else { unsafe { self.data.add(start as usize) } };
+        Some((self.buffer.clone(), self.base_offset + start, ptr))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn remaining(&self) -> u64 {
+        self.capacity.saturating_sub(self.used)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn reset(&mut self) {
+        self.used = 0;
+    }
+}
+
 impl<B> Staging<B> {
+    /// Finds a reusable arena starting from the ring cursor `next_probe`
+    /// (O(1) amortized in steady-state ring rotation).
+    fn find_reusable(&mut self, finished: u64) -> Option<usize> {
+        let len = self.arenas.len();
+        if len == 0 {
+            return None;
+        }
+        let start = self.next_probe % len;
+        for step in 0..len {
+            let idx = (start + step) % len;
+            if self.arenas[idx].as_ref().is_some_and(|a| a.usage.reusable(finished)) {
+                self.next_probe = (idx + 1) % len;
+                return Some(idx);
+            }
+        }
+        None
+    }
+
     /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
-    /// Keeps the current arena ready for the next cut. The caller drops the
-    /// returned buffers outside its lock.
-    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+    /// Keeps the current arena ready for the next cut. Appends evicted buffers
+    /// into caller-provided `released` to avoid heap allocations when idle.
+    pub(crate) fn trim_into(&mut self, finished: u64, now: u64, released: &mut Vec<B>) {
         let mut idle = 0usize;
-        let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
             if Some(i) == self.current {
                 continue;
@@ -119,9 +183,22 @@ impl<B> Staging<B> {
         while self.arenas.last().is_some_and(Option::is_none) {
             self.arenas.pop();
         }
-        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
-            self.arenas.shrink_to_fit();
+        if self.arenas.is_empty() {
+            self.next_probe = 0;
+            if self.arenas.capacity() > MAX_IDLE_ARENAS {
+                self.arenas.shrink_to_fit();
+            }
+        } else {
+            self.next_probe %= self.arenas.len();
         }
+    }
+
+    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
+    /// Keeps the current arena ready for the next cut. The caller drops the
+    /// returned buffers outside its lock.
+    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        let mut released = Vec::new();
+        self.trim_into(finished, now, &mut released);
         released
     }
 }
@@ -130,7 +207,7 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, next_probe: 0, name, made }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -146,11 +223,7 @@ impl Staging {
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             let finished = crate::host::finished();
-            let free = self
-                .arenas
-                .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
-            let Some(i) = free else {
+            let Some(i) = self.find_reusable(finished) else {
                 return Err(want(false));
             };
             self.arenas[i].as_mut().unwrap().used = 0;
@@ -308,6 +381,7 @@ mod tests {
                 None,
             ],
             current: Some(3),
+            next_probe: 0,
             name: "test upload",
             made: |_, _| {},
         };
@@ -316,5 +390,49 @@ mod tests {
         assert_eq!(staging.arenas.len(), 9);
         assert!(staging.arenas[0].is_none());
         assert!(staging.arenas[4].is_none());
+    }
+
+    #[test]
+    fn local_upload_ring_serves_aligned_slices_without_allocs_and_rotates_arenas() {
+        let mut backing = vec![0u8; 4096];
+        let mut ring = LocalUploadRing::new(42u32, 512, backing.as_mut_ptr(), backing.len() as u64);
+
+        let (b1, off1, p1) = ring.alloc(24, 16).expect("first slice fits");
+        assert_eq!((b1, off1), (42, 512));
+        // SAFETY: slice lies within `backing`.
+        unsafe { std::ptr::write_bytes(p1, 0xAA, 24) };
+
+        let (b2, off2, p2) = ring.alloc(100, 256).expect("256B aligned slice fits");
+        assert_eq!((b2, off2), (42, 512 + 256));
+        assert_eq!(p2 as usize - p1 as usize, 256);
+
+        // Exhaust remainder cleanly and verify overflow returns None.
+        assert!(ring.alloc(4096, 16).is_none());
+        assert!(ring.remaining() < 4096);
+
+        ring.reset();
+        assert_eq!(ring.remaining(), 4096);
+        assert_eq!(ring.alloc(16, 16).map(|(_, off, _)| off), Some(512));
+
+        // Verify ring-cursor rotation across reusable arenas.
+        let make_arena = |id: usize, sent_in: u64| {
+            Some(Arena {
+                buffer: id,
+                data: std::ptr::null_mut(),
+                used: ARENA,
+                usage: Usage { waiting: 0, sent_in, idle_since: None },
+            })
+        };
+        let mut staging = Staging {
+            arenas: vec![make_arena(0, 1), make_arena(1, 2), make_arena(2, 3)],
+            current: Some(0),
+            next_probe: 0,
+            name: "ring test",
+            made: |_, _| {},
+        };
+        assert_eq!(staging.find_reusable(5), Some(0));
+        assert_eq!(staging.find_reusable(5), Some(1));
+        assert_eq!(staging.find_reusable(5), Some(2));
+        assert_eq!(staging.find_reusable(5), Some(0));
     }
 }

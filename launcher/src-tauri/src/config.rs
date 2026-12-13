@@ -129,6 +129,10 @@ fn default_backdrop_opacity() -> u8 {
     75
 }
 
+fn default_backdrop_mode() -> String {
+    "classic".into()
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Theme {
@@ -136,6 +140,10 @@ pub struct Theme {
     pub colors: settings::Values,
     #[serde(default = "default_hero_backdrop")]
     pub hero_backdrop: bool,
+    #[serde(default = "default_backdrop_mode")]
+    pub backdrop_mode: String,
+    #[serde(default)]
+    pub custom_backdrop_path: PathBuf,
     #[serde(default = "default_backdrop_opacity")]
     pub backdrop_opacity: u8,
 }
@@ -146,6 +154,8 @@ impl Default for Theme {
             preset: "crimson-carbon".into(),
             colors: Default::default(),
             hero_backdrop: default_hero_backdrop(),
+            backdrop_mode: default_backdrop_mode(),
+            custom_backdrop_path: PathBuf::new(),
             backdrop_opacity: default_backdrop_opacity(),
         }
     }
@@ -294,8 +304,24 @@ impl Config {
                     config.launch.custom_upscaler_scale = None;
                     dirty = true;
                 }
-                if config.launch.rt != "hardware" {
+                if !matches!(config.launch.rt.as_str(), "hardware" | "off") {
                     config.launch.rt = "hardware".into();
+                    dirty = true;
+                }
+                if !matches!(
+                    config.theme.backdrop_mode.as_str(),
+                    "classic" | "carbon" | "custom"
+                ) {
+                    config.theme.backdrop_mode = if config.theme.hero_backdrop {
+                        "classic".into()
+                    } else {
+                        "carbon".into()
+                    };
+                    dirty = true;
+                }
+                if !config.theme.hero_backdrop && config.theme.backdrop_mode == "classic" {
+                    // Legacy v1.2 toggle `heroBackdrop: false` maps cleanly to pure carbon.
+                    config.theme.backdrop_mode = "carbon".into();
                     dirty = true;
                 }
                 if !SUPPORTED_LANGUAGES.contains(&config.language.as_str()) {
@@ -416,6 +442,13 @@ impl Config {
                 "crimson-carbon" | "ember" | "obsidian" | "paper" | "zinc" | "chalk"
             ),
             "Unknown theme"
+        );
+        ensure!(
+            matches!(
+                self.theme.backdrop_mode.as_str(),
+                "classic" | "carbon" | "custom"
+            ),
+            "Choose a supported backdrop mode"
         );
         ensure!(
             (35..=85).contains(&self.theme.backdrop_opacity),
@@ -608,15 +641,18 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_rt_off_to_hardware() {
+    fn rt_mode_accepts_hardware_and_off_and_fixes_invalid() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("launcher-config.json"),
-            r#"{"launch": {"rt": "off"}}"#,
-        )
-        .unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(&path, r#"{"launch": {"rt": "off"}}"#).unwrap();
         let loaded = Config::load(dir.path()).unwrap();
-        assert_eq!(loaded.launch.rt, "hardware");
+        assert_eq!(loaded.launch.rt, "off");
+        loaded.validate().unwrap();
+
+        fs::write(&path, r#"{"launch": {"rt": "bogus"}}"#).unwrap();
+        let fixed = Config::load(dir.path()).unwrap();
+        assert_eq!(fixed.launch.rt, "hardware");
+        fixed.validate().unwrap();
     }
 
     #[test]

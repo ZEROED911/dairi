@@ -70,10 +70,14 @@ export interface LaunchOptions {
   customEnv: string
 }
 
+export type BackdropMode = 'classic' | 'carbon' | 'custom'
+
 export interface Theme {
   preset: string
   colors: Values
   heroBackdrop: boolean
+  backdropMode: BackdropMode
+  customBackdropPath: string
   backdropOpacity: number
 }
 
@@ -141,12 +145,58 @@ export interface ModEntry {
   isNighthawk: boolean
 }
 
+export interface ModConflict {
+  code: string
+  severity: string
+  title: string
+  detail: string
+}
+
 export interface ModsStatus {
   count: number
   disabledCount: number
   hasNighthawk: boolean
   dir: string
   entries: ModEntry[]
+  conflicts: ModConflict[]
+}
+
+export interface BenchmarkRun {
+  fileName: string
+  timestamp: string
+  durationSecs: number
+  frames: number
+  avgFps: number
+  low1Fps: number
+  low01Fps: number
+  avgPrepMs: number
+  maxThinWaitMs: number
+  vramPeakMb: number
+  gpu: string
+  cpu: string
+  version: string
+}
+
+export interface BenchmarkDelta {
+  fpsDeltaPct: number
+  low1DeltaPct: number
+  prepDeltaMs: number
+  thinWaitDeltaMs: number
+}
+
+export interface BenchmarkHistory {
+  runs: BenchmarkRun[]
+  delta: BenchmarkDelta | null
+  benchmarkCardText: string
+  portwatchMarkdown: string
+}
+
+export interface StorageInfo {
+  shaderCacheBytes: number
+  compiledPipelineCount: number
+  dstorageCacheBytes: number
+  staleTempBytes: number
+  staleTempFiles: number
 }
 
 export interface CrashReport {

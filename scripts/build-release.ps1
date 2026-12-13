@@ -109,6 +109,47 @@ function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
     }
 }
 
+# Hard Build-Time OpSec Gate: fails the release if a packaged executable leaks the local
+# Windows username or checkout path in ASCII/UTF-8 or UTF-16LE strings.
+function Assert-NoOpSecLeaks([string]$Name, [byte[]]$Bytes, [string]$RepoPath) {
+    $tokens = New-Object System.Collections.Generic.List[string]
+    if ($env:USERNAME -and $env:USERNAME.Length -ge 3) {
+        $tokens.Add($env:USERNAME)
+    }
+    if ($env:USERPROFILE -and $env:USERPROFILE.Length -ge 6) {
+        $tokens.Add($env:USERPROFILE)
+        $tokens.Add($env:USERPROFILE.Replace('\', '/'))
+    }
+    if ($RepoPath) {
+        $normRepo = $RepoPath.TrimEnd('\', '/')
+        $tokens.Add($normRepo)
+        $tokens.Add($normRepo.Replace('\', '/'))
+        $leaf = Split-Path -Leaf $normRepo
+        $parent = Split-Path -Parent $normRepo
+        $parentLeaf = if ($parent) { Split-Path -Leaf $parent } else { '' }
+        if ($parentLeaf -and $leaf -and ($parentLeaf.Length + $leaf.Length) -ge 6) {
+            $tokens.Add("$parentLeaf\$leaf")
+            $tokens.Add("$parentLeaf/$leaf")
+        }
+    }
+    $uniqueTokens = @($tokens | Where-Object { $_ } | Select-Object -Unique)
+    if (-not $uniqueTokens.Count) { return }
+    $ascii = [Text.Encoding]::GetEncoding(28591).GetString($Bytes)
+    $utf16Even = [Text.Encoding]::Unicode.GetString($Bytes)
+    $utf16Odd = if ($Bytes.Length -gt 1) { [Text.Encoding]::Unicode.GetString($Bytes, 1, $Bytes.Length - 1) } else { '' }
+    $leaks = New-Object System.Collections.Generic.List[string]
+    foreach ($tok in $uniqueTokens) {
+        if ($ascii.IndexOf($tok, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $utf16Even.IndexOf($tok, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $utf16Odd.IndexOf($tok, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $leaks.Add($tok)
+        }
+    }
+    if ($leaks.Count -gt 0) {
+        throw "OpSec gate failed for ${Name}: found $($leaks.Count) forbidden local user/path leak(s). Check --remap-path-prefix before packaging."
+    }
+}
+
 # Read only the launcher's [package] or [[package]] table, never a dependency's version.
 function Get-LauncherVersion([string]$Path) {
     $packages = @((Get-Content -LiteralPath $Path -Raw) -csplit '(?m)^(?=\[)' |
@@ -288,8 +329,12 @@ if ($SkipBuild) {
     } { cargo build --release --locked }
 }
 
-Assert-BuildId 'dairi.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
-Assert-BuildId 'dairi-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+$exeBytes = [IO.File]::ReadAllBytes($exe)
+$launcherBytes = [IO.File]::ReadAllBytes($launcherExe)
+Assert-BuildId 'dairi.exe' $exeBytes $buildId
+Assert-BuildId 'dairi-launcher.exe' $launcherBytes $buildId
+Assert-NoOpSecLeaks 'dairi.exe' $exeBytes $repo
+Assert-NoOpSecLeaks 'dairi-launcher.exe' $launcherBytes $repo
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
@@ -431,7 +476,9 @@ try {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
-            Assert-BuildId "zipped $name" $memory.ToArray() $buildId
+            $zippedBytes = $memory.ToArray()
+            Assert-BuildId "zipped $name" $zippedBytes $buildId
+            Assert-NoOpSecLeaks "zipped $name" $zippedBytes $repo
         }
     } finally {
         $archive.Dispose()

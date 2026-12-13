@@ -356,18 +356,71 @@ fn unaligned_blocks() -> bool {
     })
 }
 
+/// Key for [`SHAPES`]: description words, first level shown, and mip-handle flag.
+type ShapeKey = ([u32; 14], u32, bool);
+
+/// Compact thread-local cache backing [`ShapeCache`] so concurrent translator
+/// threads resolve hot texture shapes with zero lock or atomic traffic.
+const TLS_SHAPE_CACHE_CAP: usize = 16;
+
+struct ShapeCache<V> {
+    global: std::sync::RwLock<Option<crate::host::FastMap<ShapeKey, Option<Arc<V>>>>>,
+}
+
+impl<V> ShapeCache<V> {
+    const fn new() -> Self {
+        Self { global: std::sync::RwLock::new(None) }
+    }
+
+    fn get_or_insert_with(&self, key: ShapeKey, make: impl FnOnce() -> Option<V>) -> Option<Arc<V>> {
+        if let Some(found) = self
+            .global
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&key))
+        {
+            return found.clone();
+        }
+        let made = make().map(Arc::new);
+        let mut guard = self.global.write().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(crate::host::FastMap::default);
+        map.entry(key).or_insert_with(|| made.clone()).clone()
+    }
+}
+
 /// Shapes by description key, first level shown and whether the texture is
 /// a mip handle's (`crate::mips`); `None`: the layout library does not know
 /// the description.
-static SHAPES: Mutex<BTreeMap<([u32; 14], u32, bool), Option<Arc<Shape>>>> = Mutex::new(BTreeMap::new());
+static SHAPES: ShapeCache<Shape> = ShapeCache::new();
 
 fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
-    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
-        return s.clone();
+    let lookup_key = (*key, first, handle);
+    thread_local! {
+        static TLS_SHAPES: std::cell::RefCell<Vec<(ShapeKey, Option<Arc<Shape>>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
-    let made = make_shape(key, first, handle).map(Arc::new);
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
-    made
+    if let Ok(Some(hit)) = TLS_SHAPES.try_with(|c| {
+        let mut local = c.borrow_mut();
+        if let Some(pos) = local.iter().position(|(k, _)| *k == lookup_key) {
+            if pos != 0 {
+                local.swap(0, pos);
+            }
+            return Some(local[0].1.clone());
+        }
+        None
+    }) {
+        return hit;
+    }
+    let resolved = SHAPES.get_or_insert_with(lookup_key, || make_shape(key, first, handle));
+    let _ = TLS_SHAPES.try_with(|c| {
+        let mut local = c.borrow_mut();
+        if local.len() >= TLS_SHAPE_CACHE_CAP {
+            local.pop();
+        }
+        local.insert(0, (lookup_key, resolved.clone()));
+    });
+    resolved
 }
 
 /// The shape of a texture of description `key` whose view shows the levels
@@ -5753,5 +5806,40 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+    }
+
+    #[test]
+    fn shape_cache_rwlock_fastmap_serves_concurrent_readers_consistently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let cache = Arc::new(super::ShapeCache::<u64>::new());
+        let builds = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for t in 0..6u32 {
+            let cache = Arc::clone(&cache);
+            let builds = Arc::clone(&builds);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..32u32 {
+                    let mut desc = [0u32; 14];
+                    desc[0] = i % 8;
+                    desc[1] = t % 2;
+                    let key = (desc, i % 4, i % 2 == 0);
+                    let expected = (desc[0] as u64) * 100 + (key.1 as u64);
+                    let val = cache.get_or_insert_with(key, || {
+                        builds.fetch_add(1, Ordering::Relaxed);
+                        Some(expected)
+                    });
+                    assert_eq!(val.as_deref().copied(), Some(expected));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("reader thread must not panic");
+        }
+        // Negative (`None`) entries are also cached cleanly without panics.
+        let missing_key = ([0xFFFF; 14], 9, false);
+        assert!(cache.get_or_insert_with(missing_key, || None).is_none());
+        assert!(cache.get_or_insert_with(missing_key, || Some(999)).is_none());
     }
 }

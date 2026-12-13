@@ -729,7 +729,6 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
@@ -775,23 +774,13 @@ mod sampler {
                 }
                 return Panel { columns: COLUMNS, rows };
             }
-            // The frames' times, a bar each, the top of the graph the
-            // longest (at least 33.3 ms, a frame at 30 fps); one more than
-            // half again as long as the median is a hitch.
-            let mut sorted: Vec<f32> = self.times.iter().copied().collect();
-            sorted.sort_by(f32::total_cmp);
-            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
-            let top = longest.max(1000.0 / 30.0);
-            let bars = self
-                .times
-                .iter()
-                .map(|&ms| {
-                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
-                    ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
-                })
-                .collect();
+            // Live 120-frame frametime sparkline in Crimson Carbon #e11d48
+            // with 16.7 ms (60 FPS) and 33.3 ms (30 FPS) horizontal reference guides.
+            let recent: Vec<f32> = self.times.iter().copied().collect();
+            let (samples, guides, top_ms) = build_frametime_sparkline(&recent);
+            rows.push(line("frametime", format!("16.7 / 33.3 ms (top {top_ms:.0})"), Tone::Dim));
             rows.push(Row {
-                band: Band::Bars(bars),
+                band: Band::Sparkline { samples, guides },
                 spans: Vec::new(),
             });
             // The last minute's frames: the slowest hundredth and the
@@ -864,6 +853,37 @@ mod sampler {
     }
 
     const CRIMSON_RGB: [u8; 3] = [0xe1, 0x1d, 0x48];
+    const GUIDE_60_RGB: [u8; 3] = [0x33, 0x73, 0x4c];
+    const GUIDE_30_RGB: [u8; 3] = [0x82, 0x62, 0x20];
+    const SPARKLINE_MIN_TOP_MS: f32 = 40.0;
+    const TARGET_60_MS: f32 = 1000.0 / 60.0;
+    const TARGET_30_MS: f32 = 1000.0 / 30.0;
+
+    fn build_frametime_sparkline(times: &[f32]) -> (Vec<(u8, Tone)>, Vec<(u8, [u8; 3])>, f32) {
+        let slice = if times.len() > GRAPH { &times[times.len() - GRAPH..] } else { times };
+        let mut sorted: Vec<f32> = slice.to_vec();
+        sorted.sort_by(f32::total_cmp);
+        let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+        let longest = slice.iter().copied().fold(0.0f32, f32::max);
+        let top = longest.max(SPARKLINE_MIN_TOP_MS);
+        let to_u8 = |ms: f32| ((ms / top * 255.0).round().clamp(0.0, 255.0)) as u8;
+        let samples = slice
+            .iter()
+            .map(|&ms| {
+                let tone = if ms > 1.5 * median && ms > 20.0 {
+                    Tone::Fixed
+                } else {
+                    Tone::Rgb(CRIMSON_RGB)
+                };
+                (to_u8(ms), tone)
+            })
+            .collect();
+        let guides = vec![
+            (to_u8(TARGET_60_MS), GUIDE_60_RGB),
+            (to_u8(TARGET_30_MS), GUIDE_30_RGB),
+        ];
+        (samples, guides, top)
+    }
 
     fn bottleneck_tag(cpu_prep_ms: f32, gpu_wait_ms: f32) -> (&'static str, Tone) {
         if cpu_prep_ms >= 4.0 && cpu_prep_ms > gpu_wait_ms * 1.25 {
@@ -1007,6 +1027,38 @@ mod sampler {
                     assert!(label.len() + 1 + value.len() <= COLUMNS as usize, "row too wide: {label} {value}");
                 }
             }
+        }
+
+        #[test]
+        fn frametime_sparkline_caps_at_120_frames_with_crimson_and_16_7_33_3_guides() {
+            let mut times = vec![12.0f32; 90];
+            times.extend(std::iter::repeat_n(22.0f32, 59));
+            times.push(35.0); // spike at newest frame (> 1.5 * median)
+            let (samples, guides, top) = build_frametime_sparkline(&times);
+            assert_eq!(samples.len(), 120);
+            assert!((top - 40.0).abs() < 0.01);
+            assert_eq!(samples[0].1, Tone::Rgb([0xe1, 0x1d, 0x48]));
+            assert_eq!(samples[119].1, Tone::Fixed);
+            assert_eq!(guides.len(), 2);
+            // 16.6667 / 40.0 * 255 ~= 106; 33.3333 / 40.0 * 255 ~= 213.
+            assert!((i32::from(guides[0].0) - 106).abs() <= 1);
+            assert!((i32::from(guides[1].0) - 213).abs() <= 1);
+            // Guide Y order: 33.3 ms guide sits higher (smaller Y) than 16.7 ms guide.
+            let y60 = super::super::super::sparkline_y(43, 42, guides[0].0);
+            let y30 = super::super::super::sparkline_y(43, 42, guides[1].0);
+            assert!(y30 < y60 && y60 < 43);
+            // Rasterize end-to-end with Band::Sparkline and verify Crimson Carbon pixels exist.
+            let panel = Panel {
+                columns: COLUMNS,
+                rows: vec![Row {
+                    band: Band::Sparkline { samples, guides },
+                    spans: Vec::new(),
+                }],
+            };
+            let pic = super::super::super::raster(&panel, super::super::super::Look::corner(1.0));
+            assert!(pic.pixels.contains(&[0xe1, 0x1d, 0x48]));
+            assert!(pic.pixels.contains(&GUIDE_60_RGB));
+            assert!(pic.pixels.contains(&GUIDE_30_RGB));
         }
     }
 }

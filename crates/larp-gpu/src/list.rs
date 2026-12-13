@@ -208,6 +208,27 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// Visits all host lists of a closed title list in order without allocating a `Vec`.
+/// Stops early and returns `false` if `f` returns `false`.
+pub(crate) fn visit_host_lists_of(this: This, mut f: impl FnMut(&crate::host::HostList) -> bool) -> bool {
+    if this.is_null() {
+        return true;
+    }
+    // SAFETY: the title passes one of our lists, closed: nothing records into it.
+    let list = unsafe { &*this.cast::<List>() };
+    for p in &list.earlier {
+        if !f(&p.host) {
+            return false;
+        }
+    }
+    if let Some(host) = list.host.as_ref()
+        && !f(host)
+    {
+        return false;
+    }
+    true
+}
+
 /// All the host lists a closed title list was recorded into, in order: its
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
@@ -1373,13 +1394,14 @@ extern "system" fn copy_texture_region(
             };
             placed
         } else {
-            let Some((buffer, staging)) = list.upload(host, bytes) else {
+            // D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT = 512 bytes for texture footprint copies.
+            let Some((buffer, offset, staging)) = list.upload_aligned(host, bytes, 512) else {
                 return;
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
             list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
-            (buffer, 0)
+            (buffer, offset)
         };
         from.resource = buffer.as_raw().cast_const().cast();
         from.footprint.offset = offset;
@@ -2446,6 +2468,22 @@ fn count_draw() {
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
+/// Classifies whether an `ExecuteIndirect` command signature is a standard
+/// single-argument form (`DrawInstanced` stride>=16, `DrawIndexedInstanced`
+/// stride>=20, `Dispatch`/`DispatchSingle`/`DispatchMesh` stride>=12) that
+/// `State::execute_indirect` natively translates. When such a signature fails
+/// to execute (`ran == false`), the cause is transient (async-compiling or
+/// skipped PSO / unmapped scratch) rather than an unsupported signature layout.
+fn is_supported_single_arg_indirect(args: &[[u32; 4]], stride: u32) -> bool {
+    let [[kind, ..]] = args else { return false };
+    match *kind {
+        0 => stride >= 16,      // D3D12_INDIRECT_ARGUMENT_TYPE_DRAW
+        1 => stride >= 20,      // D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
+        2 | 10 | 105 => stride >= 12, // DISPATCH, DISPATCH_MESH, Xbox DISPATCH_SINGLE
+        _ => false,
+    }
+}
+
 extern "system" fn execute_indirect(
     this: This,
     signature: This,
@@ -2456,6 +2494,9 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    if max == 0 {
+        return;
+    }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
@@ -2501,14 +2542,27 @@ extern "system" fn execute_indirect(
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key)
     });
     if first {
-        tracing::warn!(
-            stride,
-            ?args,
-            max,
-            address = ?address.map(|a| format!("{a:#x}")),
-            counted = !count.is_null(),
-            "indirect execution: dropped (said once per signature)"
-        );
+        let supported_sig =
+            is_supported_single_arg_indirect(args, stride) && address.is_some() && (count.is_null() || counter.is_some());
+        if supported_sig {
+            tracing::debug!(
+                stride,
+                ?args,
+                max,
+                address = ?address.map(|a| format!("{a:#x}")),
+                counted = !count.is_null(),
+                "indirect execution: transient skip on supported signature (async/skipped pipeline; said once)"
+            );
+        } else {
+            tracing::warn!(
+                stride,
+                ?args,
+                max,
+                address = ?address.map(|a| format!("{a:#x}")),
+                counted = !count.is_null(),
+                "indirect execution: unsupported signature dropped (said once per signature)"
+            );
+        }
     }
 }
 
@@ -2969,3 +3023,22 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod indirect_sig_tests {
+    use super::is_supported_single_arg_indirect;
+
+    #[test]
+    fn classifies_standard_draw_indexed_and_dispatch_signatures_separately_from_multi_arg() {
+        assert!(is_supported_single_arg_indirect(&[[0, 0, 0, 0]], 16));
+        assert!(is_supported_single_arg_indirect(&[[1, 0, 0, 0]], 20));
+        assert!(is_supported_single_arg_indirect(&[[2, 0, 0, 0]], 12));
+        assert!(is_supported_single_arg_indirect(&[[10, 0, 0, 0]], 12));
+        assert!(is_supported_single_arg_indirect(&[[105, 0, 0, 0]], 12));
+        // Undersized strides or multi-argument root-constant signatures are unsupported.
+        assert!(!is_supported_single_arg_indirect(&[[0, 0, 0, 0]], 12));
+        assert!(!is_supported_single_arg_indirect(&[[1, 0, 0, 0]], 16));
+        assert!(!is_supported_single_arg_indirect(&[[5, 0, 0, 0], [1, 0, 0, 0]], 24));
+        assert!(!is_supported_single_arg_indirect(&[], 16));
+    }
+}

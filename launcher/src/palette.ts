@@ -240,12 +240,16 @@ export function hasCustomTokenOverrides(theme: Theme): boolean {
 export function buildThemeForPreset(id: PresetId, current?: Theme): Theme {
   const preset = getPreset(id)
   const heroBackdrop = current?.heroBackdrop ?? true
+  const backdropMode = current?.backdropMode ?? (heroBackdrop ? 'classic' : 'carbon')
+  const customBackdropPath = current?.customBackdropPath ?? ''
   const backdropOpacity = Math.min(85, Math.max(35, Math.round(current?.backdropOpacity ?? 75)))
   if (id === 'ink') {
     return {
       preset: preset.backendPreset,
       colors: { ...preset.tokens },
       heroBackdrop,
+      backdropMode,
+      customBackdropPath,
       backdropOpacity,
     }
   }
@@ -253,6 +257,8 @@ export function buildThemeForPreset(id: PresetId, current?: Theme): Theme {
     preset: preset.backendPreset,
     colors: {},
     heroBackdrop,
+    backdropMode,
+    customBackdropPath,
     backdropOpacity,
   }
 }
@@ -285,7 +291,9 @@ export function applyThemeToDocument(theme: Theme): void {
   root.dataset.theme = active
   const opacity = Math.min(85, Math.max(35, Math.round(theme.backdropOpacity ?? 75)))
   root.style.setProperty('--hero-backdrop-opacity', (opacity / 100).toFixed(2))
-  root.dataset.heroBackdrop = theme.heroBackdrop === false ? 'off' : 'on'
+  const mode = theme.backdropMode ?? (theme.heroBackdrop === false ? 'carbon' : 'classic')
+  root.dataset.heroBackdrop = mode === 'carbon' ? 'off' : 'on'
+  root.dataset.backdropMode = mode
   const resolved = resolveEffectiveTokens(theme)
   for (const { key } of THEME_TOKENS) {
     const custom = theme.colors[key]

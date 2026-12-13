@@ -4,6 +4,7 @@ mod bindings;
 mod config;
 mod hardware;
 mod pcsetup;
+mod power;
 mod process;
 mod runtimes;
 mod save_import;
@@ -83,6 +84,7 @@ struct ModsStatus {
     has_nighthawk: bool,
     dir: String,
     entries: Vec<ModEntry>,
+    conflicts: Vec<power::ModConflict>,
 }
 
 /// Validates a single-segment mod filename (no path traversal) and returns
@@ -138,11 +140,12 @@ fn resolve_mods_dir(state: &Launcher, larp_exe: &Path) -> PathBuf {
     root.join("mods")
 }
 
-fn scan_mods_dir(dir: &Path) -> ModsStatus {
+fn scan_mods_dir(dir: &Path, runtime_root: &Path) -> ModsStatus {
     let mut entries = Vec::new();
     let mut count = 0usize;
     let mut disabled_count = 0usize;
     let mut has_nighthawk = false;
+    let mut enabled_names = Vec::new();
     if let Ok(read_dir) = fs::read_dir(dir) {
         for entry in read_dir.flatten() {
             let path = entry.path();
@@ -160,6 +163,7 @@ fn scan_mods_dir(dir: &Path) -> ModsStatus {
             if enabled {
                 count += 1;
                 has_nighthawk |= is_nighthawk;
+                enabled_names.push(name.clone());
             } else {
                 disabled_count += 1;
             }
@@ -178,16 +182,18 @@ fn scan_mods_dir(dir: &Path) -> ModsStatus {
             .then_with(|| b.is_nighthawk.cmp(&a.is_nighthawk))
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
+    let conflicts = power::detect_mod_conflicts(runtime_root, &enabled_names);
     ModsStatus {
         count,
         disabled_count,
         has_nighthawk,
         dir: dir.to_string_lossy().into_owned(),
         entries,
+        conflicts,
     }
 }
 
-fn toggle_mod_in_dir(dir: &Path, file_name: &str) -> Result<ModsStatus> {
+fn toggle_mod_in_dir(dir: &Path, runtime_root: &Path, file_name: &str) -> Result<ModsStatus> {
     let (next_name, _) = toggled_mod_filename(file_name)?;
     let src = dir.join(file_name);
     let dst = dir.join(&next_name);
@@ -195,13 +201,14 @@ fn toggle_mod_in_dir(dir: &Path, file_name: &str) -> Result<ModsStatus> {
     ensure!(!dst.exists(), "Target mod file already exists: {next_name}");
     fs::rename(&src, &dst)
         .with_context(|| format!("Renaming {file_name} to {next_name}"))?;
-    Ok(scan_mods_dir(dir))
+    Ok(scan_mods_dir(dir, runtime_root))
 }
 
 #[tauri::command]
 fn mods_status(state: State<'_, Launcher>, larp_exe: PathBuf) -> ModsStatus {
+    let root = process::runtime_dir(&larp_exe).unwrap_or_else(|_| state.base.clone());
     let dir = resolve_mods_dir(&state, &larp_exe);
-    scan_mods_dir(&dir)
+    scan_mods_dir(&dir, &root)
 }
 
 #[tauri::command]
@@ -211,8 +218,9 @@ fn toggle_mod(state: State<'_, Launcher>, larp_exe: PathBuf, file_name: String) 
             !state.runner.busy(),
             "Stop DAIRI before enabling or disabling mods."
         );
+        let root = process::runtime_dir(&larp_exe).unwrap_or_else(|_| state.base.clone());
         let dir = resolve_mods_dir(&state, &larp_exe);
-        toggle_mod_in_dir(&dir, &file_name)
+        toggle_mod_in_dir(&dir, &root, &file_name)
     })())
 }
 
@@ -302,13 +310,21 @@ fn start_process(
     config: Config,
     kind: process::Kind,
     changes: Values,
+    safe_mode: Option<bool>,
 ) -> Reply<()> {
     let _operation = state
         .operations
         .try_lock()
         .map_err(|_| "Runtime installation is in progress".to_owned())?;
     let _settings = state.settings_io.lock().unwrap();
-    reply(state.runner.start(app, &state.base, config, kind, changes))
+    reply(state.runner.start(
+        app,
+        &state.base,
+        config,
+        kind,
+        changes,
+        safe_mode.unwrap_or(false),
+    ))
 }
 
 #[tauri::command]
@@ -495,6 +511,81 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     })())
 }
 
+#[tauri::command]
+fn open_quick_folder(state: State<'_, Launcher>, config: Config, target: String) -> Reply<()> {
+    reply((|| {
+        let dir = match target.as_str() {
+            "logs" => state.base.join("logs"),
+            "saves" => config.paths.data_dir.join("7952987A"),
+            "cache" => config.paths.cache_dir.clone(),
+            _ => anyhow::bail!("Unknown folder target"),
+        };
+        fs::create_dir_all(&dir).with_context(|| format!("Creating {}", dir.display()))?;
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(dir)
+            .spawn()
+            .context("Opening folder in Explorer")?;
+        Ok(())
+    })())
+}
+
+#[tauri::command]
+fn read_custom_backdrop(path: PathBuf) -> Reply<String> {
+    reply(power::read_custom_backdrop_data_uri(&path))
+}
+
+#[tauri::command]
+fn list_benchmarks(state: State<'_, Launcher>, config: Config) -> power::BenchmarkHistory {
+    let mut dirs = vec![state.base.join("logs")];
+    if let Ok(root) = process::runtime_dir(&config.paths.larp_exe) {
+        dirs.push(root.join("logs"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("larp").join("logs"));
+    }
+    let hw = hardware::detect();
+    let gpu = hw.gpu.as_deref().unwrap_or("Detected GPU");
+    let ram_gb = hw.total_ram_bytes.map_or(0, |b| b >> 30);
+    let username = std::env::var("USERNAME").ok();
+    power::build_benchmark_history(&dirs, gpu, ram_gb, hw.logical_cores, username.as_deref())
+}
+
+#[tauri::command]
+fn export_profile(state: State<'_, Launcher>, config: Config, path: PathBuf) -> Reply<()> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(power::export_profile_bundle(&path, &config, &state.base))
+}
+
+#[tauri::command]
+fn import_profile(state: State<'_, Launcher>, config: Config, path: PathBuf) -> Reply<Config> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(power::import_profile_bundle(&path, &config, &state.base))
+}
+
+#[tauri::command]
+fn storage_info(state: State<'_, Launcher>, config: Config) -> power::StorageInfo {
+    power::inspect_storage(&config.paths.cache_dir, &config.paths.data_dir, &state.base)
+}
+
+#[tauri::command]
+fn clear_stale_temp(state: State<'_, Launcher>, config: Config) -> Reply<power::StorageInfo> {
+    reply((|| {
+        ensure!(
+            !state.runner.busy(),
+            "Stop DAIRI before clearing temporary files."
+        );
+        Ok(power::clear_stale_temp_files(
+            &config.paths.cache_dir,
+            &config.paths.data_dir,
+            &state.base,
+        ))
+    })())
+}
+
 /// The build's identity (`build.rs`), kept in the executable as
 /// `DAIRI-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
 #[used]
@@ -558,6 +649,13 @@ fn main() {
             check_update,
             install_update,
             open_logs,
+            open_quick_folder,
+            read_custom_backdrop,
+            list_benchmarks,
+            export_profile,
+            import_profile,
+            storage_info,
+            clear_stale_temp,
             open_link,
             pc_checks,
             pc_fix,
@@ -602,10 +700,11 @@ fn mods_scan_and_toggle_enable_disable_safely_and_reject_traversal() {
     fs::write(dir.join("camera.asi.disabled"), b"cam").unwrap();
     fs::write(dir.join("readme.txt"), b"ignore").unwrap();
 
-    let st = scan_mods_dir(dir);
+    let st = scan_mods_dir(dir, dir);
     assert_eq!(st.count, 1);
     assert_eq!(st.disabled_count, 1);
     assert!(st.has_nighthawk);
+    assert!(st.conflicts.is_empty());
     assert_eq!(st.entries.len(), 2);
     assert_eq!(st.entries[0].name, "NightHAWK.dll");
     assert!(st.entries[0].enabled && st.entries[0].is_nighthawk);
@@ -613,20 +712,20 @@ fn mods_scan_and_toggle_enable_disable_safely_and_reject_traversal() {
     assert!(!st.entries[1].enabled);
 
     // Disable NightHAWK.dll -> NightHAWK.dll.disabled
-    let st2 = toggle_mod_in_dir(dir, "NightHAWK.dll").unwrap();
+    let st2 = toggle_mod_in_dir(dir, dir, "NightHAWK.dll").unwrap();
     assert_eq!(st2.count, 0);
     assert_eq!(st2.disabled_count, 2);
     assert!(!st2.has_nighthawk);
     assert!(dir.join("NightHAWK.dll.disabled").is_file());
 
     // Re-enable camera.asi.disabled -> camera.asi
-    let st3 = toggle_mod_in_dir(dir, "camera.asi.disabled").unwrap();
+    let st3 = toggle_mod_in_dir(dir, dir, "camera.asi.disabled").unwrap();
     assert_eq!(st3.count, 1);
     assert_eq!(st3.disabled_count, 1);
     assert!(dir.join("camera.asi").is_file());
 
     // Reject path traversal and non-mod extensions
-    assert!(toggle_mod_in_dir(dir, "../NightHAWK.dll").is_err());
-    assert!(toggle_mod_in_dir(dir, "sub\\mod.dll").is_err());
-    assert!(toggle_mod_in_dir(dir, "readme.txt").is_err());
+    assert!(toggle_mod_in_dir(dir, dir, "../NightHAWK.dll").is_err());
+    assert!(toggle_mod_in_dir(dir, dir, "sub\\mod.dll").is_err());
+    assert!(toggle_mod_in_dir(dir, dir, "readme.txt").is_err());
 }

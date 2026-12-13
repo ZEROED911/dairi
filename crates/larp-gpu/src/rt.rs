@@ -197,28 +197,35 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
-/// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
+/// Parses `DAIRI_RT` / `LARP_RT`: `"off"` / `"0"` / `"false"` disables host BVH
+/// builds and traces rays against an empty TLAS (`Max FPS` mode); `"hardware"`
+/// (default) runs native DXR 1.1 ray tracing.
+fn parse_rt_off(raw: Option<&str>) -> (bool, bool) {
+    match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "off" | "0" | "false" | "disabled" => (true, true),
+        "" | "hardware" | "on" | "1" | "true" => (false, true),
+        _ => (false, false),
+    }
+}
+
+/// `DAIRI_RT=off` / `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| {
-        let value = std::env::var("LARP_RT").unwrap_or_default();
-        match value.trim().to_ascii_lowercase().as_str() {
-            "off" => {
-                tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
-                true
-            }
-            "" | "hardware" => false,
-            value => {
-                tracing::warn!(value, "host ray tracing: invalid LARP_RT, using hardware");
-                false
-            }
+        let value = crate::env_var("RT").unwrap_or_default();
+        let (is_off, valid) = parse_rt_off(Some(&value));
+        if is_off {
+            tracing::info!("host ray tracing: DAIRI_RT=off, rays trace against an empty TLAS");
+        } else if !valid {
+            tracing::warn!(value, "host ray tracing: invalid DAIRI_RT/LARP_RT, using hardware");
         }
+        is_off
     })
 }
 
 /// Minimum aligned size for the title's bookkeeping while BVH builds are off.
 const OFF_SIZE: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
-static OFF_SLOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+static OFF_SLOTS: std::sync::RwLock<Option<crate::host::FastSet<u64>>> = std::sync::RwLock::new(None);
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
@@ -951,7 +958,9 @@ static MAP: std::sync::RwLock<Option<BTreeMap<u64, Structure>>> = std::sync::RwL
 /// The last answer of each post-build slot of the title's staging buffer (its
 /// address): the layer buffer holding the compacted size and where in its mapping. The title
 /// numbers the slots from 0 in every build call, so at most its per-call limit of them exist.
-static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, usize)>> = Mutex::new(BTreeMap::new());
+/// Uses `RwLock<Option<FastMap>>` for lock-shared O(1) lookups without BTree pointer chasing.
+static SLOTS: std::sync::RwLock<Option<crate::host::FastMap<u64, (Arc<PostBuild>, usize)>>> =
+    std::sync::RwLock::new(None);
 
 /// The title copies `len` bytes from `from` to `to` on `l` (its `CopyBufferRegion`). True if
 /// `from` is a post-build slot the host answered ([`give_sizes`]): the title's copy of a
@@ -963,12 +972,23 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     if len != 8 {
         return false;
     }
-    if off() && OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(from as u64)) {
+    if off()
+        && OFF_SLOTS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.contains(&(from as u64)))
+    {
         l.defer_write(to as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
         C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         return true;
     }
-    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
+    let Some((post, at)) = SLOTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&(from as u64)).cloned())
+    else {
         return false;
     };
     l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);
@@ -2410,7 +2430,11 @@ fn answer_off(list: usize, count: u64, descs: u64) {
             }
             crate::bufobj::destination(dest as usize, 8);
             l.defer_write(dest as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
-            OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest);
+            OFF_SLOTS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(crate::host::FastSet::default)
+                .insert(dest);
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     });
@@ -4150,7 +4174,11 @@ fn give_sizes(
             if crate::regions::owned(dest as usize, 8) {
                 let from = post.data as usize + 8 * *slot as usize;
                 l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
-                SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, (post.clone(), from));
+                SLOTS
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(crate::host::FastMap::default)
+                    .insert(dest, (post.clone(), from));
                 continue;
             }
             let Some(copy) = crate::shadow::find(dest, 8).filter(|c| c.left(dest) >= 8 && !c.owned() && !c.uploaded())
@@ -6331,5 +6359,17 @@ mod triangles_shader_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+
+    #[test]
+    fn parse_rt_off_supports_hardware_and_off_modes() {
+        assert_eq!(parse_rt_off(None), (false, true));
+        assert_eq!(parse_rt_off(Some("")), (false, true));
+        assert_eq!(parse_rt_off(Some("hardware")), (false, true));
+        assert_eq!(parse_rt_off(Some("Hardware")), (false, true));
+        assert_eq!(parse_rt_off(Some("off")), (true, true));
+        assert_eq!(parse_rt_off(Some("OFF")), (true, true));
+        assert_eq!(parse_rt_off(Some("0")), (true, true));
+        assert_eq!(parse_rt_off(Some("bogus")), (false, false));
     }
 }

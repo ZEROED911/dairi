@@ -53,6 +53,13 @@ pub enum Band {
     /// the right margin: each bar's height (255 the row's) and colour.
     /// Its spans are not drawn.
     Bars(Vec<(u8, Tone)>),
+    /// A continuous frametime sparkline across the row (oldest left, newest
+    /// right) with horizontal reference guide lines (e.g. 16.7 ms / 33.3 ms).
+    /// Its spans are not drawn.
+    Sparkline {
+        samples: Vec<(u8, Tone)>,
+        guides: Vec<(u8, [u8; 3])>,
+    },
     /// A row of two lines' height whose first span is drawn at twice the
     /// size (each of its characters takes two columns); the other spans
     /// stand on its baseline.
@@ -469,10 +476,17 @@ fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
         Band::Title => TITLE_H,
         Band::Rule => RULE_H,
-        Band::Bars(_) | Band::Head => 2 * look.row,
+        Band::Bars(_) | Band::Sparkline { .. } | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
         Band::Plain | Band::Selected => look.row,
     }
+}
+
+/// Maps a normalized sparkline sample or guide height (`0..=255`) to its
+/// unscaled Y coordinate inside `[base - usable, base]`.
+pub(crate) fn sparkline_y(base: u32, usable: u32, height: u8) -> u32 {
+    let lift = ((u32::from(height) * usable + 127) / 255).min(usable);
+    base.saturating_sub(lift)
 }
 
 /// Where the first row starts before scaling: a title row against the
@@ -567,6 +581,52 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
                     fill(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
                     x += 3;
+                }
+                y += rh;
+                continue;
+            }
+            Band::Sparkline { samples, guides } => {
+                // Continuous 120-frame frametime sparkline in slots of 3 unscaled
+                // pixels per sample with horizontal reference guide lines.
+                let (left, right) = (look.margin, w - look.margin);
+                let plot_top = y + 1;
+                let base = y + rh - 1;
+                let usable = rh.saturating_sub(2);
+                let plot_bg = blend(p.bg, p.surface, 0.45);
+                fill(px(left), px(plot_top), px(right), px(base), plot_bg);
+                fill(px(left), px(base), px(right), y1, p.border);
+                let shown = samples.len().min(((right - left) / 3) as usize);
+                let start_x = right - shown as u32 * 3;
+                // 1. Subtle crimson fill under the curve first.
+                for (idx, &(tall, tone_of)) in samples[samples.len() - shown..].iter().enumerate() {
+                    let sx = start_x + idx as u32 * 3;
+                    let sy = sparkline_y(base, usable, tall);
+                    let colour = tone(tone_of);
+                    let fill_col = blend(plot_bg, colour, 0.22);
+                    if sy < base {
+                        fill(px(sx), px(sy), px(sx + 3), px(base), fill_col);
+                    }
+                }
+                // 2. Dashed horizontal reference guide lines (16.7 ms / 33.3 ms) visible over the fill.
+                for &(guide_h, guide_rgb) in guides {
+                    let gy = px(sparkline_y(base, usable, guide_h));
+                    let mut gx = left;
+                    while gx < right {
+                        let gx1 = (gx + 3).min(right);
+                        fill(px(gx), gy, px(gx1), (gy + one).min(y1), guide_rgb);
+                        gx += 6;
+                    }
+                }
+                // 3. Crisp connected 2px sparkline stroke on top.
+                let mut prev_y: Option<u32> = None;
+                for (idx, &(tall, tone_of)) in samples[samples.len() - shown..].iter().enumerate() {
+                    let sx = start_x + idx as u32 * 3;
+                    let sy = sparkline_y(base, usable, tall);
+                    let colour = tone(tone_of);
+                    let stroke_top = prev_y.map_or(sy, |py| py.min(sy));
+                    let stroke_bot = prev_y.map_or(sy + 2, |py| py.max(sy) + 2).min(base + 1);
+                    fill(px(sx), px(stroke_top), px(sx + 3), px(stroke_bot), colour);
+                    prev_y = Some(sy);
                 }
                 y += rh;
                 continue;

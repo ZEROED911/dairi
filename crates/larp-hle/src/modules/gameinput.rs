@@ -459,16 +459,56 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key (F9) and 30-second benchmark key (F11)
-/// (`larp_gpu::overlay::perf`): rising edge triggers each; the title never sees them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerfHotkey {
+    None,
+    ToggleOverlay,
+    EmergencyVramPurge,
+}
+
+fn classify_f9_hotkey(keys: &[KeyState]) -> PerfHotkey {
+    const F9: u8 = 0x78;
+    const VK_SHIFT: u8 = 0x10;
+    const VK_CONTROL: u8 = 0x11;
+    const VK_LSHIFT: u8 = 0xA0;
+    const VK_RSHIFT: u8 = 0xA1;
+    const VK_LCONTROL: u8 = 0xA2;
+    const VK_RCONTROL: u8 = 0xA3;
+    if !keys.iter().any(|k| k.virtual_key == F9) {
+        return PerfHotkey::None;
+    }
+    let ctrl = keys
+        .iter()
+        .any(|k| matches!(k.virtual_key, VK_CONTROL | VK_LCONTROL | VK_RCONTROL));
+    let shift = keys
+        .iter()
+        .any(|k| matches!(k.virtual_key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT));
+    if ctrl && shift {
+        PerfHotkey::EmergencyVramPurge
+    } else {
+        PerfHotkey::ToggleOverlay
+    }
+}
+
+/// The performance panel's key (F9), emergency VRAM purge (`Ctrl+Shift+F9`),
+/// and 30-second benchmark key (F11): rising edge triggers each; the title
+/// never sees F9 or F11.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
     const F11: u8 = 0x7A;
     static HELD_F9: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static HELD_F11: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held_f9 = keys.iter().any(|k| k.virtual_key == F9);
+    let f9_action = classify_f9_hotkey(&keys);
+    let held_f9 = f9_action != PerfHotkey::None;
     if HELD_F9.swap(held_f9, Ordering::Relaxed) != held_f9 && held_f9 {
-        larp_gpu::overlay::perf::toggle();
+        match f9_action {
+            PerfHotkey::ToggleOverlay => larp_gpu::overlay::perf::toggle(),
+            PerfHotkey::EmergencyVramPurge => {
+                larp_gpu::cardmem::request_emergency_purge();
+                tracing::info!("hotkey: Ctrl+Shift+F9 scheduled emergency VRAM purge");
+            }
+            PerfHotkey::None => {}
+        }
     }
     let held_f11 = keys.iter().any(|k| k.virtual_key == F11);
     if HELD_F11.swap(held_f11, Ordering::Relaxed) != held_f11 && held_f11 {
@@ -1976,5 +2016,16 @@ mod extended_scan_tests {
         assert_eq!(deb.observe(LastInput::PlayStationPad, 4300), LastInput::KeyboardMouse);
         // Sustained pad usage >=400ms flips back cleanly.
         assert_eq!(deb.observe(LastInput::PlayStationPad, 4420), LastInput::PlayStationPad);
+    }
+
+    #[test]
+    fn ctrl_shift_f9_routes_to_emergency_vram_purge_without_toggling_overlay() {
+        use super::{KeyState, PerfHotkey, classify_f9_hotkey};
+        let key = |vk: u8| KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false };
+        assert_eq!(classify_f9_hotkey(&[]), PerfHotkey::None);
+        assert_eq!(classify_f9_hotkey(&[key(0x78)]), PerfHotkey::ToggleOverlay);
+        assert_eq!(classify_f9_hotkey(&[key(0xA2), key(0x78)]), PerfHotkey::ToggleOverlay);
+        assert_eq!(classify_f9_hotkey(&[key(0xA2), key(0xA0), key(0x78)]), PerfHotkey::EmergencyVramPurge);
+        assert_eq!(classify_f9_hotkey(&[key(0x11), key(0x10), key(0x78)]), PerfHotkey::EmergencyVramPurge);
     }
 }

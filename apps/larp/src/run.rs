@@ -147,6 +147,7 @@ pub fn run(
         }
         SleepInhibitGuard
     };
+    let _high_res_timer = larp_hle::modules::placement::acquire_high_res_timer();
     // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
     //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
     //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).

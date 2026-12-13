@@ -600,19 +600,38 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
     }
 }
 
+/// Sanitizes a title depth/motion-vector resource description for our Streamline
+/// input copies so `Alignment = 0` and `ALLOW_DEPTH_STENCIL` is kept ONLY for
+/// strict D3D12 depth-only DXGI formats (`D32_FLOAT`, `D24_UNORM_S8_UINT`,
+/// `D32_FLOAT_S8X24_UINT`, `D16_UNORM`). Stripping unnecessary depth-stencil
+/// flags on typeless/float formats eliminates Streamline's Frame-0
+/// `cloneResource: unsupported alignment 65536 overridden to 0` warning.
+fn sanitize_input_copy_desc(mut desc: D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
+    const D32_FLOAT_S8X24_UINT: i32 = 20;
+    const D32_FLOAT: i32 = 40;
+    const D24_UNORM_S8_UINT: i32 = 45;
+    const D16_UNORM: i32 = 55;
+    desc.Alignment = 0;
+    desc.MipLevels = desc.MipLevels.max(1);
+    desc.DepthOrArraySize = desc.DepthOrArraySize.max(1);
+    let requires_dsv = matches!(
+        desc.Format.0,
+        D32_FLOAT_S8X24_UINT | D32_FLOAT | D24_UNORM_S8_UINT | D16_UNORM
+    );
+    desc.Flags = if requires_dsv {
+        desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+    } else {
+        D3D12_RESOURCE_FLAG_NONE
+    };
+    desc
+}
+
 /// Reuses idle copies of the same shape, or makes a pair in a free slot.
 /// If all six are held by lists or presents, this frame skips generation.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    // As the title's, less what only its own use needs: a copy is written
-    // by copies and read by the feature.
-    let like = |mut desc: D3D12_RESOURCE_DESC| {
-        desc.Alignment = 0;
-        desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        desc
-    };
-    let made_for = [like(depth_desc), like(vectors_desc)];
+    let made_for = [sanitize_input_copy_desc(depth_desc), sanitize_input_copy_desc(vectors_desc)];
     let mut pool = held(&COPIES);
     let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
         CopySlot::Reuse(index) => return Some(pool[index].clone()),
@@ -2178,5 +2197,36 @@ mod tests {
         assert!(should_capture_inputs(0, 2, false, false));
         assert!(should_capture_inputs(0, 0, true, false));
         assert!(should_capture_inputs(0, 0, false, true));
+    }
+
+    #[test]
+    fn sanitize_input_copy_desc_clears_alignment_and_unnecessary_dsv_flags() {
+        use super::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT, sanitize_input_copy_desc,
+        };
+
+        // Typeless R32 depth copy (format 39): strips ALLOW_DEPTH_STENCIL and alignment 65536.
+        let typeless = D3D12_RESOURCE_DESC {
+            Alignment: 65536,
+            Format: DXGI_FORMAT(39),
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let clean = sanitize_input_copy_desc(typeless);
+        assert_eq!(clean.Alignment, 0);
+        assert_eq!(clean.Flags, D3D12_RESOURCE_FLAG_NONE);
+        assert_eq!(clean.MipLevels, 1);
+
+        // Strict D32_FLOAT (format 40): preserves ALLOW_DEPTH_STENCIL while clearing alignment 65536.
+        let strict_d32 = D3D12_RESOURCE_DESC {
+            Alignment: 65536,
+            Format: DXGI_FORMAT(40),
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        };
+        let clean_d32 = sanitize_input_copy_desc(strict_d32);
+        assert_eq!(clean_d32.Alignment, 0);
+        assert_eq!(clean_d32.Flags, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     }
 }

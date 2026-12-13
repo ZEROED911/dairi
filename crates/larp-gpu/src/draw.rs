@@ -1319,10 +1319,10 @@ fn vec_retained_bytes<T>(v: &Vec<T>) -> usize {
 }
 
 fn reuse_built_vec<T>(v: &mut Vec<T>) {
-    if vec_retained_bytes(v) > BUILT_KEEP_BYTES {
-        *v = Vec::new();
-    } else {
-        v.clear();
+    v.clear();
+    let max_elems = (BUILT_KEEP_BYTES / std::mem::size_of::<T>().max(1)).max(1);
+    if v.capacity() > max_elems {
+        v.shrink_to(max_elems);
     }
 }
 
@@ -9183,6 +9183,9 @@ mod lasts_tests {
         oversized.words.reserve(BUILT_KEEP_BYTES / std::mem::size_of::<u32>() + 8);
         oversized.reuse();
         assert!(oversized.retained_bytes() <= 9 * BUILT_KEEP_BYTES);
+        // Bounded shrink_to preserves reusable capacity instead of dropping to 0 every reset.
+        assert!(oversized.records.capacity() > 0);
+        assert!(oversized.words.capacity() > 0);
 
         let mut pool = BuiltPool::default();
         for _ in 0..64 {

@@ -3308,6 +3308,14 @@ fn buffer_srv_on(
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
+/// True when an unordered buffer view declares zero elements (`NumElements == 0`),
+/// which is a valid console no-op slot that maps directly to the host null slot
+/// without triggering a noisy host-refusal warning.
+#[inline]
+fn is_empty_buffer_uav(num_elements: u32) -> bool {
+    num_elements == 0
+}
+
 fn buffer_uav(
     address: u64,
     len: u64,
@@ -3315,6 +3323,20 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32, Option<(crate::shadow::Found, u64, u64)>)> {
     use buffer_null as w;
+    // SAFETY: a buffer view's union member; checked before touching shadow copies.
+    let initial_elements = unsafe { desc.Anonymous.Buffer.NumElements };
+    if is_empty_buffer_uav(initial_elements) {
+        static SAID_EMPTY: std::sync::Once = std::sync::Once::new();
+        SAID_EMPTY.call_once(|| {
+            tracing::debug!(
+                address = format_args!("{address:#x}"),
+                len,
+                "unordered buffer view: count == 0 fast-pathed to null slot"
+            );
+        });
+        null_buffer(w::NO_ELEMENTS);
+        return None;
+    }
     let Some(shadow) = crate::shadow::found(address, len) else {
         null_buffer(w::NO_COPY);
         return None;
@@ -4662,5 +4684,12 @@ mod tests {
         let active = shared_buf.collect_all();
         assert_eq!(active.len(), shared_buf.len());
         assert!(active.windows(2).all(|w| w[0] < w[1]), "collect_all must stay strictly sorted");
+    }
+
+    #[test]
+    fn zero_count_uav_fast_path_identifies_empty_views() {
+        assert!(super::is_empty_buffer_uav(0));
+        assert!(!super::is_empty_buffer_uav(1));
+        assert!(!super::is_empty_buffer_uav(1024));
     }
 }

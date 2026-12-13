@@ -163,24 +163,25 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout.checked_add(end_offset).is_none_or(|end| end > USER_VA_MAX + 0x1_0000) {
         return None;
     }
-    // Reserve once and validate the whole layout before publishing the
-    // new entries. This keeps per-entry pushes and bounds branches out of
-    // the regular table-build path.
+    let mut at = layout + 24;
+    let mut highest = 0u32;
     let start = out.len();
     out.reserve(len);
-    let mut spare = &mut out.spare_capacity_mut()[..len];
-    let mut at = layout + 24;
-    let mut highest = 0;
-    for (class, n) in [SRV, UAV, CBV].into_iter().zip(runs) {
-        let (run, rest) = spare.split_at_mut(n);
-        spare = rest;
-        for entry in run {
-            // SAFETY: the layout's `len` words begin at +24.
-            let word = unsafe { (at as *const u32).read_unaligned() };
-            at += 4;
-            let index = word >> 16 & 0x3FF;
-            highest = highest.max(index);
-            entry.write(index | class << CLASS_SHIFT);
+    // Write decoded entries directly into the reserved spare capacity in a tight
+    // pointer loop (zero per-entry bounds checks or slice-split overhead).
+    let mut dst = out.spare_capacity_mut().as_mut_ptr();
+    for (class, n) in [(SRV << CLASS_SHIFT, runs[0]), (UAV << CLASS_SHIFT, runs[1]), (CBV << CLASS_SHIFT, runs[2])] {
+        for _ in 0..n {
+            // SAFETY: the layout's `len` words begin at +24, and `dst` stays inside
+            // the `len` reserved spare slots of `out`.
+            unsafe {
+                let word = (at as *const u32).read_unaligned();
+                at += 4;
+                let index = (word >> 16) & 0x3FF;
+                highest = highest.max(index);
+                (*dst).write(index | class);
+                dst = dst.add(1);
+            }
         }
     }
     if highest < count {
@@ -190,6 +191,27 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
         append_valid_entries(layout, count, runs, out);
     }
     Some(count)
+}
+
+/// Decodes a table layout using a reusable thread-local scratch buffer (bounded
+/// at 4 KiB capacity so hot 5,000–8,700 draw/frame loops allocate zero times).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn with_tls_entries<R>(described: Described, f: impl FnOnce(u32, &[u32]) -> R) -> Option<R> {
+    const TLS_SCRATCH_MAX_CAP: usize = 1024;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        let count = entries(described, &mut buf)?;
+        let out = f(count, &buf);
+        if buf.capacity() > TLS_SCRATCH_MAX_CAP {
+            buf.clear();
+            buf.shrink_to(TLS_SCRATCH_MAX_CAP);
+        }
+        Some(out)
+    })
 }
 
 /// The malformed layout path compacts the valid entries in the same order.
@@ -271,6 +293,39 @@ mod layout_tests {
         valid[8] = 2;
         filled(0, valid.as_ptr() as u64);
         assert_eq!(noted(0), None);
+    }
+
+    #[test]
+    fn tls_scratch_reuses_capacity_across_repeated_decodes_without_realloc() {
+        let mut layout = [0u8; 40];
+        layout[8] = 16;
+        layout[11] = 2; // 2 SRVs
+        layout[13] = 1; // 1 UAV
+        layout[15] = 1; // 1 CBV
+        // Entry indices in upper 16 bits of each u32 starting at +24:
+        layout[26] = 2;
+        layout[30] = 5;
+        layout[34] = 7;
+        layout[38] = 11;
+
+        let desc = Described::Transient(layout.as_ptr() as u64);
+        let mut first_ptr = 0usize;
+        for iter in 0..16 {
+            let decoded = with_tls_entries(desc, |count, slice| {
+                assert_eq!(count, 16);
+                if iter == 0 {
+                    first_ptr = slice.as_ptr() as usize;
+                } else {
+                    assert_eq!(slice.as_ptr() as usize, first_ptr, "TLS scratch must not reallocate");
+                }
+                slice.to_vec()
+            })
+            .expect("valid layout decodes");
+            assert_eq!(
+                decoded,
+                vec![2 | (SRV << CLASS_SHIFT), 5 | (SRV << CLASS_SHIFT), 7 | (UAV << CLASS_SHIFT), 11 | (CBV << CLASS_SHIFT)]
+            );
+        }
     }
 }
 

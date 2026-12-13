@@ -299,33 +299,92 @@ struct Plan {
     summaries: Vec<Summary>,
 }
 
-/// Fast zero-allocation lower-bound weight estimate for `lists` so small
-/// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
-/// and per-list `Summary` heap allocations completely.
-fn quick_weight(lists: &[This], threshold: u64) -> u64 {
+/// Zero-allocation fast-path summary of a candidate batch before locking
+/// `host.submitted`, cloning `line()`, or allocating `Summary` vectors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct QuickProbe {
+    total_weight: u64,
+    prefix_weight: u64,
+    last_blocks_cuts: bool,
+}
+
+/// Evaluates whether a batch probed without allocations can possibly split into
+/// >= 2 valid groups. Returns `false` for trivial single-group calls (below
+/// `threshold`, trailing `Step::Run`/`setup_sync` which forces `CUT_RUN` on
+/// every cut `1..n`, or prefix `0..n-1` unable to reach the first split target).
+#[inline]
+fn can_ever_split(probe: QuickProbe, groups: usize, threshold: u64) -> bool {
+    if probe.total_weight < threshold || probe.last_blocks_cuts {
+        return false;
+    }
+    let first_target = probe.total_weight >> (groups.saturating_sub(1).max(1));
+    probe.prefix_weight >= first_target
+}
+
+/// Fast zero-allocation batch probe using `visit_host_lists_of` so the ~487
+/// small/single-group calls per 5s skip `Vec<&HostList>`, `FastSet`, `line()`
+/// locking/cloning, and per-list `Summary` heap allocations completely.
+fn quick_probe(lists: &[This], threshold: u64) -> QuickProbe {
     use super::Step;
-    let mut total = 0u64;
-    for &l in lists {
-        for h in crate::list::host_lists_of(l) {
-            let d = h.deferred();
-            total += 1 + d.copies.len() as u64;
-            if total >= threshold {
-                return total;
+    let n = lists.len();
+    if n < 2 {
+        return QuickProbe::default();
+    }
+    let last_list = lists[n - 1];
+    let mut last_blocks_cuts = crate::list::has_setup_sync(last_list);
+    if !last_blocks_cuts {
+        crate::list::visit_host_lists_of(last_list, |h| {
+            if h.deferred().copies.iter().any(|s| matches!(s, Step::Run(_))) {
+                last_blocks_cuts = true;
+                return false;
             }
+            true
+        });
+    }
+    if last_blocks_cuts {
+        return QuickProbe { total_weight: threshold, prefix_weight: 0, last_blocks_cuts: true };
+    }
+    let mut total_weight = 0u64;
+    let mut prefix_weight = 0u64;
+    for (idx, &l) in lists.iter().enumerate() {
+        let is_prefix = idx + 1 < n;
+        crate::list::visit_host_lists_of(l, |h| {
+            let d = h.deferred();
+            let mut w = 1 + d.copies.len() as u64;
             for step in &d.copies {
-                match step {
-                    &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
-                        total += (len >> 16) as u64;
-                        if total >= threshold {
-                            return total;
-                        }
-                    }
-                    _ => {}
+                if let &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) = step {
+                    w += (len >> 16) as u64;
+                }
+            }
+            total_weight += w;
+            if is_prefix {
+                prefix_weight += w;
+            }
+            true
+        });
+    }
+    QuickProbe { total_weight, prefix_weight, last_blocks_cuts: false }
+}
+
+/// Stack-only duplicate check for small slices (avoids `FastSet` heap alloc).
+#[inline]
+fn has_duplicate_list(lists: &[This]) -> bool {
+    if lists.len() <= 8 {
+        for i in 0..lists.len() {
+            let a = lists[i];
+            if a.is_null() {
+                continue;
+            }
+            for &b in &lists[i + 1..] {
+                if a == b {
+                    return true;
                 }
             }
         }
+        return false;
     }
-    total
+    let mut seen = super::FastSet::<This>::default();
+    lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list))
 }
 
 /// Plans the cuts of `lists` (the call's lists that run at once).
@@ -336,8 +395,7 @@ fn plan(lists: &[This]) -> Plan {
 
 fn plan_with(lists: &[This], threshold: u64) -> Plan {
     let n = lists.len();
-    let mut seen = super::FastSet::<This>::default();
-    if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
+    if has_duplicate_list(lists) {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
@@ -455,8 +513,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         return false;
     }
     let threshold = min_weight();
-    if quick_weight(lists, threshold) < threshold {
-        add(SMALL, 1);
+    let probe = quick_probe(lists, threshold);
+    if !can_ever_split(probe, parts(), threshold) {
+        add(if probe.last_blocks_cuts { CUT_RUN } else { SMALL }, 1);
         return false;
     }
     let planning = Instant::now();
@@ -751,6 +810,56 @@ mod tests {
         }
         let read = Summary { reads: vec![(1, 35, 45, K_REFRESH), (0, 40, 50, K_HOST)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[read]), None);
+    }
+
+    #[test]
+    fn small_call_fast_path_skips_trivial_single_groups_with_zero_violations() {
+        // Below threshold -> trivial single group.
+        assert!(!can_ever_split(
+            QuickProbe { total_weight: 200, prefix_weight: 100, last_blocks_cuts: false },
+            3,
+            256,
+        ));
+        // Trailing Step::Run / setup_sync -> CUT_RUN blocks every cut 1..n.
+        assert!(!can_ever_split(
+            QuickProbe { total_weight: 1000, prefix_weight: 800, last_blocks_cuts: true },
+            3,
+            256,
+        ));
+        // Prefix weight below first split target (total >> (groups-1)) -> guaranteed 1 group.
+        assert!(!can_ever_split(
+            QuickProbe { total_weight: 1000, prefix_weight: 200, last_blocks_cuts: false },
+            3,
+            256,
+        ));
+        // Heavy splittable batch passes fast-path probe cleanly.
+        assert!(can_ever_split(
+            QuickProbe { total_weight: 1000, prefix_weight: 400, last_blocks_cuts: false },
+            3,
+            256,
+        ));
+
+        // Verify split groups maintain strictly monotonic order and zero unsent dependencies.
+        let summaries = vec![
+            Summary { weight: 200, writes: vec![(1, 0x1000, 0x2000)], ..Summary::default() },
+            Summary { weight: 200, reads: vec![(2, 0x4000, 0x5000, K_HOST)], ..Summary::default() },
+            Summary { weight: 400, reads: vec![(3, 0x8000, 0x9000, K_FILL)], ..Summary::default() },
+        ];
+        let bounds = cut_bounds_with(&summaries, 3, 256);
+        assert!(bounds.len() >= 3);
+        let mut last_group = None;
+        for g in 0..(bounds.len() - 1) {
+            if let Some(prev) = last_group {
+                assert!(g > prev, "order_violations must remain 0");
+            }
+            last_group = Some(g);
+            let mut prefix = Prefix::default();
+            prefix.take(&summaries[bounds[g]..bounds[g + 1]]);
+            let rest = &summaries[bounds[g + 1]..];
+            if !rest.is_empty() {
+                assert_eq!(rest_reason(&prefix, rest), None, "sent_with_unsent_dependency must remain 0");
+            }
+        }
     }
 }
 

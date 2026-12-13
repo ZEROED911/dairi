@@ -386,6 +386,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    if take_manual_purge_request() {
+        execute_emergency_purge(figures(), "manual");
+    }
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;
@@ -462,6 +465,65 @@ static OVERFLOW: Mutex<OverflowGuard> = Mutex::new(OverflowGuard {
     active: false,
 });
 static IN_OVERFLOW: AtomicBool = AtomicBool::new(false);
+static MANUAL_PURGE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static LAST_PURGE_SUMMARY: Mutex<Option<String>> = Mutex::new(None);
+
+/// Schedules a safe frame-boundary emergency VRAM purge (drops kept mip caches,
+/// trims idle card heaps & GPU_UPLOAD scratch chunks, sweeps idle shadows, and
+/// trims idle staging arenas) to rescue tight 6–12 GB GPUs without restarting.
+/// Triggered via F10 menu or `Ctrl+Shift+F9`.
+pub fn request_emergency_purge() {
+    MANUAL_PURGE_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn take_manual_purge_request() -> bool {
+    MANUAL_PURGE_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// Human-readable status of the most recent emergency VRAM purge (for F10 menu).
+pub fn last_purge_summary() -> Option<String> {
+    LAST_PURGE_SUMMARY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn execute_emergency_purge(f: Option<Figures>, reason: &'static str) {
+    let dropped_mips = crate::mips::emergency_trim();
+    let trimmed_heaps = crate::heaps::trim_all_idle_card_spares();
+    let trimmed_scratch = crate::host::trim_card_spare_chunks();
+    crate::shadow::let_go_idle();
+    crate::shadow::trim_uploads(crate::host::finished(), crate::host::now_ms());
+    let summary_text = format!(
+        "Purged {} MB mips, {} idle heaps, {} MB scratch",
+        dropped_mips >> 20,
+        trimmed_heaps,
+        trimmed_scratch >> 20,
+    );
+    *LAST_PURGE_SUMMARY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(summary_text);
+    if let Some(f) = f {
+        tracing::warn!(
+            reason,
+            used_mb = f.used >> 20,
+            budget_mb = f.budget >> 20,
+            target_mb = f.target() >> 20,
+            dropped_mips_mb = dropped_mips >> 20,
+            trimmed_heaps,
+            trimmed_scratch_mb = trimmed_scratch >> 20,
+            "card memory: executed emergency VRAM reclamation pass"
+        );
+    } else {
+        tracing::info!(
+            reason,
+            dropped_mips_mb = dropped_mips >> 20,
+            trimmed_heaps,
+            trimmed_scratch_mb = trimmed_scratch >> 20,
+            "card memory: executed manual emergency VRAM reclamation pass"
+        );
+    }
+}
 
 /// True while the card is actively recovering from VRAM overflow (used > budget
 /// until dropping back to target). Used by scratch/upload allocators to keep
@@ -478,19 +540,7 @@ fn overflow_tick(f: Figures) {
         fire
     };
     if trigger {
-        let dropped_mips = crate::mips::emergency_trim();
-        let trimmed_heaps = crate::heaps::trim_all_idle_card_spares();
-        let trimmed_scratch = crate::host::trim_card_spare_chunks();
-        crate::shadow::let_go_idle();
-        tracing::warn!(
-            used_mb = f.used >> 20,
-            budget_mb = f.budget >> 20,
-            target_mb = f.target() >> 20,
-            dropped_mips_mb = dropped_mips >> 20,
-            trimmed_heaps,
-            trimmed_scratch_mb = trimmed_scratch >> 20,
-            "card memory: sustained VRAM overflow detected; executed emergency reclamation pass"
-        );
+        execute_emergency_purge(Some(f), "overflow");
     }
 }
 
@@ -938,5 +988,13 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn manual_emergency_purge_request_arms_once_and_drains_cleanly() {
+        assert!(!super::take_manual_purge_request());
+        super::request_emergency_purge();
+        assert!(super::take_manual_purge_request());
+        assert!(!super::take_manual_purge_request());
     }
 }

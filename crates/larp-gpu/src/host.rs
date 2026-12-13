@@ -3163,8 +3163,64 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
+/// Bumped whenever [`trim_card_spare_chunks`] runs so thread-local chunk rings
+/// drop cached `GPU_UPLOAD` chunks on next touch without stalling VRAM recovery.
+static CARD_TRIM_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Bounded per-thread scratch/upload chunk ring so concurrent translator threads
+/// recycle small scratch buffers without contending on the global [`SPARE`] mutex.
+const TLS_CHUNK_RING_MAX: usize = 2;
+
+struct TlsChunkRing<T> {
+    epoch: u64,
+    items: Vec<(T, u64, bool)>,
+}
+
+impl<T> TlsChunkRing<T> {
+    const fn new() -> Self {
+        Self { epoch: 0, items: Vec::new() }
+    }
+
+    fn take(&mut self, size: u64, current_epoch: u64) -> Option<T> {
+        if self.epoch != current_epoch {
+            self.items.retain(|(_, _, card)| !*card);
+            self.epoch = current_epoch;
+        }
+        let pos = self.items.iter().position(|(_, s, _)| *s == size)?;
+        Some(self.items.swap_remove(pos).0)
+    }
+
+    /// Stores `item` in this thread's local ring when there is room (preferring
+    /// PC upload chunks or up to `TLS_CHUNK_RING_MAX` total); spills to caller
+    /// if full so global `SPARE` enforces `SPARE_MOST`.
+    fn give(&mut self, item: T, size: u64, card: bool, current_epoch: u64) -> Option<(T, u64)> {
+        if self.epoch != current_epoch {
+            self.items.retain(|(_, _, c)| !*c);
+            self.epoch = current_epoch;
+        }
+        if !card && self.items.len() < TLS_CHUNK_RING_MAX {
+            self.items.push((item, size, false));
+            return None;
+        }
+        Some((item, size))
+    }
+}
+
+thread_local! {
+    static TLS_CHUNKS: std::cell::RefCell<TlsChunkRing<Chunk>> =
+        const { std::cell::RefCell::new(TlsChunkRing::new()) };
+}
+
+/// A scratch chunk of `size` bytes: first from this thread's lock-free local
+/// ring, then global [`SPARE`], else a new buffer.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+    let epoch = CARD_TRIM_EPOCH.load(Ordering::Acquire);
+    if let Ok(Some(chunk)) = TLS_CHUNKS.try_with(|c| c.borrow_mut().take(size, epoch)) {
+        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+        ALIVE[5].fetch_add(1, Ordering::Relaxed);
+        return Some(chunk);
+    }
     if let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
@@ -3192,16 +3248,34 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
-/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
-/// without the pool.
+/// or dropped): caches PC upload chunks in this thread's lock-free ring first,
+/// spilling the rest to global [`SPARE`] or freeing past [`SPARE_MOST`].
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
+        return;
+    }
+    let epoch = CARD_TRIM_EPOCH.load(Ordering::Acquire);
+    let mut spill = Vec::new();
+    let tls_ok = TLS_CHUNKS.try_with(|c| {
+        let mut ring = c.borrow_mut();
+        for (chunk, size) in chunks {
+            let card = chunk.card;
+            match ring.give(chunk, size, card, epoch) {
+                None => {
+                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
+                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
+                }
+                Some(pair) => spill.push(pair),
+            }
+        }
+    });
+    if tls_ok.is_ok() && spill.is_empty() {
         return;
     }
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (chunk, size) in chunks {
+        for (chunk, size) in spill {
             match spare.give(chunk, size, SPARE_MOST) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
@@ -3223,6 +3297,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 /// [`SPARE`] immediately during VRAM overflow recovery (#989 / #3789).
 /// Returns total bytes freed outside the lock.
 pub(crate) fn trim_card_spare_chunks() -> u64 {
+    CARD_TRIM_EPOCH.fetch_add(1, Ordering::AcqRel);
     let mut freed = Vec::new();
     let mut freed_bytes = 0u64;
     {
@@ -12770,12 +12845,19 @@ impl HostList {
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
     ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
-    pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    /// Small uploads (`<= SCRATCH_FIRST`) sub-allocate directly from this
+    /// list's scratch ring with `align`-byte alignment, avoiding per-upload
+    /// `heaps::buffer` / `CreateCommittedResource` mutex contention.
+    pub(crate) fn upload_aligned(&self, host: &Host, size: u64, align: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        if size <= SCRATCH_FIRST
+            && let Some((Some((buf, offset)), _, data)) = self.scratch_at(size, true, align.max(256))
+        {
+            return Some((buf.to_owned(), offset, data));
+        }
         let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
-        Some((buffer, data))
+        Some((buffer, 0, data))
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is
@@ -15043,7 +15125,7 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
-        crate::streamline::note_swapchain_ready(p.width, p.height);
+        crate::streamline::note_swapchain_ready(p.width, p.height, p.format.0 as u32);
         // Issue #96: if the HWND was destroyed externally (screensaver / session change / forced
         // WM_CLOSE), stop cleanly instead of running indefinitely as a headless zombie process.
         if !p.hwnd.0.is_null() {
@@ -15070,7 +15152,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
-                    crate::streamline::note_swapchain_ready(width, height);
+                    crate::streamline::note_swapchain_ready(width, height, format.0 as u32);
                     let was = SWAPCHAIN_SIZE.swap(
                         (u64::from(width) << 32) | u64::from(height),
                         Ordering::AcqRel,
@@ -15268,6 +15350,7 @@ impl Host {
                     p.swap_chain.Present(sync_interval, flags)
                 };
                 presented(present_hr);
+                crate::streamline::note_present_completed();
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();
@@ -17703,5 +17786,26 @@ mod mips_retire_batch_tests {
 
         // `log_all = true` bypasses rate limiting and summary aggregation.
         assert_eq!(agg.record(t_due + Duration::from_millis(10), s1, true), (true, None));
+    }
+
+    #[test]
+    fn tls_chunk_ring_recycles_pc_chunks_bounds_capacity_and_spills_card_chunks() {
+        use super::{TLS_CHUNK_RING_MAX, TlsChunkRing};
+
+        let mut ring: TlsChunkRing<u32> = TlsChunkRing::new();
+        // PC upload chunks (card=false) stay local up to TLS_CHUNK_RING_MAX.
+        assert_eq!(ring.give(1, 256 << 10, false, 0), None);
+        assert_eq!(ring.give(2, 4 << 20, false, 0), None);
+        assert_eq!(ring.items.len(), TLS_CHUNK_RING_MAX);
+        // Third PC chunk spills to global SPARE.
+        assert_eq!(ring.give(3, 256 << 10, false, 0), Some((3, 256 << 10)));
+        // Card chunks (GPU_UPLOAD) always spill to global SPARE so VRAM trims release them immediately.
+        assert_eq!(ring.give(4, 4 << 20, true, 0), Some((4, 4 << 20)));
+
+        // Taking matches exact requested size with zero global lock.
+        assert_eq!(ring.take(256 << 10, 0), Some(1));
+        assert_eq!(ring.take(256 << 10, 0), None);
+        assert_eq!(ring.take(4 << 20, 1), Some(2));
+        assert_eq!(ring.take(4 << 20, 1), None);
     }
 }

@@ -941,8 +941,13 @@ pub(crate) struct Tag<'a> {
 static PRESENT_SYNC: Mutex<()> = Mutex::new(());
 static PRESENT_THREAD: AtomicU64 = AtomicU64::new(0);
 static SWAPCHAIN_READY: AtomicBool = AtomicBool::new(false);
+static PRESENTS_SEEN: AtomicU64 = AtomicU64::new(0);
 static COLOR_EXTENT: AtomicU64 = AtomicU64::new(0);
 static MVEC_EXTENT: AtomicU64 = AtomicU64::new(0);
+static COLOR_FORMAT: AtomicU32 = AtomicU32::new(0);
+static MVEC_FORMAT: AtomicU32 = AtomicU32::new(0);
+static DEPTH_FORMAT: AtomicU32 = AtomicU32::new(0);
+static HUDLESS_FORMAT: AtomicU32 = AtomicU32::new(0);
 static CACHED_DLSSG_STATE: Mutex<Option<(u32, u32, u32)>> = Mutex::new(None);
 
 fn current_thread_id() -> u64 {
@@ -955,12 +960,23 @@ pub(crate) fn mark_present_thread() {
     PRESENT_THREAD.store(current_thread_id(), Release);
 }
 
-/// Records that the swap chain exists with valid non-zero dimensions `(width, height)`.
-pub(crate) fn note_swapchain_ready(width: u32, height: u32) {
+/// Records that the swap chain exists with valid non-zero dimensions `(width, height)`
+/// and DXGI `format`.
+pub(crate) fn note_swapchain_ready(width: u32, height: u32, format: u32) {
     if width > 0 && height > 0 {
         COLOR_EXTENT.store((u64::from(width) << 32) | u64::from(height), Release);
+        if format != 0 {
+            COLOR_FORMAT.store(format, Release);
+        }
         SWAPCHAIN_READY.store(true, Release);
     }
+}
+
+/// Records that at least one `IDXGISwapChain::Present` has completed through
+/// Streamline's proxy swapchain so its internal backbuffer descriptor/extent
+/// is initialized before `slDLSSGSetOptions(On)` runs.
+pub(crate) fn note_present_completed() {
+    PRESENTS_SEEN.fetch_add(1, Release);
 }
 
 /// Serializes Streamline `Present` against `slDLSSGSetOptions` and `slDLSSGGetState`.
@@ -1037,9 +1053,18 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     let Some((depth_res, depth_ext)) = build(&depth) else { return false };
     let Some((vec_res, vec_ext)) = build(&vectors) else { return false };
     let hudless_built = hudless.as_ref().and_then(build);
+    if depth_res.native_format != 0 {
+        DEPTH_FORMAT.store(depth_res.native_format, Release);
+    }
+    if vec_res.native_format != 0 {
+        MVEC_FORMAT.store(vec_res.native_format, Release);
+    }
     MVEC_EXTENT.store((u64::from(vec_ext.width) << 32) | u64::from(vec_ext.height), Release);
-    if let Some((_, h_ext)) = hudless_built.as_ref() {
+    if let Some((h_res, h_ext)) = hudless_built.as_ref() {
         COLOR_EXTENT.store((u64::from(h_ext.width) << 32) | u64::from(h_ext.height), Release);
+        if h_res.native_format != 0 {
+            HUDLESS_FORMAT.store(h_res.native_format, Release);
+        }
     }
     let mut inputs = [
         Some((depth_res, BUFFER_DEPTH, depth_ext)),
@@ -1088,15 +1113,28 @@ pub(crate) fn stepped_down_max() -> Option<u32> {
     (cap > 0).then_some(cap)
 }
 
-/// Pure guard preventing premature `slDLSSGSetOptions` calls on Frame 1 before
-/// Streamline has valid non-zero color/mvec extents:
+/// Pure guard preventing premature `slDLSSGSetOptions` calls on Frame 0 before
+/// Streamline's proxy swapchain has observed its first `Present()` and valid
+/// non-zero color/mvec extents:
 /// - Skips `Off` calls when DLSS-G was never turned on (`given == 0`, unless `force`).
-/// - Rejects `On` calls if either swapchain/color or motion-vector extents are `0x0`.
-fn should_skip_dlssg_set(on: bool, given: u32, force: bool, color_w: u32, color_h: u32, mvec_w: u32, mvec_h: u32) -> bool {
+/// - Defers `On` calls until `presents_seen >= 1` and both swapchain/color and
+///   motion-vector extents are non-zero, eliminating Frame-0 `Invalid backbuffer
+///   resource extent (0 x 0)` warnings.
+#[allow(clippy::too_many_arguments)]
+fn should_skip_dlssg_set(
+    on: bool,
+    given: u32,
+    force: bool,
+    presents_seen: u64,
+    color_w: u32,
+    color_h: u32,
+    mvec_w: u32,
+    mvec_h: u32,
+) -> bool {
     if !on {
         return !force && given == 0;
     }
-    color_w == 0 || color_h == 0 || mvec_w == 0 || mvec_h == 0
+    presents_seen == 0 || color_w == 0 || color_h == 0 || mvec_w == 0 || mvec_h == 0
 }
 
 /// DLSS-G on (`count` frames generated to each of the title's) or off,
@@ -1127,9 +1165,14 @@ fn dlssg_inner(on: bool, count: u32, force: bool) -> Option<u32> {
     let mvec_packed = MVEC_EXTENT.load(Acquire);
     let (color_w, color_h) = ((color_packed >> 32) as u32, color_packed as u32);
     let (mvec_w, mvec_h) = ((mvec_packed >> 32) as u32, mvec_packed as u32);
-    if should_skip_dlssg_set(on, given, force, color_w, color_h, mvec_w, mvec_h) {
+    let presents_seen = PRESENTS_SEEN.load(Acquire);
+    if should_skip_dlssg_set(on, given, force, presents_seen, color_w, color_h, mvec_w, mvec_h) {
         return if on { None } else { Some(effective) };
     }
+    let color_fmt = COLOR_FORMAT.load(Acquire);
+    let mvec_fmt = MVEC_FORMAT.load(Acquire);
+    let depth_fmt = DEPTH_FORMAT.load(Acquire);
+    let hudless_fmt = HUDLESS_FORMAT.load(Acquire);
     let _sync = present_sync();
     let mut try_count = effective;
     loop {
@@ -1145,10 +1188,10 @@ fn dlssg_inner(on: bool, count: u32, force: bool) -> Option<u32> {
             mvec_depth_height: mvec_h,
             color_width: color_w,
             color_height: color_h,
-            color_buffer_format: 0,
-            mvec_buffer_format: 0,
-            depth_buffer_format: 0,
-            hudless_buffer_format: 0,
+            color_buffer_format: color_fmt,
+            mvec_buffer_format: mvec_fmt,
+            depth_buffer_format: depth_fmt,
+            hudless_buffer_format: if hudless_fmt != 0 { hudless_fmt } else { color_fmt },
             ui_buffer_format: 0,
             on_error_callback: std::ptr::null(),
             reserved15: 2,
@@ -1402,15 +1445,17 @@ mod tests {
         use super::should_skip_dlssg_set;
 
         // Loading screen before DLSS-G was ever turned on: skip Off to avoid 0x0 warnings.
-        assert!(should_skip_dlssg_set(false, 0, false, 2560, 1440, 0, 0));
+        assert!(should_skip_dlssg_set(false, 0, false, 0, 2560, 1440, 0, 0));
         // Forced Off (e.g., dlssg_rearm) is NOT skipped even when given == 0.
-        assert!(!should_skip_dlssg_set(false, 0, true, 2560, 1440, 0, 0));
+        assert!(!should_skip_dlssg_set(false, 0, true, 1, 2560, 1440, 0, 0));
         // Turning Off after DLSS-G was previously On is NOT skipped.
-        assert!(!should_skip_dlssg_set(false, 10, false, 2560, 1440, 1706, 960));
+        assert!(!should_skip_dlssg_set(false, 10, false, 1, 2560, 1440, 1706, 960));
+        // Frame 0 (before proxy swapchain sees its first Present) defers On cleanly.
+        assert!(should_skip_dlssg_set(true, 0, false, 0, 2560, 1440, 1706, 960));
         // Turning On with any 0x0 extent is blocked until valid tags exist.
-        assert!(should_skip_dlssg_set(true, 0, false, 0, 1440, 1706, 960));
-        assert!(should_skip_dlssg_set(true, 0, false, 2560, 1440, 0, 960));
-        // Turning On with valid non-zero extents proceeds.
-        assert!(!should_skip_dlssg_set(true, 0, false, 2560, 1440, 1706, 960));
+        assert!(should_skip_dlssg_set(true, 0, false, 1, 0, 1440, 1706, 960));
+        assert!(should_skip_dlssg_set(true, 0, false, 1, 2560, 1440, 0, 960));
+        // Turning On after Frame 0 with valid non-zero extents proceeds.
+        assert!(!should_skip_dlssg_set(true, 0, false, 1, 2560, 1440, 1706, 960));
     }
 }

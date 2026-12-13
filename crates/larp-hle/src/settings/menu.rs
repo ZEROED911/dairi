@@ -49,7 +49,91 @@ const EFFECT_ROWS: usize = 2;
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 const CONTROLS_PAGE: usize = 2;
-const PAGE_COUNT: usize = 3;
+const QUICK_PAGE: usize = 3;
+const PAGE_COUNT: usize = 4;
+
+/// Live F10 quick performance/visual presets (Strike 24).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickProfile {
+    Competitive,
+    Balanced,
+    Ultra,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickRow {
+    Profile(QuickProfile),
+    EmergencyVramPurge,
+    ToggleBenchmark,
+}
+
+const QUICK_ROWS: &[QuickRow] = &[
+    QuickRow::Profile(QuickProfile::Competitive),
+    QuickRow::Profile(QuickProfile::Balanced),
+    QuickRow::Profile(QuickProfile::Ultra),
+    QuickRow::EmergencyVramPurge,
+    QuickRow::ToggleBenchmark,
+];
+
+fn quick_profile_entries(profile: QuickProfile) -> &'static [(&'static str, &'static str)] {
+    match profile {
+        QuickProfile::Competitive => &[
+            ("upscaler_mode", "performance"),
+            ("draw_scale", "70%"),
+            ("crowd_density", "50%"),
+            ("traffic_density", "50%"),
+            ("reflex", "boost"),
+            ("texture_detail", "1 level down"),
+        ],
+        QuickProfile::Balanced => &[
+            ("upscaler_mode", "quality"),
+            ("draw_scale", "100%"),
+            ("crowd_density", "100%"),
+            ("traffic_density", "100%"),
+            ("reflex", "on"),
+            ("texture_detail", "full"),
+        ],
+        QuickProfile::Ultra => &[
+            ("upscaler_mode", "ultra quality"),
+            ("draw_scale", "125%"),
+            ("crowd_density", "125%"),
+            ("traffic_density", "125%"),
+            ("reflex", "on"),
+            ("texture_detail", "full"),
+        ],
+    }
+}
+
+fn quick_profile_name(profile: QuickProfile) -> &'static str {
+    match profile {
+        QuickProfile::Competitive => "Competitive",
+        QuickProfile::Balanced => "Balanced",
+        QuickProfile::Ultra => "Ultra",
+    }
+}
+
+fn apply_quick_profile(s: &mut State, profile: QuickProfile) -> usize {
+    let mut applied = 0usize;
+    for &(key, choice_text) in quick_profile_entries(profile) {
+        let Some(opt_idx) = s.opts.iter().position(|o| o.def.key == key) else {
+            continue;
+        };
+        if s.opts[opt_idx].env.is_some() {
+            continue;
+        }
+        let Some(choice_idx) = s.opts[opt_idx]
+            .def
+            .choices
+            .iter()
+            .position(|c| c.text == choice_text)
+        else {
+            continue;
+        };
+        change(s, opt_idx, Some(choice_idx));
+        applied += 1;
+    }
+    applied
+}
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -569,10 +653,52 @@ fn act_on_controls(s: &mut State, act: u32) {
     }
 }
 
+fn act_on_quick(s: &mut State, act: u32) {
+    let at = s.menu.cursor[QUICK_PAGE].min(QUICK_ROWS.len().saturating_sub(1));
+    let Some(&row) = QUICK_ROWS.get(at) else { return };
+    s.menu.note = None;
+
+    if act & UP != 0 {
+        s.menu.cursor[QUICK_PAGE] = (at + QUICK_ROWS.len() - 1) % QUICK_ROWS.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[QUICK_PAGE] = (at + 1) % QUICK_ROWS.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (s.menu.page + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 {
+        match row {
+            QuickRow::Profile(profile) => {
+                let n = apply_quick_profile(s, profile);
+                s.menu.note = Some(format!(
+                    "Applied {} profile ({n} live settings saved to settings.ini).",
+                    quick_profile_name(profile)
+                ));
+            }
+            QuickRow::EmergencyVramPurge => {
+                larp_gpu::cardmem::request_emergency_purge();
+                s.menu.note = Some(
+                    "Emergency VRAM purge scheduled for the next frame boundary (Ctrl+Shift+F9).".to_owned(),
+                );
+            }
+            QuickRow::ToggleBenchmark => {
+                larp_gpu::overlay::perf::toggle_benchmark();
+                s.menu.note = Some("Toggled 30-second live benchmark (F11).".to_owned());
+            }
+        }
+    } else if act & BACK != 0 {
+        close(s);
+    }
+}
+
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     if page == CONTROLS_PAGE {
         act_on_controls(s, act);
+        return;
+    }
+    if page == QUICK_PAGE {
+        act_on_quick(s, act);
         return;
     }
     let list = on_page(s, page);
@@ -713,8 +839,8 @@ fn when_text(when: When) -> (&'static str, Tone) {
 
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "DAIRI Settings", Tone::Heading)];
-    let mut column = 42;
-    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
+    let mut column = 32;
+    for (i, name) in ["Picture", "Untested", "Controls", "Quick"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -899,11 +1025,105 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+fn quick_row_view(r: QuickRow) -> (&'static str, &'static str, &'static str, &'static str) {
+    match r {
+        QuickRow::Profile(QuickProfile::Competitive) => (
+            "Profile: Competitive",
+            "Max FPS",
+            "now",
+            "Performance upscaling, 70% draw scale, 50% crowd/traffic, Reflex Boost, -1 tex mip.",
+        ),
+        QuickRow::Profile(QuickProfile::Balanced) => (
+            "Profile: Balanced",
+            "Recommended",
+            "now",
+            "Quality upscaling, 100% draw scale, 100% crowd/traffic, Reflex On, full textures.",
+        ),
+        QuickRow::Profile(QuickProfile::Ultra) => (
+            "Profile: Ultra",
+            "Max Fidelity",
+            "now",
+            "Ultra Quality upscaling, 125% draw scale, 125% crowd/traffic, Reflex On, full textures.",
+        ),
+        QuickRow::EmergencyVramPurge => (
+            "Emergency VRAM Purge",
+            "Ctrl+Shift+F9",
+            "next frame",
+            "Reclaims kept mip caches, idle VRAM heaps, GPU scratch chunks, and idle shadows safely.",
+        ),
+        QuickRow::ToggleBenchmark => (
+            "30-Second Benchmark",
+            "F11",
+            "now",
+            "Starts or stops a 30s live benchmark saving Avg/1%/0.1% Low FPS & prep telemetry JSON.",
+        ),
+    }
+}
+
+fn show_quick(s: &State) {
+    let at = s.menu.cursor[QUICK_PAGE].min(QUICK_ROWS.len().saturating_sub(1));
+    let mut rows = Vec::new();
+    rows.push(title_bar(QUICK_PAGE));
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, "Live DAIRI Quick Profiles & Runtime Rescue Actions.", Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, QUICK_ROWS.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+    for slot in 0..VISIBLE {
+        let Some(&item) = QUICK_ROWS.get(slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = slot == at;
+        let (label, value, when, _) = quick_row_view(item);
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let spans = vec![
+            span(LABEL_AT, label, label_tone),
+            span(VALUE_AT, value, Tone::Value),
+            span(WHEN_AT, when, Tone::Now),
+        ];
+        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+    }
+    rows.push(rule());
+    let about_text = QUICK_ROWS.get(at).map_or("", |&item| quick_row_view(item).3);
+    let mut about = wrap(about_text, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let effect_text = "Press Enter / A to apply immediately without restarting DAIRI.";
+    let mut effect = wrap(effect_text, (COLUMNS - 2) as usize);
+    effect.resize(EFFECT_ROWS, String::new());
+    for line in effect.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Now)]));
+    }
+    let status = s
+        .menu
+        .note
+        .clone()
+        .or_else(larp_gpu::cardmem::last_purge_summary)
+        .unwrap_or_else(|| "Hotkeys: F9 HUD   Ctrl+Shift+F9 VRAM Purge   F10 Settings   F11 Bench".to_owned());
+    rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+    rows.push(rule());
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, "Up/Down  Left/Right page  Enter apply  Esc close  Ctrl+Shift+F9 purge", Tone::Dim)],
+    ));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
     let page = s.menu.page;
     if page == CONTROLS_PAGE {
         show_controls(s);
+        return;
+    }
+    if page == QUICK_PAGE {
+        show_quick(s);
         return;
     }
     let list = on_page(s, page);
@@ -1067,5 +1287,23 @@ mod tests {
         assert!(menu.advance_rebind_swallow(&[b'E'], 0, t0 + Duration::from_millis(50)));
         assert!(!menu.advance_rebind_swallow(&[b'E'], 0, t0 + SWALLOW_MAX));
         assert!(menu.rebind_swallow.is_none());
+    }
+
+    #[test]
+    fn f10_quick_profiles_reference_valid_live_settings_and_choices() {
+        for profile in [QuickProfile::Competitive, QuickProfile::Balanced, QuickProfile::Ultra] {
+            let entries = quick_profile_entries(profile);
+            assert!(entries.len() >= 5, "{profile:?} must configure core settings");
+            for &(key, choice_text) in entries {
+                let def = larp_game::settings::SETTINGS
+                    .iter()
+                    .find(|s| s.key == key)
+                    .unwrap_or_else(|| panic!("unknown setting key {key} in {profile:?}"));
+                assert!(
+                    def.choices.iter().any(|c| c.text == choice_text),
+                    "invalid choice {choice_text:?} for {key} in {profile:?}"
+                );
+            }
+        }
     }
 }

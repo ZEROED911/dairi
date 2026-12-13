@@ -670,9 +670,163 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
     start(parameter)
 }
 
+fn high_res_timer_requested(override_raw: Option<&str>) -> bool {
+    !matches!(
+        override_raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn mmcss_requested(override_raw: Option<&str>) -> bool {
+    !matches!(
+        override_raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn mmcss_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DAIRI_MMCSS")
+            .or_else(|_| std::env::var("LARP_MMCSS"))
+            .ok();
+        mmcss_requested(raw.as_deref())
+    })
+}
+
+/// RAII guard for Windows 1 ms system timer resolution (`winmm.dll`
+/// `timeBeginPeriod(1)` / `timeEndPeriod(1)`), preventing `Sleep(1)` and short
+/// frame-wait loops from overshooting to 15.6 ms ticks on Windows 11.
+pub struct HighResTimerGuard {
+    period_ms: u32,
+    end_period: Option<extern "system" fn(u32) -> u32>,
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if let Some(end_fn) = self.end_period.take() {
+            let _ = end_fn(self.period_ms);
+        }
+    }
+}
+
+/// Dynamically resolves `winmm.dll` and requests 1 ms timer resolution unless
+/// disabled via `DAIRI_HIGH_RES_TIMER=0`. Gracefully no-ops if unavailable.
+pub fn acquire_high_res_timer() -> HighResTimerGuard {
+    let raw = std::env::var("DAIRI_HIGH_RES_TIMER")
+        .or_else(|_| std::env::var("LARP_HIGH_RES_TIMER"))
+        .ok();
+    if !high_res_timer_requested(raw.as_deref()) {
+        tracing::info!("timing: Windows 1 ms high-resolution timer disabled via DAIRI_HIGH_RES_TIMER=0");
+        return HighResTimerGuard { period_ms: 0, end_period: None };
+    }
+    let load_lib = host!("kernel32.dll", "LoadLibraryA": extern "system" fn(*const i8) -> *mut c_void);
+    let get_proc = host!("kernel32.dll", "GetProcAddress": extern "system" fn(*mut c_void, *const i8) -> *const c_void);
+    let module = load_lib(c"winmm.dll".as_ptr());
+    if module.is_null() {
+        tracing::debug!("timing: winmm.dll unavailable; skipping timeBeginPeriod(1)");
+        return HighResTimerGuard { period_ms: 0, end_period: None };
+    }
+    let begin_ptr = get_proc(module, c"timeBeginPeriod".as_ptr());
+    let end_ptr = get_proc(module, c"timeEndPeriod".as_ptr());
+    if begin_ptr.is_null() || end_ptr.is_null() {
+        tracing::debug!("timing: timeBeginPeriod/timeEndPeriod unavailable");
+        return HighResTimerGuard { period_ms: 0, end_period: None };
+    }
+    // SAFETY: `winmm.dll` exports `MMRESULT WINAPI timeBeginPeriod(UINT)` and `timeEndPeriod(UINT)`.
+    let begin_fn: extern "system" fn(u32) -> u32 = unsafe { std::mem::transmute(begin_ptr) };
+    let end_fn: extern "system" fn(u32) -> u32 = unsafe { std::mem::transmute(end_ptr) };
+    const TIMERR_NOERROR: u32 = 0;
+    const PERIOD_MS: u32 = 1;
+    if begin_fn(PERIOD_MS) == TIMERR_NOERROR {
+        tracing::info!("timing: acquired Windows 1 ms high-resolution timer (timeBeginPeriod(1))");
+        HighResTimerGuard { period_ms: PERIOD_MS, end_period: Some(end_fn) }
+    } else {
+        tracing::debug!("timing: timeBeginPeriod(1) declined by host");
+        HighResTimerGuard { period_ms: 0, end_period: None }
+    }
+}
+
+struct MmcssApi {
+    set: extern "system" fn(*const u16, *mut u32) -> *mut c_void,
+    revert: Option<extern "system" fn(*mut c_void) -> i32>,
+}
+
+fn mmcss_api() -> Option<&'static MmcssApi> {
+    static API: OnceLock<Option<MmcssApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        let load_lib = host!("kernel32.dll", "LoadLibraryA": extern "system" fn(*const i8) -> *mut c_void);
+        let get_proc = host!("kernel32.dll", "GetProcAddress": extern "system" fn(*mut c_void, *const i8) -> *const c_void);
+        let module = load_lib(c"avrt.dll".as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let set_ptr = get_proc(module, c"AvSetMmThreadCharacteristicsW".as_ptr());
+        if set_ptr.is_null() {
+            return None;
+        }
+        let revert_ptr = get_proc(module, c"AvRevertMmThreadCharacteristics".as_ptr());
+        // SAFETY: `avrt.dll` exports `AvSetMmThreadCharacteristicsW` and `AvRevertMmThreadCharacteristics` with stdcall ABI.
+        let set: extern "system" fn(*const u16, *mut u32) -> *mut c_void = unsafe { std::mem::transmute(set_ptr) };
+        let revert = (!revert_ptr.is_null()).then(|| unsafe { std::mem::transmute(revert_ptr) });
+        Some(MmcssApi { set, revert })
+    })
+    .as_ref()
+}
+
+struct MmcssThreadGuard {
+    handle: *mut c_void,
+    revert: Option<extern "system" fn(*mut c_void) -> i32>,
+}
+
+impl Drop for MmcssThreadGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null()
+            && let Some(revert) = self.revert
+        {
+            let _ = revert(self.handle);
+        }
+    }
+}
+
+/// Registers the calling latency-critical GPU relay/present thread with Windows
+/// MMCSS (`"Games"` task profile) using dynamic `avrt.dll` resolution with
+/// graceful fallback and automatic cleanup on thread exit.
+fn register_mmcss_games_thread() {
+    if !mmcss_enabled() {
+        return;
+    }
+    thread_local! {
+        static MMCSS_GUARD: std::cell::RefCell<Option<MmcssThreadGuard>> = const { std::cell::RefCell::new(None) };
+    }
+    let _ = MMCSS_GUARD.try_with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_some() {
+            return;
+        }
+        let Some(api) = mmcss_api() else {
+            return;
+        };
+        const GAMES_UTF16: [u16; 6] = [b'G' as u16, b'a' as u16, b'm' as u16, b'e' as u16, b's' as u16, 0];
+        let mut task_index: u32 = 0;
+        let handle = (api.set)(GAMES_UTF16.as_ptr(), &raw mut task_index);
+        if !handle.is_null() {
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, Relaxed) {
+                tracing::info!(
+                    task_index,
+                    "thread placement: registered GPU relay/present thread with Windows MMCSS (\"Games\")"
+                );
+            }
+            *guard = Some(MmcssThreadGuard { handle, revert: api.revert });
+        }
+    });
+}
+
 /// Places a latency-critical layer frame/relay thread (`larp_gpu::on_frame_thread`):
-/// applies hard binding when configured, and on multi-CCX CPUs sets a soft
-/// `SetThreadIdealProcessorEx` preference on the primary L3 domain.
+/// applies hard binding when configured, on multi-CCX CPUs sets a soft
+/// `SetThreadIdealProcessorEx` preference on the primary L3 domain, and
+/// registers the thread with Windows MMCSS (`"Games"`) for low-jitter pacing.
 fn frame_thread() {
     let thread = current_thread();
     bind(thread, Side::Layer);
@@ -680,6 +834,7 @@ fn frame_thread() {
     if relay_l3 != 0 {
         let _ = set_ideal_processor_hint(thread, relay_l3, &RELAY_IDEAL_NEXT);
     }
+    register_mmcss_games_thread();
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -1111,5 +1266,32 @@ mod tests {
         assert!(!bg_priority_below_normal(Some("normal")));
         assert!(!bg_priority_below_normal(Some("0")));
         assert!(!bg_priority_below_normal(Some("off")));
+    }
+
+    #[test]
+    fn high_res_timer_and_mmcss_env_defaults_and_raii_cleanup() {
+        use super::{HighResTimerGuard, high_res_timer_requested, mmcss_requested};
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        assert!(high_res_timer_requested(None));
+        assert!(high_res_timer_requested(Some("1")));
+        assert!(!high_res_timer_requested(Some("0")));
+        assert!(!high_res_timer_requested(Some("off")));
+
+        assert!(mmcss_requested(None));
+        assert!(mmcss_requested(Some("1")));
+        assert!(!mmcss_requested(Some("0")));
+        assert!(!mmcss_requested(Some("false")));
+
+        static ENDED: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn mock_end(ms: u32) -> u32 {
+            ENDED.store(ms, Ordering::SeqCst);
+            0
+        }
+        {
+            let _guard = HighResTimerGuard { period_ms: 1, end_period: Some(mock_end) };
+            assert_eq!(ENDED.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(ENDED.load(Ordering::SeqCst), 1);
     }
 }

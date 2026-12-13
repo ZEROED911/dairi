@@ -88,8 +88,8 @@ pub(crate) struct Shadow {
     /// mark seen when a walk left every page fresh.
     verified: Mutex<Vec<u64>>,
     /// Clean spans `(from, to) -> (guarded, asked_at, region_epoch)` for O(1)
-    /// skip checks without scanning `copied`.
-    clean_spans: Mutex<std::collections::HashMap<(usize, usize), (bool, u64, u64)>>,
+    /// skip checks without scanning `copied` (FxHash — zero SipHash overhead).
+    clean_spans: Mutex<crate::host::FastMap<(usize, usize), (bool, u64, u64)>>,
     /// Whether the memory is write-watched: unknown, yes, no, or guarded view.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -961,6 +961,7 @@ fn cold_skip_log(frames: f64) {
     );
 }
 
+#[cfg(test)]
 struct StalePlan {
     runs: Vec<(usize, usize)>,
     #[cfg(feature = "diagnostics")]
@@ -989,8 +990,27 @@ fn push_contiguous_run(runs: &mut Vec<(usize, usize)>, a: usize, b: usize) {
     }
 }
 
+/// Thread-local scratch vectors for `Shadow::update_free` / `copy_stale` /
+/// `copy_stale_pieces` so per-draw page-freshness scans avoid repeated
+/// heap allocations while capping retained capacity.
+const TLS_SHADOW_SCRATCH_CAP: usize = 512;
+
+thread_local! {
+    static TLS_MARKS: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TLS_RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TLS_STALE_PAGES: std::cell::RefCell<Vec<(PiecePage, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn put_back_scratch<T>(cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<T>>>, mut buf: Vec<T>) {
+    buf.clear();
+    if buf.capacity() > TLS_SHADOW_SCRATCH_CAP {
+        buf.shrink_to(TLS_SHADOW_SCRATCH_CAP);
+    }
+    let _ = cell.try_with(|c| *c.borrow_mut() = buf);
+}
+
 #[allow(clippy::too_many_arguments)]
-fn plan_stale_spans(
+fn plan_stale_spans_into(
     start: usize,
     len: usize,
     copied: &mut [u64],
@@ -1001,9 +1021,11 @@ fn plan_stale_spans(
     written: &[(usize, u64)],
     subs: &[(usize, u64, u64, u16)],
     marks: Option<&[(usize, u64)]>,
-) -> StalePlan {
+    runs: &mut Vec<(usize, usize)>,
+) -> (usize, usize, Vec<(usize, usize, bool)>) {
     const KERNEL_PAGE: usize = 4096;
     const SUB_PAGES: usize = PAGE / KERNEL_PAGE;
+    runs.clear();
     let base = start / PAGE;
     let end = start + len;
     let pages = base..base + copied.len();
@@ -1012,15 +1034,14 @@ fn plan_stale_spans(
         .map(|(marks, v)| cold_skip::Chunks::new(v, pages, marks));
     let mut writes = written.iter().peekable();
     let mut sub_iter = subs.iter().peekable();
-    let (mut runs, mut run): (Vec<(usize, usize)>, Option<usize>) = (Vec::new(), None);
-    #[cfg(feature = "diagnostics")]
+    let mut run: Option<usize> = None;
     let mut why = Vec::new();
     let (mut walked, mut passed) = (0usize, 0usize);
     let last = (to - 1) / PAGE;
     for span in cold_skip::spans(from / PAGE, last) {
         if chunks.as_ref().is_some_and(|c| c.unchanged(&span)) {
             if let Some(first) = run.take() {
-                push_contiguous_run(&mut runs, (first * PAGE).max(from), (span.start * PAGE).min(to));
+                push_contiguous_run(runs, (first * PAGE).max(from), (span.start * PAGE).min(to));
             }
             passed += span.len();
             continue;
@@ -1048,8 +1069,7 @@ fn plan_stale_spans(
             let at = &mut copied[page - base];
             let taken = *at;
             if taken == 0 || write > taken {
-                #[cfg(feature = "diagnostics")]
-                {
+                if cfg!(feature = "diagnostics") {
                     let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
                     why.push((x, y, taken == 0));
                 }
@@ -1064,7 +1084,7 @@ fn plan_stale_spans(
                     && bits != u16::MAX
                 {
                     if let Some(first) = run.take() {
-                        push_contiguous_run(&mut runs, (first * PAGE).max(from), (page * PAGE).min(to));
+                        push_contiguous_run(runs, (first * PAGE).max(from), (page * PAGE).min(to));
                     }
                     let mut k = 0usize;
                     while k < SUB_PAGES {
@@ -1078,7 +1098,7 @@ fn plan_stale_spans(
                         }
                         let sub_from = (page * PAGE + k_start * KERNEL_PAGE).max(from);
                         let sub_to = (page * PAGE + k * KERNEL_PAGE).min(to);
-                        push_contiguous_run(&mut runs, sub_from, sub_to);
+                        push_contiguous_run(runs, sub_from, sub_to);
                     }
                 } else {
                     run.get_or_insert(page);
@@ -1086,7 +1106,7 @@ fn plan_stale_spans(
             } else {
                 all_fresh &= cold_skip::fresh(*at, write);
                 if let Some(first) = run.take() {
-                    push_contiguous_run(&mut runs, (first * PAGE).max(from), (page * PAGE).min(to));
+                    push_contiguous_run(runs, (first * PAGE).max(from), (page * PAGE).min(to));
                 }
             }
         }
@@ -1095,18 +1115,39 @@ fn plan_stale_spans(
         }
     }
     if let Some(first) = run {
-        push_contiguous_run(&mut runs, (first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+        push_contiguous_run(runs, (first * PAGE).max(from), ((last + 1) * PAGE).min(to));
     }
+    (walked, passed, why)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn plan_stale_spans(
+    start: usize,
+    len: usize,
+    copied: &mut [u64],
+    verified: Option<&mut Vec<u64>>,
+    from: usize,
+    to: usize,
+    now: u64,
+    written: &[(usize, u64)],
+    subs: &[(usize, u64, u64, u16)],
+    marks: Option<&[(usize, u64)]>,
+) -> StalePlan {
+    let mut runs = Vec::new();
+    let (walked, passed, _why) =
+        plan_stale_spans_into(start, len, copied, verified, from, to, now, written, subs, marks, &mut runs);
     StalePlan {
         runs,
         #[cfg(feature = "diagnostics")]
-        why,
+        why: _why,
         walked,
         passed,
     }
 }
 
-fn plan_stale_piece_spans(
+#[allow(clippy::too_many_arguments)]
+fn plan_stale_piece_spans_into(
     start: usize,
     len: usize,
     copied: &mut [u64],
@@ -1115,7 +1156,9 @@ fn plan_stale_piece_spans(
     now: u64,
     written: &[(usize, u64)],
     subs: &[(usize, u64, u64, u16)],
-) -> (Vec<(usize, usize)>, Vec<(usize, usize, bool)>) {
+    stale: &mut Vec<(PiecePage, bool)>,
+    runs: &mut Vec<(usize, usize)>,
+) -> Vec<(usize, usize, bool)> {
     const KERNEL_PAGE: usize = 4096;
     const SUB_PAGES: usize = PAGE / KERNEL_PAGE;
     let base = start / PAGE;
@@ -1124,7 +1167,11 @@ fn plan_stale_piece_spans(
     let last = (pieces[pieces.len() - 1].1 - 1) / PAGE;
     let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
     let mut sub_iter = subs.iter().skip_while(|s| s.0 < first).peekable();
-    let mut stale: Vec<(PiecePage, bool)> = Vec::with_capacity(last + 1 - first);
+    stale.clear();
+    let need = last + 1 - first;
+    if stale.capacity() < need {
+        stale.reserve(need - stale.capacity());
+    }
     for page in first..=last {
         let write = match writes.peek() {
             Some(&&(p, w)) if p == page => {
@@ -1161,7 +1208,7 @@ fn plan_stale_piece_spans(
             stale.push((PiecePage::Clean, false));
         }
     }
-    let mut runs = Vec::new();
+    runs.clear();
     let mut why = Vec::new();
     for &(a, b) in pieces {
         let mut run: Option<usize> = None;
@@ -1171,7 +1218,7 @@ fn plan_stale_piece_spans(
             match kind {
                 PiecePage::Clean => {
                     if let Some(r) = run.take() {
-                        push_contiguous_run(&mut runs, (r * PAGE).max(a), (page * PAGE).min(b));
+                        push_contiguous_run(runs, (r * PAGE).max(a), (page * PAGE).min(b));
                     }
                 }
                 PiecePage::Whole => {
@@ -1187,7 +1234,7 @@ fn plan_stale_piece_spans(
                         why.push((x, y, first_copy));
                     }
                     if let Some(r) = run.take() {
-                        push_contiguous_run(&mut runs, (r * PAGE).max(a), (page * PAGE).min(b));
+                        push_contiguous_run(runs, (r * PAGE).max(a), (page * PAGE).min(b));
                     }
                     let mut k = 0usize;
                     while k < SUB_PAGES {
@@ -1201,15 +1248,44 @@ fn plan_stale_piece_spans(
                         }
                         let sub_from = (page * PAGE + k_start * KERNEL_PAGE).max(a);
                         let sub_to = (page * PAGE + k * KERNEL_PAGE).min(b);
-                        push_contiguous_run(&mut runs, sub_from, sub_to);
+                        push_contiguous_run(runs, sub_from, sub_to);
                     }
                 }
             }
         }
         if let Some(r) = run {
-            push_contiguous_run(&mut runs, (r * PAGE).max(a), ((hi + 1) * PAGE).min(b));
+            push_contiguous_run(runs, (r * PAGE).max(a), ((hi + 1) * PAGE).min(b));
         }
     }
+    why
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn plan_stale_piece_spans(
+    start: usize,
+    len: usize,
+    copied: &mut [u64],
+    pieces: &[(usize, usize)],
+    span: (usize, usize),
+    now: u64,
+    written: &[(usize, u64)],
+    subs: &[(usize, u64, u64, u16)],
+) -> (Vec<(usize, usize)>, Vec<(usize, usize, bool)>) {
+    let mut stale = Vec::new();
+    let mut runs = Vec::new();
+    let why = plan_stale_piece_spans_into(
+        start,
+        len,
+        copied,
+        pieces,
+        span,
+        now,
+        written,
+        subs,
+        &mut stale,
+        &mut runs,
+    );
     (runs, why)
 }
 
@@ -3387,9 +3463,11 @@ impl Shadow {
         written: &[(usize, u64)],
         subs: &[(usize, u64, u64, u16)],
     ) -> usize {
-        let (runs, why) = {
+        let mut stale = TLS_STALE_PAGES.try_with(|c| c.take()).unwrap_or_default();
+        let mut runs = TLS_RUNS.try_with(|c| c.take()).unwrap_or_default();
+        let why = {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-            plan_stale_piece_spans(
+            plan_stale_piece_spans_into(
                 self.start as usize,
                 self.len as usize,
                 &mut copied,
@@ -3398,8 +3476,11 @@ impl Shadow {
                 now,
                 written,
                 subs,
+                &mut stale,
+                &mut runs,
             )
         };
+        put_back_scratch(&TLS_STALE_PAGES, stale);
         #[cfg(feature = "diagnostics")]
         for (x, y, never) in why {
             crate::regions::why(
@@ -3412,9 +3493,10 @@ impl Shadow {
         #[cfg(not(feature = "diagnostics"))]
         let _ = why;
         let mut bytes = 0;
-        for (a, b) in runs {
+        for &(a, b) in &runs {
             bytes += self.copy(a, b);
         }
+        put_back_scratch(&TLS_RUNS, runs);
         bytes
     }
 
@@ -3452,14 +3534,23 @@ impl Shadow {
             }
 
             let skip = cold_skip();
-            let mut marks = Vec::new();
+            let mut marks = TLS_MARKS.try_with(|c| c.take()).unwrap_or_default();
+            marks.clear();
+            struct MarksReturn(Vec<(usize, u64)>);
+            impl Drop for MarksReturn {
+                fn drop(&mut self) {
+                    put_back_scratch(&TLS_MARKS, std::mem::take(&mut self.0));
+                }
+            }
+            let mut marks_guard = MarksReturn(marks);
+            let marks = &mut marks_guard.0;
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
 
             // Known guarded view spans go straight to guards without touching GetWriteWatch.
             if mode == WATCHED_GUARDED {
                 if let Some((now, written)) =
-                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut *marks))
                 {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3488,7 +3579,7 @@ impl Shadow {
             }
 
             if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
+                crate::watch::writes_marked(from, to, false, skip.then_some(&mut *marks))
             {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -3529,7 +3620,7 @@ impl Shadow {
 
             marks.clear();
             if let Some((now, written)) =
-                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut *marks))
             {
                 self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -3585,12 +3676,13 @@ impl Shadow {
         subs: &[(usize, u64, u64, u16)],
         marks: Option<&[(usize, u64)]>,
     ) -> usize {
-        let plan = {
+        let mut runs = TLS_RUNS.try_with(|c| c.take()).unwrap_or_default();
+        let (walked, passed, why) = {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             let mut verified = marks
                 .is_some()
                 .then(|| self.verified.lock().unwrap_or_else(|e| e.into_inner()));
-            plan_stale_spans(
+            plan_stale_spans_into(
                 self.start as usize,
                 self.len as usize,
                 &mut copied,
@@ -3601,10 +3693,11 @@ impl Shadow {
                 written,
                 subs,
                 marks,
+                &mut runs,
             )
         };
         #[cfg(feature = "diagnostics")]
-        for (x, y, first_copy) in plan.why {
+        for (x, y, first_copy) in why {
             crate::regions::why(
                 x,
                 y,
@@ -3612,13 +3705,16 @@ impl Shadow {
             );
             crate::askwhy::said(y - x);
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = why;
         let mut bytes = 0;
-        for (a, b) in plan.runs {
+        for &(a, b) in &runs {
             bytes += self.copy(a, b);
         }
+        put_back_scratch(&TLS_RUNS, runs);
         if marks.is_some() {
-            COLD_SKIP[0].fetch_add(plan.walked as u64, Ordering::Relaxed);
-            COLD_SKIP[1].fetch_add(plan.passed as u64, Ordering::Relaxed);
+            COLD_SKIP[0].fetch_add(walked as u64, Ordering::Relaxed);
+            COLD_SKIP[1].fetch_add(passed as u64, Ordering::Relaxed);
         }
         bytes
     }
@@ -6819,5 +6915,56 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn clean_spans_fastmap_and_reused_scratch_match_stale_span_planner() {
+        use crate::watch::PAGE;
+        let mut clean_spans = crate::host::FastMap::<(usize, usize), (bool, u64, u64)>::default();
+        clean_spans.insert((0x10_0000, 0x12_0000), (true, 42, 7));
+        assert_eq!(clean_spans.get(&(0x10_0000, 0x12_0000)), Some(&(true, 42, 7)));
+
+        // Reusing a scratch `runs` vector across repeated `plan_stale_spans_into` calls
+        // keeps buffer capacity intact and produces exact parity with fresh planning.
+        let base_page = 0x100usize;
+        let start = base_page * PAGE;
+        let len = 4 * PAGE;
+        let mut copied = vec![0u64; 4];
+        let mut runs = Vec::with_capacity(16);
+        let ptr_before = runs.as_ptr() as usize;
+
+        let (walked1, passed1, _) = super::plan_stale_spans_into(
+            start,
+            len,
+            &mut copied,
+            None,
+            start,
+            start + len,
+            10,
+            &[(base_page + 1, 10)],
+            &[],
+            None,
+            &mut runs,
+        );
+        assert_eq!(runs, vec![(start, start + len)]);
+        assert_eq!((walked1, passed1), (4, 0));
+        assert_eq!(runs.as_ptr() as usize, ptr_before);
+
+        let (walked2, passed2, _) = super::plan_stale_spans_into(
+            start,
+            len,
+            &mut copied,
+            None,
+            start,
+            start + len,
+            20,
+            &[(base_page + 2, 20)],
+            &[],
+            None,
+            &mut runs,
+        );
+        assert_eq!(runs, vec![(start + 2 * PAGE, start + 3 * PAGE)]);
+        assert_eq!((walked2, passed2), (4, 0));
+        assert_eq!(runs.as_ptr() as usize, ptr_before);
     }
 }

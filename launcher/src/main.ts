@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open, save } from '@tauri-apps/plugin-dialog'
 import {
   advancedEngineFields,
   allowsNative,
@@ -50,6 +50,8 @@ import {
 } from './palette'
 import type {
   AutoCenterMode,
+  BackdropMode,
+  BenchmarkHistory,
   Bindings,
   BindingsPayload,
   Bootstrap,
@@ -75,6 +77,7 @@ import type {
   SettingsTab,
   ShaderStats,
   SprintMode,
+  StorageInfo,
   StoredLogLine,
   Tab,
   UpdateInfo,
@@ -137,7 +140,11 @@ let boot: Bootstrap
 let config: Config
 let tab: Tab = 'Play'
 let hardware: Hardware | undefined
-let modsStatus: ModsStatus = { count: 0, disabledCount: 0, hasNighthawk: false, dir: '', entries: [] }
+let modsStatus: ModsStatus = { count: 0, disabledCount: 0, hasNighthawk: false, dir: '', entries: [], conflicts: [] }
+let benchmarkHistory: BenchmarkHistory = { runs: [], delta: null, benchmarkCardText: '', portwatchMarkdown: '' }
+let storageInfo: StorageInfo | null = null
+let storageBusy = false
+let customBackdropDataUri: string | null = null
 let values: Values = {}
 let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
@@ -1493,51 +1500,210 @@ function renderHeroHeaderInner(): string {
       : tx('FSR / XeSS Ready')
   const meshLabel = isMeshResidentActive() ? tx('Mesh Pipelines: Resident') : tx('Mesh Pipelines: Lean')
   const ramText = hardware?.totalRamBytes ? formatBytes(hardware.totalRamBytes) : ''
+  const backdropSrc = activeBackdropImageSrc()
 
   return `
-    <div class="hero-copy">
-      <div class="hero-eyebrow">
-        <span class="hero-eyebrow-dot"></span>
-        <span>${tx('Standalone D3D12 Edition')}</span>
-        <span class="hero-version-tag">v${esc(boot?.appVersion || '0.6.3')}</span>
+    ${
+      backdropSrc
+        ? `<div class="stealth-hero-backdrop" aria-hidden="true">
+            <img class="stealth-hero-media" src="${backdropSrc}" alt="">
+            <div class="stealth-hero-scrim"></div>
+          </div>`
+        : ''
+    }
+    <div class="hero-content">
+      <div class="hero-copy">
+        <div class="hero-eyebrow">
+          <span class="hero-eyebrow-dot"></span>
+          <span>${tx('Standalone D3D12 Edition')}</span>
+          <span class="hero-version-tag">v${esc(boot?.appVersion || '1.3.0')}</span>
+        </div>
+        <h1 class="hero-title">${getPageTitleHtml()}</h1>
+        <div class="hero-pills">
+          <span class="hero-chip" title="${esc(hardware?.gpu ?? '')}">
+            <span class="dot ok"></span>
+            <span>${esc(gpuSummary)}</span>
+          </span>
+          <span class="hero-chip ${hardware?.nativeMfg ? 'is-ok' : ''}">
+            <span class="dot ${hardware?.nativeMfg ? 'ok' : 'hollow'}"></span>
+            <span>${mfgLabel}</span>
+          </span>
+          <span class="hero-chip ${isMeshResidentActive() ? 'is-ok' : ''}">
+            <span class="dot ${isMeshResidentActive() ? 'ok' : 'hollow'}"></span>
+            <span>${meshLabel}${ramText ? ` · ${esc(ramText)}` : ''}</span>
+          </span>
+          ${
+            modsStatus.count > 0
+              ? `<span class="hero-chip is-accent">
+                  <span class="dot live"></span>
+                  <span>${tx('NightHAWK READY')}</span>
+                </span>`
+              : ''
+          }
+        </div>
       </div>
-      <h1 class="hero-title">${getPageTitleHtml()}</h1>
-      <div class="hero-pills">
-        <span class="hero-chip" title="${esc(hardware?.gpu ?? '')}">
-          <span class="dot ok"></span>
-          <span>${esc(gpuSummary)}</span>
-        </span>
-        <span class="hero-chip ${hardware?.nativeMfg ? 'is-ok' : ''}">
-          <span class="dot ${hardware?.nativeMfg ? 'ok' : 'hollow'}"></span>
-          <span>${mfgLabel}</span>
-        </span>
-        <span class="hero-chip ${isMeshResidentActive() ? 'is-ok' : ''}">
-          <span class="dot ${isMeshResidentActive() ? 'ok' : 'hollow'}"></span>
-          <span>${meshLabel}${ramText ? ` · ${esc(ramText)}` : ''}</span>
-        </span>
-        ${
-          modsStatus.count > 0
-            ? `<span class="hero-chip is-accent">
-                <span class="dot live"></span>
-                <span>${tx('NightHAWK READY')}</span>
-              </span>`
-            : ''
-        }
+      <div class="hero-cta">
+        <button type="button" class="btn primary btn-hero-launch" id="hero-launch-btn" data-action="hero-play">
+          ${icons.play}<span>${tx('LAUNCH DAIRI')}</span>
+        </button>
+        <button type="button" class="btn btn-hero-sec" data-process="shaders" title="${tx('Translate and cache the game\'s shaders ahead of play')}">
+          ${icons.shaders}<span>${tx('Prepare Shaders')}</span>
+        </button>
       </div>
-    </div>
-    <div class="hero-cta">
-      <button type="button" class="btn primary btn-hero-launch" id="hero-launch-btn" data-action="hero-play">
-        ${icons.play}<span>${tx('LAUNCH DAIRI')}</span>
-      </button>
-      <button type="button" class="btn btn-hero-sec" data-process="shaders" title="${tx('Translate and cache the game\'s shaders ahead of play')}">
-        ${icons.shaders}<span>${tx('Prepare Shaders')}</span>
-      </button>
     </div>`
 }
 
 function updateHeroHeader(): void {
   const host = el('stealth-hero')
   if (host) host.innerHTML = renderHeroHeaderInner()
+}
+
+function renderModConflictsBanner(onModsTab = false): string {
+  if (!modsStatus.conflicts?.length) return ''
+  return `
+    <div class="conflict-stack" role="alert" aria-label="${tx('Pre-Launch Mod Conflict Guard')}">
+      ${modsStatus.conflicts
+        .map(
+          conflict => `
+        <div class="conflict-banner">
+          <div class="conflict-banner-body">
+            <span class="dot warn" style="margin-top:4px"></span>
+            <div class="conflict-banner-copy">
+              <strong class="conflict-banner-title">${tx('Pre-Launch Mod Conflict Guard')} · ${esc(backendText(conflict.title))}</strong>
+              <span class="conflict-banner-detail">${esc(backendText(conflict.detail))}</span>
+            </div>
+          </div>
+          ${
+            onModsTab
+              ? `<button type="button" class="btn sm" data-action="open-mods-folder">${icons.folder}<span>${tx('Open mods folder')}</span></button>`
+              : `<button type="button" class="btn sm" data-nav-tab="Mods">${icons.mods}<span>${tx('Review Mods')}</span></button>`
+          }
+        </div>`,
+        )
+        .join('')}
+    </div>`
+}
+
+function renderQuickActionsBar(): string {
+  return `
+    <section class="quick-actions-bar" aria-label="${tx('Quick Actions')}">
+      <div class="quick-actions-group">
+        <button type="button" class="btn sm ghost" data-open-quick="logs">${icons.folder}<span>${tx('Logs')}</span></button>
+        <button type="button" class="btn sm ghost" data-open-quick="saves">${icons.folder}<span>${tx('Saves')}</span></button>
+        <button type="button" class="btn sm ghost" data-open-quick="cache">${icons.folder}<span>${tx('Shader Cache')}</span></button>
+      </div>
+      <div class="quick-actions-group">
+        <button type="button" class="btn sm" data-action="export-profile">${icons.upload}<span>${tx('Export Profile')}</span></button>
+        <button type="button" class="btn sm" data-action="import-profile">${icons.download}<span>${tx('Import Profile')}</span></button>
+      </div>
+    </section>`
+}
+
+function renderBenchmarkSection(compact = false): string {
+  const latest = benchmarkHistory.runs[0]
+  if (!latest) {
+    return `
+      <section class="bench-card${compact ? ' is-compact' : ''}" id="bench-section" aria-label="${tx('F11 Benchmark History')}">
+        <div class="glass-card-head">
+          <h2 class="glass-card-title">${tx('F11 Benchmark History')}</h2>
+          <button type="button" class="btn sm ghost" data-action="refresh-benchmarks">${icons.refresh}<span>${tx('Refresh')}</span></button>
+        </div>
+        <p class="bench-meta-line">${tx('Press F11 in-game to record a 30-second DAIRI benchmark with FPS percentiles and CPU/GPU timing.')}</p>
+      </section>`
+  }
+  const d = benchmarkHistory.delta
+  const fpsDelta = d
+    ? `<span class="bench-delta ${d.fpsDeltaPct >= 0 ? 'is-good' : 'is-bad'}">${d.fpsDeltaPct >= 0 ? '+' : ''}${d.fpsDeltaPct.toFixed(1)}%</span>`
+    : ''
+  const low1Delta = d
+    ? `<span class="bench-delta ${d.low1DeltaPct >= 0 ? 'is-good' : 'is-bad'}">${d.low1DeltaPct >= 0 ? '+' : ''}${d.low1DeltaPct.toFixed(1)}%</span>`
+    : ''
+  const prepDelta = d
+    ? `<span class="bench-delta ${d.prepDeltaMs <= 0 ? 'is-good' : 'is-bad'}">${d.prepDeltaMs > 0 ? '+' : ''}${d.prepDeltaMs.toFixed(2)} ms</span>`
+    : ''
+  const thinDelta = d
+    ? `<span class="bench-delta ${d.thinWaitDeltaMs <= 0 ? 'is-good' : 'is-bad'}">${d.thinWaitDeltaMs > 0 ? '+' : ''}${d.thinWaitDeltaMs.toFixed(2)} ms</span>`
+    : ''
+  const historyRows = benchmarkHistory.runs
+    .map(
+      run => `
+      <tr>
+        <td>${esc(run.timestamp)}</td>
+        <td>${run.avgFps.toFixed(1)}</td>
+        <td>${run.low1Fps.toFixed(1)}</td>
+        <td>${run.low01Fps.toFixed(1)}</td>
+        <td>${run.avgPrepMs.toFixed(2)} ms</td>
+        <td>${run.maxThinWaitMs.toFixed(1)} ms</td>
+        <td>${run.vramPeakMb} MB</td>
+      </tr>`,
+    )
+    .join('')
+
+  return `
+    <section class="bench-card${compact ? ' is-compact' : ''}" id="bench-section" aria-label="${tx('F11 Benchmark History')}">
+      <div class="glass-card-head">
+        <h2 class="glass-card-title">${tx('F11 Benchmark History')}</h2>
+        <div class="quick-actions-group">
+          <button type="button" class="btn sm" data-action="copy-benchmark-card">${icons.copy}<span>${tx('Copy Benchmark Card')}</span></button>
+          <button type="button" class="btn sm primary" data-action="copy-portwatch-report">${icons.copy}<span>${tx('Copy PortWatch Report')}</span></button>
+          <button type="button" class="btn sm ghost" data-action="refresh-benchmarks" title="${tx('Refresh')}">${icons.refresh}</button>
+        </div>
+      </div>
+      <div class="bench-metrics-grid">
+        <div class="bench-metric">
+          <span class="bench-metric-label">${tx('Avg FPS')}</span>
+          <span class="bench-metric-val">${latest.avgFps.toFixed(1)}</span>
+          ${fpsDelta}
+        </div>
+        <div class="bench-metric">
+          <span class="bench-metric-label">${tx('1% Low')}</span>
+          <span class="bench-metric-val">${latest.low1Fps.toFixed(1)}</span>
+          ${low1Delta}
+        </div>
+        <div class="bench-metric">
+          <span class="bench-metric-label">${tx('0.1% Low')}</span>
+          <span class="bench-metric-val">${latest.low01Fps.toFixed(1)}</span>
+        </div>
+        <div class="bench-metric">
+          <span class="bench-metric-label">${tx('CPU prep')}</span>
+          <span class="bench-metric-val">${latest.avgPrepMs.toFixed(2)} ms</span>
+          ${prepDelta}
+        </div>
+        <div class="bench-metric">
+          <span class="bench-metric-label">${tx('Max thin_wait')}</span>
+          <span class="bench-metric-val">${latest.maxThinWaitMs.toFixed(1)} ms</span>
+          ${thinDelta}
+        </div>
+        <div class="bench-metric">
+          <span class="bench-metric-label">${tx('VRAM Peak')}</span>
+          <span class="bench-metric-val">${latest.vramPeakMb} MB</span>
+        </div>
+      </div>
+      <div class="bench-actions-row">
+        <span class="bench-meta-line">${esc(latest.timestamp)} · ${latest.durationSecs.toFixed(1)}s · ${latest.frames} ${tx('frames')} · ${esc(latest.gpu)}</span>
+      </div>
+      ${
+        benchmarkHistory.runs.length > 1
+          ? `<details class="bench-history-disclosure">
+              <summary><span>${tx('Recent Benchmark Runs ({0})', benchmarkHistory.runs.length)}</span><span>${icons.chevron}</span></summary>
+              <table class="bench-history-table">
+                <thead>
+                  <tr>
+                    <th>${tx('Timestamp')}</th>
+                    <th>${tx('Avg FPS')}</th>
+                    <th>${tx('1% Low')}</th>
+                    <th>${tx('0.1% Low')}</th>
+                    <th>${tx('CPU prep')}</th>
+                    <th>${tx('Max thin_wait')}</th>
+                    <th>${tx('VRAM Peak')}</th>
+                  </tr>
+                </thead>
+                <tbody>${historyRows}</tbody>
+              </table>
+            </details>`
+          : ''
+      }
+    </section>`
 }
 
 function renderPlay(): string {
@@ -1554,6 +1720,9 @@ function renderPlay(): string {
       <section class="stealth-hero" id="stealth-hero" aria-label="DAIRI">
         ${renderHeroHeaderInner()}
       </section>
+
+      ${renderQuickActionsBar()}
+      ${renderModConflictsBanner(false)}
 
       <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>
         <div class="live-stat">
@@ -1595,6 +1764,8 @@ function renderPlay(): string {
       <section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
       </section>
+
+      ${renderBenchmarkSection(false)}
 
       <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
     </div>`
@@ -2119,14 +2290,34 @@ function commitCapturedKey(token: string): void {
   void persistBindings(t('Keybind saved'))
 }
 
+function activeBackdropMode(): BackdropMode {
+  const mode = config?.theme?.backdropMode
+  if (mode === 'classic' || mode === 'carbon' || mode === 'custom') return mode
+  return config?.theme?.heroBackdrop === false ? 'carbon' : 'classic'
+}
+
+function activeBackdropImageSrc(): string | null {
+  const mode = activeBackdropMode()
+  if (mode === 'carbon') return null
+  if (mode === 'custom') return customBackdropDataUri || heroBackdropUrl
+  return heroBackdropUrl
+}
+
 function syncHeroBackdrop(): void {
   const ws = el('workspace')
   const layer = el('hero-backdrop-layer')
-  const show = Boolean(config?.theme?.heroBackdrop !== false)
-  if (ws) ws.classList.toggle('has-hero-backdrop', show)
+  const img = layer?.querySelector<HTMLImageElement>('.hero-backdrop-img')
+  const src = activeBackdropImageSrc()
+  if (img && src) img.src = src
+  // On Play (ready), the open Sonata showcase lives inside .stealth-hero with zero blur;
+  // on Set up DAIRI (Play, !ready), show the full crisp workspace backdrop unsubdued;
+  // on other tabs, keep the image razor-sharp (zero blur) and gently dimmed behind cards.
+  const showWorkspaceLayer = Boolean(src) && !(tab === 'Play' && ready)
+  const isSubdued = showWorkspaceLayer && tab !== 'Play'
+  if (ws) ws.classList.toggle('has-hero-backdrop', showWorkspaceLayer)
   if (layer) {
-    layer.hidden = !show
-    layer.classList.toggle('hero-backdrop-subdued', show && tab !== 'Play')
+    layer.hidden = !showWorkspaceLayer
+    layer.classList.toggle('hero-backdrop-subdued', isSubdued)
   }
 }
 
@@ -2140,6 +2331,7 @@ function renderCrashDoctor(): void {
   }
   host.hidden = false
   const copyLabel = crashReportCopied ? tx('Sanitized report copied') : tx('Copy Sanitized Bug Report')
+  const busy = isBusyProcess() || runtimeBusy || !ready
   host.innerHTML = `
     <article class="crash-doctor-card" aria-label="${tx('Crash Doctor')}">
       <div class="crash-doctor-head">
@@ -2156,7 +2348,10 @@ function renderCrashDoctor(): void {
       <p class="crash-doctor-summary">${esc(backendText(crashReport.summary))}</p>
       <p class="crash-doctor-suggestion">${esc(crashReport.suggestion)}</p>
       <div class="crash-doctor-actions">
-        <button type="button" class="btn sm primary" data-action="copy-crash-report">
+        <button type="button" class="btn sm primary" data-action="launch-safe-mode" title="${tx('Launch once with mods disabled and Async Submit-Ahead off.')}"${busy ? ' disabled' : ''}>
+          ${icons.shieldCheck}<span>${tx('Launch Safe Mode')}</span>
+        </button>
+        <button type="button" class="btn sm" data-action="copy-crash-report">
           ${crashReportCopied ? icons.check : icons.copy}<span>${copyLabel}</span>
         </button>
         <button type="button" class="btn sm" data-action="open-logs">
@@ -2166,14 +2361,64 @@ function renderCrashDoctor(): void {
     </article>`
 }
 
+function renderStorageInspectorSection(): string {
+  const info = storageInfo
+  const busy = storageBusy || isBusyProcess()
+  const staleDisabled = busy || !info || info.staleTempFiles === 0
+  return `
+    <div class="adv-section">
+      <div class="glass-card-head" style="border-bottom:0;padding-bottom:6px">
+        <h3 class="adv-section-title" style="margin:0">${tx('Cache & Storage Inspector')}</h3>
+        <div class="quick-actions-group">
+          <button type="button" class="btn sm ghost" data-action="refresh-storage"${storageBusy ? ' disabled' : ''}>${icons.refresh}<span>${tx('Refresh')}</span></button>
+          <button type="button" class="btn sm" data-action="clear-stale-temp"${staleDisabled ? ' disabled' : ''}>${icons.close}<span>${tx('Clear Stale Temp')}</span></button>
+        </div>
+      </div>
+      <div class="storage-grid">
+        <div class="storage-stat">
+          <span class="storage-stat-label">${tx('Shader Cache')}</span>
+          <span class="storage-stat-val">${info ? esc(formatBytes(info.shaderCacheBytes)) : '—'}</span>
+        </div>
+        <div class="storage-stat">
+          <span class="storage-stat-label">${tx('Compiled Pipelines')}</span>
+          <span class="storage-stat-val">${info ? esc(info.compiledPipelineCount.toLocaleString(getLanguage())) : '—'}</span>
+        </div>
+        <div class="storage-stat">
+          <span class="storage-stat-label">${tx('DirectStorage Cache')}</span>
+          <span class="storage-stat-val">${info ? esc(formatBytes(info.dstorageCacheBytes)) : '—'}</span>
+        </div>
+        <div class="storage-stat">
+          <span class="storage-stat-label">${tx('Stale Temp Files')}</span>
+          <span class="storage-stat-val">${info ? `${esc(formatBytes(info.staleTempBytes))} (${info.staleTempFiles})` : '—'}</span>
+        </div>
+      </div>
+      <div class="flat-rows">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">${tx('Profile Backup & Transfer')}</span></div>
+            <p class="setting-desc">${tx('Export or import launcher preferences, settings.ini, and bindings.ini as a portable .dairi-profile.json bundle.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="quick-actions-group">
+              <button type="button" class="btn sm" data-action="export-profile">${icons.upload}<span>${tx('Export Profile')}</span></button>
+              <button type="button" class="btn sm" data-action="import-profile">${icons.download}<span>${tx('Import Profile')}</span></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>`
+}
+
 function renderAppearanceSection(): string {
   const active = detectActivePreset(config.theme)
   const custom = hasCustomTokenOverrides(config.theme)
   const preset = getPreset(active)
   const resolved = resolveEffectiveTokens(config.theme)
-  const backdropOn = config.theme.heroBackdrop !== false
+  const mode = activeBackdropMode()
+  const backdropOn = mode !== 'carbon'
   const backdropOpacity = Math.min(85, Math.max(35, Math.round(config.theme.backdropOpacity ?? 75)))
   const backdropPct = ((backdropOpacity - 35) / (85 - 35)) * 100
+  const customPathName = config.theme.customBackdropPath ? baseName(config.theme.customBackdropPath) : ''
   const chips = PALETTE_PRESETS.map(p => {
     const pressed = p.id === active && !custom
     return `<button type="button" class="theme-chip" data-preset="${p.id}" aria-pressed="${pressed}" title="${tx(p.tagline)}">
@@ -2231,17 +2476,34 @@ function renderAppearanceSection(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row">
-              <label class="setting-label" for="hero-backdrop-toggle">${esc(t('Hero Backdrop'))}</label>
+              <span class="setting-label">${esc(t('Hero Backdrop'))}</span>
             </div>
-            <p class="setting-desc">${esc(t('Displays the signature DAIRI 16:9 widescreen hero backdrop behind the Play stage.'))}</p>
+            <p class="setting-desc">${esc(t('Switch between the DAIRI Classic 16:9 showcase, Pure Crimson Carbon, or a custom local image.'))}</p>
           </div>
           <div class="setting-control-cell">
-            <label class="switch">
-              <input type="checkbox" id="hero-backdrop-toggle" data-theme-backdrop="1"${backdropOn ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
+            <div class="segmented" role="radiogroup" aria-label="${tx('Hero Backdrop')}">
+              <button type="button" class="seg-btn" data-backdrop-mode="classic" aria-pressed="${mode === 'classic'}">${tx('DAIRI Classic 16:9')}</button>
+              <button type="button" class="seg-btn" data-backdrop-mode="carbon" aria-pressed="${mode === 'carbon'}">${tx('Pure Crimson Carbon')}</button>
+              <button type="button" class="seg-btn" data-backdrop-mode="custom" aria-pressed="${mode === 'custom'}">${tx('Custom Image')}</button>
+            </div>
           </div>
         </div>
+        ${
+          mode === 'custom'
+            ? `<div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-label-row"><span class="setting-label">${tx('Custom Backdrop Image')}</span></div>
+                  <p class="setting-desc">${tx('Choose a local JPEG, PNG, or WebP image (up to 12 MB).')}</p>
+                </div>
+                <div class="setting-control-cell">
+                  <div class="backdrop-custom-row">
+                    <span class="backdrop-custom-name" title="${esc(config.theme.customBackdropPath)}">${esc(customPathName || t('No custom image selected'))}</span>
+                    <button type="button" class="btn sm primary" data-action="pick-custom-backdrop">${icons.folder}<span>${tx('Choose Image')}</span></button>
+                  </div>
+                </div>
+              </div>`
+            : ''
+        }
         <div class="setting-row${backdropOn ? '' : ' is-disabled'}">
           <div class="setting-info">
             <div class="setting-label-row">
@@ -2609,11 +2871,13 @@ function drawSettingsTabContent(): void {
   }
 
   if (settingsTab === 'game') {
+    if (!storageInfo && !storageBusy) void refreshStorage(false)
     host.innerHTML = `
       ${renderAppearanceSection()}
       <div class="flat-rows">
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
+      ${renderStorageInspectorSection()}
       <div class="adv-section">
         <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
         <div class="flat-rows">
@@ -2865,6 +3129,7 @@ function renderMods(): string {
           </button>
         </div>
       </section>
+      ${renderModConflictsBanner(true)}
       <section class="runtime-list" aria-label="${tx('Mods')}">
         ${listHtml}
       </section>
@@ -3079,6 +3344,7 @@ function renderConsole(): string {
   const counts = logFilterCounts()
   return `
     <div class="console-shell">
+      ${benchmarkHistory.runs.length ? renderBenchmarkSection(true) : ''}
       <div class="console-toolbar">
         <div class="pill-bar" role="group" aria-label="${tx('Console output filter')}">
           <button type="button" class="filter-pill" data-log-filter="all" aria-pressed="${logFilter === 'all'}">
@@ -3467,7 +3733,7 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
 
-async function launchProcess(kind: ProcessKind): Promise<void> {
+async function launchProcess(kind: ProcessKind, safeMode = false): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
   starting = true
@@ -3478,7 +3744,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   try {
     await flushSettingWrites()
     await Promise.all([configQueue, settingsQueue])
-    await invoke<void>('start_process', { config, kind, changes: {} })
+    await invoke<void>('start_process', { config, kind, changes: {}, safeMode })
   } catch (error) {
     telemetry.startedAt = null
     setNotice(error, true)
@@ -4137,7 +4403,8 @@ function selectTab(next: Tab, focus = false): void {
     const canvas = el('canvas')
     if (canvas) canvas.scrollTop = 0
     if (tab === 'Settings' || tab === 'Play') void refreshSettings()
-    if (tab === 'Mods') void refreshMods()
+    if (tab === 'Play' || tab === 'Console') void refreshBenchmarks()
+    if (tab === 'Mods' || tab === 'Play') void refreshMods()
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
     if (tab === 'Setup') void refreshSetup()
   }
@@ -4372,10 +4639,43 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         renderCrashDoctor()
       }
       break
+    case 'launch-safe-mode':
+      await launchProcess('play', true)
+      break
     case 'dismiss-crash-report':
       crashReport = null
       crashReportCopied = false
       renderCrashDoctor()
+      break
+    case 'pick-custom-backdrop':
+      await pickCustomBackdropImage()
+      break
+    case 'refresh-benchmarks':
+      await refreshBenchmarks(true)
+      break
+    case 'copy-benchmark-card':
+      if (benchmarkHistory.benchmarkCardText) {
+        await navigator.clipboard.writeText(benchmarkHistory.benchmarkCardText)
+        setNotice(t('Copied benchmark card to clipboard.'))
+      }
+      break
+    case 'copy-portwatch-report':
+      if (benchmarkHistory.portwatchMarkdown) {
+        await navigator.clipboard.writeText(benchmarkHistory.portwatchMarkdown)
+        setNotice(t('Copied sanitized PortWatch report to clipboard.'))
+      }
+      break
+    case 'export-profile':
+      await exportDairiProfile()
+      break
+    case 'import-profile':
+      await importDairiProfile()
+      break
+    case 'refresh-storage':
+      await refreshStorage(true)
+      break
+    case 'clear-stale-temp':
+      await clearStaleTempFiles()
       break
   }
 }
@@ -4385,7 +4685,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * ============================================================================ */
 
 function drawUpdateUi(): void {
-  const version = boot?.appVersion || '1.2.0'
+  const version = boot?.appVersion || '1.3.0'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -4558,6 +4858,24 @@ function wireEvents(): void {
         await launchProcess(button.dataset.process as ProcessKind)
       } else if (button.dataset.runtime) {
         await runRuntimeAction(button.dataset.runtime, button.dataset.package)
+      } else if (button.dataset.backdropMode) {
+        const mode = button.dataset.backdropMode as BackdropMode
+        config.theme.backdropMode = mode
+        config.theme.heroBackdrop = mode !== 'carbon'
+        applyThemeToDocument(config.theme)
+        if (mode === 'custom' && !config.theme.customBackdropPath) {
+          await pickCustomBackdropImage()
+          return
+        }
+        if (mode === 'custom' && config.theme.customBackdropPath && !customBackdropDataUri) {
+          await loadCustomBackdropUri(config.theme.customBackdropPath)
+        }
+        syncHeroBackdrop()
+        updateHeroHeader()
+        drawSettingsTabContent()
+        await saveConfig(t('Hero Backdrop'))
+      } else if (button.dataset.openQuick) {
+        await invoke<void>('open_quick_folder', { config, target: button.dataset.openQuick })
       } else if (button.dataset.toggleMod) {
         await toggleModFile(button.dataset.toggleMod)
       } else if (button.dataset.openRuntimeFolder !== undefined) {
@@ -4976,7 +5294,7 @@ function mountShell(): void {
             <span class="brand-logo" data-tauri-drag-region>${icons.brand}</span>
             <span class="brand-wordmark" data-tauri-drag-region>DAIRI</span>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates')}">
-              <span class="rail-update-ver">v${esc(boot?.appVersion || '1.2.0')}</span>
+              <span class="rail-update-ver">v${esc(boot?.appVersion || '1.3.0')}</span>
             </button>
           </div>
 
@@ -5105,7 +5423,10 @@ async function main(): Promise<void> {
         } else {
           setNotice(process.message, process.failed)
         }
-        if (process.kind === 'play') void refreshSettings()
+        if (process.kind === 'play') {
+          void refreshSettings()
+          void refreshBenchmarks()
+        }
       }
       updateChrome()
     }),
@@ -5186,17 +5507,158 @@ async function main(): Promise<void> {
     .catch(error => setNotice(error, true))
 
   void refreshMods()
+  void refreshBenchmarks()
+  void refreshStorage(false)
+  if (config.theme.backdropMode === 'custom' && config.theme.customBackdropPath) {
+    void loadCustomBackdropUri(config.theme.customBackdropPath)
+  }
 
   // Silent background check against ZEROED911/dairi releases (404/offline safe).
   void checkForUpdates(false)
+}
+
+async function loadCustomBackdropUri(path: string): Promise<void> {
+  if (!path) {
+    customBackdropDataUri = null
+    return
+  }
+  try {
+    customBackdropDataUri = await invoke<string>('read_custom_backdrop', { path })
+    syncHeroBackdrop()
+    if (tab === 'Play') updateHeroHeader()
+  } catch {
+    customBackdropDataUri = null
+  }
+}
+
+async function pickCustomBackdropImage(): Promise<void> {
+  const chosen = await open({
+    title: t('Choose Custom Backdrop Image'),
+    directory: false,
+    multiple: false,
+    defaultPath: config.theme.customBackdropPath || undefined,
+    filters: [{ name: t('Image files'), extensions: ['jpg', 'jpeg', 'png', 'webp'] }],
+  })
+  if (typeof chosen !== 'string') {
+    drawSettingsTabContent()
+    return
+  }
+  try {
+    const uri = await invoke<string>('read_custom_backdrop', { path: chosen })
+    customBackdropDataUri = uri
+    config.theme.backdropMode = 'custom'
+    config.theme.heroBackdrop = true
+    config.theme.customBackdropPath = chosen
+    applyThemeToDocument(config.theme)
+    syncHeroBackdrop()
+    updateHeroHeader()
+    drawSettingsTabContent()
+    await saveConfig(t('Custom Backdrop Image'))
+  } catch (error) {
+    setNotice(error, true)
+  }
+}
+
+async function refreshBenchmarks(notify = false): Promise<void> {
+  try {
+    benchmarkHistory = await invoke<BenchmarkHistory>('list_benchmarks', { config })
+    if (tab === 'Play' || tab === 'Console') renderPane()
+    if (notify) {
+      setNotice(
+        benchmarkHistory.runs.length
+          ? t('Loaded {0} benchmark runs.', benchmarkHistory.runs.length)
+          : t('No F11 benchmarks recorded yet.'),
+      )
+    }
+  } catch {
+    // Non-fatal if logs folder does not exist yet.
+  }
+}
+
+async function exportDairiProfile(): Promise<void> {
+  const dest = await save({
+    title: t('Export DAIRI Profile'),
+    defaultPath: 'dairi-profile.dairi-profile.json',
+    filters: [{ name: t('DAIRI Profile'), extensions: ['json'] }],
+  })
+  if (typeof dest !== 'string') return
+  try {
+    await flushSettingWrites()
+    await Promise.all([configQueue, settingsQueue])
+    await invoke<void>('export_profile', { config, path: dest })
+    setNotice(t('Exported DAIRI profile to {0}.', baseName(dest)))
+  } catch (error) {
+    setNotice(error, true)
+  }
+}
+
+async function importDairiProfile(): Promise<void> {
+  const src = await open({
+    title: t('Import DAIRI Profile'),
+    directory: false,
+    multiple: false,
+    filters: [{ name: t('DAIRI Profile'), extensions: ['json'] }],
+  })
+  if (typeof src !== 'string') return
+  try {
+    const nextConfig = await invoke<Config>('import_profile', { config, path: src })
+    config = nextConfig
+    await setLanguage(config.language, boot.systemLanguage).catch(() => setLanguage('en', null))
+    applyThemeToDocument(config.theme)
+    customBackdropDataUri = null
+    if (config.theme.backdropMode === 'custom' && config.theme.customBackdropPath) {
+      await loadCustomBackdropUri(config.theme.customBackdropPath)
+    }
+    mountShell()
+    values = {}
+    bindingsState = undefined
+    await Promise.all([refreshSettings(), refreshBindings()])
+    renderPane()
+    setNotice(t('Imported DAIRI profile from {0} (previous files backed up).', baseName(src)))
+  } catch (error) {
+    setNotice(error, true)
+  }
+}
+
+async function refreshStorage(rerender = true): Promise<void> {
+  if (storageBusy) return
+  storageBusy = true
+  try {
+    storageInfo = await invoke<StorageInfo>('storage_info', { config })
+  } catch {
+    // Non-fatal if cache directories are not yet created.
+  } finally {
+    storageBusy = false
+    if (rerender && tab === 'Settings' && settingsTab === 'game') {
+      drawSettingsTabContent()
+    }
+  }
+}
+
+async function clearStaleTempFiles(): Promise<void> {
+  if (storageBusy || isBusyProcess()) return
+  storageBusy = true
+  try {
+    const prevBytes = storageInfo?.staleTempBytes ?? 0
+    storageInfo = await invoke<StorageInfo>('clear_stale_temp', { config })
+    const freed = Math.max(0, prevBytes - storageInfo.staleTempBytes)
+    setNotice(t('Cleared stale temporary files ({0} freed).', formatBytes(freed)))
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    storageBusy = false
+    if (tab === 'Settings' && settingsTab === 'game') {
+      drawSettingsTabContent()
+    }
+  }
 }
 
 async function refreshMods(): Promise<void> {
   try {
     modsStatus = await invoke<ModsStatus>('mods_status', { larpExe: config.paths.larpExe })
     if (tab === 'Play') {
-      updateHeroHeader()
-      updateQuickGraphics()
+      renderPane()
+      return
     } else if (tab === 'Mods') {
       renderPane()
       return

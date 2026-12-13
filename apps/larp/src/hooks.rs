@@ -15,7 +15,10 @@ static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 fn opt_fence_wait_enabled() -> bool {
-    match std::env::var("LARP_OPT_FENCE_WAIT").ok().as_deref().map(str::trim) {
+    let raw = std::env::var("DAIRI_OPT_FENCE_WAIT")
+        .or_else(|_| std::env::var("LARP_OPT_FENCE_WAIT"))
+        .ok();
+    match raw.as_deref().map(str::trim) {
         Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
         _ => true,
     }
@@ -55,10 +58,58 @@ struct FenceDesc {
     compare: usize,
 }
 
-/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour` (LarpCity #5602).
-/// `fence::set()` wakes waiters immediately via `WakeByAddressAll`, so 25 ms
-/// avoids 1 ms OS timer wakeups on every 16–35 ms GPU-bound frame.
-const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+/// Adaptive spin-before-sleep and escalating `WaitOnAddress` safety-net
+/// timeout policy for [`fence_wait_detour`].
+///
+/// Eliminates the spurious 25 ms `WaitOnAddress` timeouts observed on 20–30 FPS
+/// heavy frames (`timeouts=26`) while catching sub-50 µs CPU/GPU fence signals
+/// without kernel sleep transitions. When a thread enters deep GPU-bound sleeps
+/// repeatedly, it automatically trims spin overhead so it never burns CPU cycles.
+const FENCE_HOT_SPINS_FULL: u32 = 256;
+const FENCE_HOT_SPINS_DEEP: u32 = 64;
+const FENCE_YIELD_SPINS_FULL: u32 = 8;
+const FENCE_WAIT_INITIAL_TIMEOUT_MS: u32 = 50;
+const FENCE_WAIT_MAX_TIMEOUT_MS: u32 = 200;
+
+#[derive(Clone, Copy, Debug)]
+struct FenceWaitPolicy {
+    consecutive_sleeps: u8,
+}
+
+impl FenceWaitPolicy {
+    const fn new() -> Self {
+        Self { consecutive_sleeps: 0 }
+    }
+
+    #[inline]
+    fn spin_budget(self) -> (u32, u32) {
+        if self.consecutive_sleeps >= 3 {
+            (FENCE_HOT_SPINS_DEEP, 0)
+        } else {
+            (FENCE_HOT_SPINS_FULL, FENCE_YIELD_SPINS_FULL)
+        }
+    }
+
+    #[inline]
+    fn timeout_ms(attempt: u32) -> u32 {
+        let shift = attempt.min(2);
+        (FENCE_WAIT_INITIAL_TIMEOUT_MS << shift).min(FENCE_WAIT_MAX_TIMEOUT_MS)
+    }
+
+    #[inline]
+    fn note_spin_hit(&mut self) {
+        self.consecutive_sleeps = 0;
+    }
+
+    #[inline]
+    fn note_sleep(&mut self) {
+        self.consecutive_sleeps = self.consecutive_sleeps.saturating_add(1).min(8);
+    }
+}
+
+thread_local! {
+    static FENCE_POLICY: std::cell::Cell<FenceWaitPolicy> = const { std::cell::Cell::new(FenceWaitPolicy::new()) };
+}
 
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
@@ -96,25 +147,48 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     if observed == u64::MAX {
         return fallback();
     }
+    let mut policy = FENCE_POLICY.get();
     if fence_reached(observed, expected) {
+        policy.note_spin_hit();
+        FENCE_POLICY.set(policy);
         FAST_HITS.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    for _ in 0..64 {
+    let (hot_spins, yield_spins) = policy.spin_budget();
+    for _ in 0..hot_spins {
         std::hint::spin_loop();
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
         }
         if fence_reached(observed, expected) {
+            policy.note_spin_hit();
+            FENCE_POLICY.set(policy);
             SPIN_HITS.fetch_add(1, Ordering::Relaxed);
             return;
         }
     }
+    for _ in 0..yield_spins {
+        std::thread::yield_now();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            policy.note_spin_hit();
+            FENCE_POLICY.set(policy);
+            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    policy.note_sleep();
+    FENCE_POLICY.set(policy);
+    let mut wait_attempt = 0u32;
     loop {
+        let timeout_ms = FenceWaitPolicy::timeout_ms(wait_attempt);
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
-            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, timeout_ms)
         };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
@@ -138,6 +212,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         }
         if !woken {
             TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            wait_attempt = wait_attempt.saturating_add(1);
         }
     }
 }
@@ -2991,5 +3066,45 @@ mod backbuffer_budget_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fence_wait_policy_tests {
+    use super::{
+        FENCE_HOT_SPINS_DEEP, FENCE_HOT_SPINS_FULL, FENCE_WAIT_INITIAL_TIMEOUT_MS, FENCE_WAIT_MAX_TIMEOUT_MS,
+        FENCE_YIELD_SPINS_FULL, FenceWaitPolicy, fence_reached,
+    };
+
+    #[test]
+    fn adaptive_spin_trims_under_deep_sleep_and_recovers_on_spin_hit() {
+        let mut policy = FenceWaitPolicy::new();
+        assert_eq!(policy.spin_budget(), (FENCE_HOT_SPINS_FULL, FENCE_YIELD_SPINS_FULL));
+
+        policy.note_sleep();
+        policy.note_sleep();
+        assert_eq!(policy.spin_budget(), (FENCE_HOT_SPINS_FULL, FENCE_YIELD_SPINS_FULL));
+
+        policy.note_sleep();
+        assert_eq!(policy.spin_budget(), (FENCE_HOT_SPINS_DEEP, 0));
+
+        policy.note_spin_hit();
+        assert_eq!(policy.spin_budget(), (FENCE_HOT_SPINS_FULL, FENCE_YIELD_SPINS_FULL));
+    }
+
+    #[test]
+    fn wait_on_address_timeout_escalates_and_caps() {
+        assert_eq!(FenceWaitPolicy::timeout_ms(0), FENCE_WAIT_INITIAL_TIMEOUT_MS);
+        assert_eq!(FenceWaitPolicy::timeout_ms(1), 100);
+        assert_eq!(FenceWaitPolicy::timeout_ms(2), FENCE_WAIT_MAX_TIMEOUT_MS);
+        assert_eq!(FenceWaitPolicy::timeout_ms(10), FENCE_WAIT_MAX_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn fence_reached_handles_ordering_and_56bit_wrap() {
+        assert!(fence_reached(10, 10));
+        assert!(fence_reached(11, 10));
+        assert!(!fence_reached(9, 10));
+        assert!(fence_reached(0, 0x00FF_FFFF_FFFF_FFFF));
     }
 }
