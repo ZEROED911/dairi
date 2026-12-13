@@ -191,7 +191,7 @@ impl Font {
         }
         Some(Glyph {
             contours: contours(&bytes)?,
-            advance_ems: f64::from(metrics.gmCellIncX) / f64::from(EM_PIXELS),
+            advance_ems: (f64::from(metrics.gmCellIncX) / f64::from(EM_PIXELS)).max(0.0),
         })
     }
 }

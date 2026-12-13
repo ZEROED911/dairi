@@ -935,5 +935,16 @@ export default {
   "No mods installed yet. Drop .dll or .asi files into the mods folder.": "Brak zainstalowanych modów. Wrzuć pliki .dll lub .asi do folderu mods.",
   "Open mods folder": "Otwórz folder mods",
   "Refresh": "Odśwież",
-  "{0} active · {1} disabled": "{0} aktywne · {1} wyłączone"
+  "{0} active · {1} disabled": "{0} aktywne · {1} wyłączone",
+  "Async Submit-Ahead (CPU Boost)": "Asynchroniczne wyprzedzanie kolejek (Boost CPU)",
+  "Offloads D3D12 queue submissions onto a dedicated thread to reduce CPU frame-time spikes. Default off; disable if you encounter stability issues.": "Przenosi przesyłanie kolejek D3D12 do dedykowanego wątku, aby zmniejszyć skoki czasu klatki CPU. Domyślnie wyłączone; wyłącz w razie problemów ze stabilnością.",
+  "Hero Backdrop": "Tło ekranu głównego",
+  "Displays the signature DAIRI 16:9 widescreen hero backdrop behind the Play stage.": "Wyświetla charakterystyczne panoramiczne tło DAIRI 16:9 za ekranem Graj.",
+  "Backdrop Opacity": "Krycie tła",
+  "Adjusts hero backdrop visibility (35%–85%).": "Dostosowuje widoczność tła głównego (35%–85%).",
+  "Crash Doctor": "Crash Doctor",
+  "Exit code {0}": "Kod wyjścia {0}",
+  "Copy Sanitized Bug Report": "Kopiuj zanonimizowany raport błędu",
+  "Sanitized report copied": "Skopiowano zanonimizowany raport",
+  "Dismiss": "Zamknij"
 } satisfies Record<string, string>

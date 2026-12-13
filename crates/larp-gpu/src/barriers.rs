@@ -218,7 +218,7 @@ struct Buffer {
 /// mip count, all of them for `u32::MAX`; or first mip, mips, first slice,
 /// slices, first plane, planes) and the flags (1: discard).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Texture {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
@@ -362,6 +362,196 @@ pub(crate) fn resolve_subresource_layout(
     Some(layout)
 }
 
+/// Inline stack-backed buffer for enhanced texture barriers (up to 8 entries
+/// on the stack with zero heap allocations, spilling cleanly to a `Vec` only
+/// for textures with > 8 distinct subresource layout transitions).
+const INLINE_BARRIERS: usize = 8;
+
+pub(crate) struct BracketBuf {
+    inline: [Texture; INLINE_BARRIERS],
+    len: usize,
+    spill: Vec<Texture>,
+}
+
+const EMPTY_TEXTURE: Texture = Texture {
+    sync: [0, 0],
+    access: [0, 0],
+    layout: [0, 0],
+    resource: std::ptr::null_mut(),
+    sub: [0; 6],
+    flags: 0,
+};
+
+impl Default for BracketBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BracketBuf {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            inline: [EMPTY_TEXTURE; INLINE_BARRIERS],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, item: Texture) {
+        if !self.spill.is_empty() {
+            self.spill.push(item);
+        } else if self.len < INLINE_BARRIERS {
+            self.inline[self.len] = item;
+            self.len += 1;
+        } else {
+            self.spill.reserve(INLINE_BARRIERS * 2);
+            self.spill.extend_from_slice(&self.inline[..self.len]);
+            self.spill.push(item);
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Texture] {
+        if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        }
+    }
+
+    /// Coalesces order-safe duplicate texture barriers in place (exact adjacent
+    /// duplicates and redundant entries on the same resource without intervening
+    /// transitions).
+    pub(crate) fn coalesce(&mut self) {
+        if self.spill.is_empty() {
+            let new_len = coalesce_texture_slice(&mut self.inline[..self.len]);
+            self.len = new_len;
+        } else {
+            let new_len = coalesce_texture_slice(&mut self.spill);
+            self.spill.truncate(new_len);
+        }
+    }
+}
+
+impl std::ops::Deref for BracketBuf {
+    type Target = [Texture];
+    #[inline]
+    fn deref(&self) -> &[Texture] {
+        self.as_slice()
+    }
+}
+
+/// Sink abstraction allowing `bracket_into` to append directly into either a
+/// stack-backed [`BracketBuf`] or a caller-reused `Vec<Texture>` with zero
+/// intermediate allocations.
+pub(crate) trait TextureSink {
+    fn push_texture(&mut self, item: Texture);
+}
+
+impl TextureSink for BracketBuf {
+    #[inline]
+    fn push_texture(&mut self, item: Texture) {
+        self.push(item);
+    }
+}
+
+impl TextureSink for Vec<Texture> {
+    #[inline]
+    fn push_texture(&mut self, item: Texture) {
+        self.push(item);
+    }
+}
+
+/// Order-safe in-place coalescing of redundant texture barriers in a single
+/// command-list batch: removes exact duplicates when the same `(resource, sub)`
+/// has no intervening transition, preserving strict ordering for every distinct
+/// state transition on a resource. Returns the compacted length.
+pub(crate) fn coalesce_texture_slice(barriers: &mut [Texture]) -> usize {
+    if barriers.len() <= 1 {
+        return barriers.len();
+    }
+    let mut write = 0usize;
+    for read in 0..barriers.len() {
+        let cur = barriers[read];
+        // Scan backwards in `barriers[..write]` for the most recent entry
+        // touching `cur.resource`. Only drop `cur` if that most recent entry
+        // is an exact duplicate (same subresource, layouts, sync, access, flags),
+        // guaranteeing we never reorder or elide a genuine state transition.
+        let mut redundant = false;
+        for prev in barriers[..write].iter().rev() {
+            if prev.resource == cur.resource {
+                if *prev == cur {
+                    redundant = true;
+                }
+                break;
+            }
+        }
+        if !redundant {
+            barriers[write] = cur;
+            write += 1;
+        }
+    }
+    write
+}
+
+/// Raw-pointer form of [`around`] usable both at runtime and in unit tests.
+#[inline]
+pub(crate) fn around_raw(resource: *mut core::ffi::c_void, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
+    let (to, used) = match access {
+        ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
+        ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
+        _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
+    };
+    // (UNDEFINED holds no access, and is left and entered with no sync.)
+    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    [
+        Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
+        Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
+    ]
+}
+
+/// Appends texture bracket pairs for `layouts` directly into caller-provided
+/// sinks `there` and `back` with zero heap allocations. Returns the number of
+/// barrier pairs appended.
+pub(crate) fn bracket_layouts_into<S: TextureSink>(
+    resource: *mut core::ffi::c_void,
+    layouts: impl IntoIterator<Item = ([u32; 6], u32)>,
+    access: u32,
+    there: &mut S,
+    back: &mut S,
+) -> usize {
+    let mut added = 0usize;
+    for (sub, layout) in layouts {
+        if holds(layout, access) {
+            continue;
+        }
+        let [to, from] = around_raw(resource, sub, layout, access);
+        there.push_texture(to);
+        back.push_texture(from);
+        added += 1;
+    }
+    added
+}
+
+/// Zero-allocation counterpart to [`bracket`]: appends the texture barriers
+/// taking `texture` into `access` and back directly into `there` and `back`
+/// (either a stack-backed [`BracketBuf`] or a caller-reused `Vec<Texture>`).
+/// Returns the number of barrier pairs appended.
+pub(crate) fn bracket_into<S: TextureSink>(
+    texture: &crate::resource::HostTexture,
+    access: u32,
+    there: &mut S,
+    back: &mut S,
+) -> usize {
+    let added = bracket_layouts_into(texture.texture.as_raw(), texture.layouts(), access, there, back);
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, added as u64);
+    added
+}
+
 /// The texture barriers that take host texture `texture` of a title
 /// texture, at a submission (ahead of or behind its lists: the layouts it
 /// has are those of the lists submitted, `HostTexture::layouts`), to a
@@ -371,19 +561,11 @@ pub(crate) fn resolve_subresource_layout(
 /// it back: none for a subresource whose layout holds the access. One in
 /// no layout (the title's last barrier left it UNDEFINED) is taken from
 /// and back to UNDEFINED with no access, as the specification asks.
+#[allow(dead_code)]
 pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
     let mut there = Vec::new();
     let mut back = Vec::new();
-    for (sub, layout) in texture.layouts() {
-        if holds(layout, access) {
-            continue;
-        }
-        let [to, from] = around(&texture.texture, sub, layout, access);
-        there.push(to);
-        back.push(from);
-    }
-    #[cfg(feature = "diagnostics")]
-    stats::add(stats::BRACKETS, there.len() as u64);
+    bracket_into(texture, access, &mut there, &mut back);
     (there, back)
 }
 
@@ -391,19 +573,7 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
-    use windows::core::Interface;
-    let (to, used) = match access {
-        ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
-        ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
-        _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
-    };
-    let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
-    [
-        Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
-        Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
-    ]
+    around_raw(texture.as_raw(), sub, layout, access)
 }
 
 /// Transitions all subresources of a `LAYOUT_SHADER_RESOURCE` texture into
@@ -458,11 +628,22 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
-    if barriers.is_empty() {
+    record_textures_and_global(list, barriers, None);
+}
+
+/// Coalesces texture barriers and an optional global barrier into a single
+/// `ID3D12GraphicsCommandList7::Barrier()` call on `list`.
+pub(crate) fn record_textures_and_global(
+    list: &ID3D12GraphicsCommandList,
+    barriers: &[Texture],
+    global: Option<Global>,
+) {
+    if barriers.is_empty() && global.is_none() {
         return;
     }
+    let globals = global.as_slice();
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => record(&list7, globals, barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -2470,5 +2651,59 @@ mod copy_source_layout_tests {
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
         assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
+    }
+
+    #[test]
+    fn bracket_buf_and_coalescing_match_vec_bracket_without_heap_spill_for_small_batches() {
+        let res_a = 0x1000 as *mut core::ffi::c_void;
+        let res_b = 0x2000 as *mut core::ffi::c_void;
+        let layouts_a = [
+            ([0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+            ([1, 0, 0, 0, 0, 0], LAYOUT_COMMON), // already holds COPY_SOURCE -> skipped
+            ([2, 0, 0, 0, 0, 0], LAYOUT_UNORDERED_ACCESS),
+            ([3, 0, 0, 0, 0, 0], LAYOUT_UNDEFINED),
+        ];
+        let layouts_b = [([0, 0, 0, 0, 0, 0], LAYOUT_COPY_DEST)];
+
+        // Reference Vec output.
+        let mut ref_there: Vec<Texture> = Vec::new();
+        let mut ref_back: Vec<Texture> = Vec::new();
+        let n_a = bracket_layouts_into(res_a, layouts_a, ACCESS_COPY_SOURCE, &mut ref_there, &mut ref_back);
+        let n_b = bracket_layouts_into(res_b, layouts_b, ACCESS_COPY_SOURCE, &mut ref_there, &mut ref_back);
+        assert_eq!((n_a, n_b), (3, 1));
+
+        // Stack-backed BracketBuf output (4 <= INLINE_BARRIERS -> zero heap spill!).
+        let mut buf_there = BracketBuf::new();
+        let mut buf_back = BracketBuf::new();
+        assert_eq!(bracket_layouts_into(res_a, layouts_a, ACCESS_COPY_SOURCE, &mut buf_there, &mut buf_back), 3);
+        assert_eq!(bracket_layouts_into(res_b, layouts_b, ACCESS_COPY_SOURCE, &mut buf_there, &mut buf_back), 1);
+        assert!(buf_there.spill.is_empty() && buf_back.spill.is_empty());
+        assert_eq!(buf_there.as_slice(), ref_there.as_slice());
+        assert_eq!(buf_back.as_slice(), ref_back.as_slice());
+
+        // Spill cleanly past INLINE_BARRIERS (8) and preserve exact order & contents.
+        let many: Vec<([u32; 6], u32)> = (0..12u32).map(|m| ([m, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET)).collect();
+        let mut spill_there = BracketBuf::new();
+        let mut spill_back = BracketBuf::new();
+        let mut vec_there = Vec::new();
+        let mut vec_back = Vec::new();
+        bracket_layouts_into(res_a, many.iter().copied(), ACCESS_COPY_DEST, &mut spill_there, &mut spill_back);
+        bracket_layouts_into(res_a, many.iter().copied(), ACCESS_COPY_DEST, &mut vec_there, &mut vec_back);
+        assert_eq!(spill_there.len(), 12);
+        assert_eq!(spill_there.as_slice(), vec_there.as_slice());
+        assert_eq!(spill_back.as_slice(), vec_back.as_slice());
+
+        // Order-safe coalescing removes exact duplicates without collapsing distinct transitions.
+        let t_a1 = around_raw(res_a, WHOLE, LAYOUT_RENDER_TARGET, ACCESS_COPY_SOURCE)[0];
+        let t_b1 = around_raw(res_b, WHOLE, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE)[0];
+        let t_a2 = around_raw(res_a, WHOLE, LAYOUT_COPY_SOURCE, ACCESS_COPY_DEST)[0];
+        let mut coal = BracketBuf::new();
+        coal.push(t_a1);
+        coal.push(t_b1);
+        coal.push(t_a1); // duplicate of most recent entry on res_a -> coalesced!
+        coal.push(t_a2); // new transition on res_a -> preserved!
+        coal.push(t_a1); // res_a transitioned since t_a1 -> MUST NOT be dropped!
+        coal.coalesce();
+        assert_eq!(coal.as_slice(), &[t_a1, t_b1, t_a2, t_a1]);
     }
 }

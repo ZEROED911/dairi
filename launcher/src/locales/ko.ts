@@ -1202,5 +1202,16 @@ export default {
   "No mods installed yet. Drop .dll or .asi files into the mods folder.": "설치된 모드가 없습니다. .dll 또는 .asi 파일을 mods 폴더에 넣으세요.",
   "Open mods folder": "mods 폴더 열기",
   "Refresh": "새로고침",
-  "{0} active · {1} disabled": "{0}개 활성 · {1}개 비활성"
+  "{0} active · {1} disabled": "{0}개 활성 · {1}개 비활성",
+  "Async Submit-Ahead (CPU Boost)": "비동기 사전 제출 (CPU 부스트)",
+  "Offloads D3D12 queue submissions onto a dedicated thread to reduce CPU frame-time spikes. Default off; disable if you encounter stability issues.": "D3D12 큐 제출을 전용 스레드로 분리하여 CPU 프레임 타임 급증을 줄입니다. 기본값은 꺼짐이며 안정성 문제가 발생하면 끄세요.",
+  "Hero Backdrop": "히어로 배경 이미지",
+  "Displays the signature DAIRI 16:9 widescreen hero backdrop behind the Play stage.": "플레이 화면 뒤에 시그니처 DAIRI 16:9 와이드스크린 배경 이미지를 표시합니다.",
+  "Backdrop Opacity": "배경 불투명도",
+  "Adjusts hero backdrop visibility (35%–85%).": "히어로 배경 이미지의 표시 강도를 조절합니다 (35%–85%).",
+  "Crash Doctor": "충돌 진단기",
+  "Exit code {0}": "종료 코드 {0}",
+  "Copy Sanitized Bug Report": "개인정보 제거 버그 리포트 복사",
+  "Sanitized report copied": "정제된 리포트가 복사됨",
+  "Dismiss": "닫기"
 } satisfies Record<string, string>

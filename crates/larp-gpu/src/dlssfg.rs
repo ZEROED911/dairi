@@ -1512,12 +1512,14 @@ pub(crate) fn present(
         // one does (`crate::barriers::bracket`); our pictures and copies in
         // their states of rest, which they are left in.
         unsafe {
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            let mut read = crate::barriers::BracketBuf::new();
+            let mut unread = crate::barriers::BracketBuf::new();
+            crate::barriers::bracket_into(shown, crate::barriers::ACCESS_COPY_SOURCE, &mut read, &mut unread);
             for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
-                read.extend(there);
-                unread.extend(from);
+                crate::barriers::bracket_into(plane.0, crate::barriers::ACCESS_COPY_SOURCE, &mut read, &mut unread);
             }
+            read.coalesce();
+            unread.coalesce();
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
@@ -1944,15 +1946,17 @@ fn streamline_frame(
         // picture and input copies in their states of rest, left in them.
         unsafe {
             if let Some(kept) = &hudless {
+                let mut read = crate::barriers::BracketBuf::new();
+                let mut unread = crate::barriers::BracketBuf::new();
                 if stretch {
-                    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
+                    crate::barriers::bracket_into(shown, crate::barriers::ACCESS_SHADER_RESOURCE, &mut read, &mut unread);
                     crate::barriers::record_textures(list, &read);
                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
                     crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
                     crate::barriers::record_textures(list, &unread);
                 } else {
-                    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                    crate::barriers::bracket_into(shown, crate::barriers::ACCESS_COPY_SOURCE, &mut read, &mut unread);
                     crate::barriers::record_textures(list, &read);
                     let fw_src = if crate::framewarp::with_fg_active() {
                         let fw_in = crate::framewarp::WarpFrameInputs {

@@ -203,6 +203,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'submitAhead',
+    label: 'Async Submit-Ahead (CPU Boost)',
+    description: 'Offloads D3D12 queue submissions onto a dedicated thread to reduce CPU frame-time spikes. Default off; disable if you encounter stability issues.',
+    control: 'toggle',
+  },
+  {
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
     description: 'Loads faster but new areas may stutter the first time.',
@@ -493,6 +499,7 @@ export const advancedEngineFields: string[] = [
   'dlssInt8',
   'upscaler_sharpener',
   'asyncCompute',
+  'submitAhead',
   'lazyPipelines',
   'keepMeshPipelines',
   'subrenderWorkers',

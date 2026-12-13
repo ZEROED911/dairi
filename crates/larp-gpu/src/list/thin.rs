@@ -320,17 +320,26 @@ impl Front {
             if !self.refs.is_empty() {
                 inner.refs.extend(self.refs.drain(..));
             }
-            !std::mem::replace(&mut inner.scheduled, true)
+            if !inner.active && !inner.queued {
+                inner.queued = true;
+                true
+            } else {
+                false
+            }
         };
         if !schedule {
-            // A thread (of ours, or the title's) is on it and takes this
-            // chunk too, in order.
+            // A thread (of ours, or the title's) is on it or it is already queued
+            // and takes this chunk too, in order.
             return;
         }
         // Not deferring: translated here, at once, as without the deferral
         // ([`adapt`]). Not while this thread rewrites a global table: the
         // translation would wait for the rewrite it is inside.
         if !deferring() && !REWRITING.get() {
+            {
+                let mut inner = held(&recording.inner);
+                inner.queued = false;
+            }
             recording.clone().run_guarded();
             return;
         }
@@ -488,12 +497,48 @@ struct Inner {
     /// COM objects (`This`) pinned via `AddRef` for the duration of this
     /// recording; released after `CLOSE` finishes translating or on `Drop`.
     refs: Vec<usize>,
-    /// It is among [`READY`] or being translated.
-    scheduled: bool,
+    /// Strictly `true` while one thread is actively executing chunks on `back`
+    /// (guarantees single-threaded FIFO access to the host command list).
+    active: bool,
+    /// `true` while an `Arc<Recording>` entry is queued in global [`READY`].
+    queued: bool,
     /// The list of ours (0: none yet).
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+}
+
+/// RAII guard for a thread waiting on a [`Recording`]. Tracks active waiters
+/// and ensures that if a background worker yielded the baton to a waiter that
+/// subsequently exited without claiming it, any remaining chunks are re-queued
+/// to [`READY`] so work can never be stranded.
+struct WaiterGuard<'a>(&'a Arc<Recording>);
+
+impl<'a> WaiterGuard<'a> {
+    fn new(rec: &'a Arc<Recording>) -> Self {
+        rec.waiters.fetch_add(1, AcqRel);
+        Self(rec)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.waiters.fetch_sub(1, AcqRel) == 1 {
+            let requeue = {
+                let mut inner = held(&self.0.inner);
+                if !inner.active && !inner.chunks.is_empty() && !inner.queued {
+                    inner.queued = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if requeue {
+                held(&READY).push_back(self.0.clone());
+                WORK.notify_one();
+            }
+        }
+    }
 }
 
 impl Recording {
@@ -524,43 +569,82 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Takes it out of [`READY`] if no thread has taken it yet: the caller
-    /// translates it ([`Self::run`]).
-    fn claim(self: &Arc<Self>) -> bool {
-        let mut ready = held(&READY);
-        match ready.iter().position(|r| Arc::ptr_eq(r, self)) {
-            Some(i) => {
-                ready.remove(i);
-                true
-            }
-            None => false,
+    /// Inline work-steal entrypoint using the real D3D12 command-list translator.
+    fn try_steal_inline(self: &Arc<Self>) -> bool {
+        if REWRITING.get() {
+            return false;
         }
+        let stolen = {
+            let mut inner = held(&self.inner);
+            if !inner.active && !inner.chunks.is_empty() {
+                inner.active = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !stolen {
+            return false;
+        }
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_active_with(false, translate);
+        }))
+        .is_err()
+        {
+            crate::host::fail(format_args!("a thread that translates lists panicked"));
+        }
+        true
     }
 
     /// Waits until the chunks handed over so far are translated (and with
-    /// `whole`, until it is done); translates it here if no thread of ours
-    /// has taken it.
+    /// `whole`, until it is done); steals and translates pending chunks inline
+    /// on the waiting thread whenever possible instead of sleeping passively.
     fn wait(self: &Arc<Self>, whole: bool) {
+        self.wait_with(whole, translate);
+    }
+
+    fn wait_with<F>(self: &Arc<Self>, whole: bool, mut exec: F)
+    where
+        F: FnMut(This, &[u64], &AtomicBool) -> (u64, bool),
+    {
         let target = self.handed.load(Acquire);
+        let _waiter = WaiterGuard::new(self);
         loop {
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
                 return;
             }
-            if self.claim() {
-                self.run_guarded();
-                continue;
+            if !REWRITING.get() {
+                let stolen = {
+                    let mut inner = held(&self.inner);
+                    let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
+                    if finished {
+                        return;
+                    }
+                    if !inner.active && !inner.chunks.is_empty() {
+                        inner.active = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if stolen {
+                    self.run_active_with(false, &mut exec);
+                    continue;
+                }
             }
             let inner = held(&self.inner);
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
                 return;
             }
-            self.waiters.fetch_add(1, AcqRel);
-            // (Timed: a chunk handed after the check is told too, but a
-            // claim of ours races the thread that takes it.)
-            let res = self.moved.wait_timeout(inner, std::time::Duration::from_millis(2));
-            self.waiters.fetch_sub(1, Release);
+            if !REWRITING.get() && !inner.active && !inner.chunks.is_empty() {
+                drop(inner);
+                continue;
+            }
+            // Wait briefly for the active worker to complete its current chunk
+            // and hand off the remaining chunks to us.
+            let res = self.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
             drop(res);
         }
     }
@@ -571,9 +655,52 @@ impl Recording {
         }
     }
 
-    /// Translates what there is. Combines recording the previous chunk's
-    /// completion with popping the next chunk under a single `self.inner` lock.
+    /// Worker entrypoint popped from [`READY`] (or invoked inline when not deferring).
     fn run(self: &Arc<Self>) {
+        self.run_from_worker_with(TRANSLATOR.get(), translate);
+    }
+
+    fn run_from_worker_with<F>(self: &Arc<Self>, yield_to_waiter: bool, exec: F)
+    where
+        F: FnMut(This, &[u64], &AtomicBool) -> (u64, bool),
+    {
+        let acquired = {
+            let mut inner = held(&self.inner);
+            inner.queued = false;
+            if inner.active || inner.chunks.is_empty() {
+                false
+            } else {
+                inner.active = true;
+                true
+            }
+        };
+        if acquired {
+            self.run_active_with(yield_to_waiter, exec);
+        }
+    }
+
+    /// Translates chunks while `self.inner.active == true`. Combines recording
+    /// the previous chunk's completion with popping the next chunk under a
+    /// single `self.inner` lock. When `yield_to_waiter` is true (background
+    /// translator thread) and a submitter/relay thread is waiting on this
+    /// recording, yields ownership after the current chunk so the waiting
+    /// thread can finish remaining chunks inline with zero priority inversion.
+    fn run_active_with<F>(self: &Arc<Self>, yield_to_waiter: bool, mut exec: F)
+    where
+        F: FnMut(This, &[u64], &AtomicBool) -> (u64, bool),
+    {
+        struct ActiveCleanup<'a>(&'a Recording, bool);
+        impl Drop for ActiveCleanup<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let mut inner = held(&self.0.inner);
+                    inner.active = false;
+                    drop(inner);
+                    self.0.moved.notify_all();
+                }
+            }
+        }
+        let mut active_guard = ActiveCleanup(self, true);
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let mut back: This = std::ptr::null();
         loop {
@@ -586,13 +713,21 @@ impl Recording {
                     if closed {
                         inner.closed = true;
                         let kept = std::mem::take(&mut inner.kept);
-                        let next_chunk = inner.chunks.pop_front();
-                        let refs = if next_chunk.is_none() {
-                            inner.scheduled = false;
+                        let next_chunk = if yield_to_waiter && wake && !inner.chunks.is_empty() {
+                            None
+                        } else {
+                            inner.chunks.pop_front()
+                        };
+                        let still_has_chunks = !inner.chunks.is_empty();
+                        let refs = if next_chunk.is_none() && !still_has_chunks {
                             std::mem::take(&mut inner.refs)
                         } else {
                             Vec::new()
                         };
+                        if next_chunk.is_none() {
+                            inner.active = false;
+                            active_guard.1 = false;
+                        }
                         self.done.store(true, Release);
                         drop(inner);
                         // Wake waiting submitters immediately before taking the
@@ -607,14 +742,30 @@ impl Recording {
                         let Some(next_chunk) = next_chunk else {
                             return;
                         };
-                        prev = Some((next_chunk, false));
-                        // Re-enter with `next_chunk` already popped below.
-                        let (c, _) = prev.take().unwrap();
-                        (c, false)
+                        (next_chunk, false)
                     } else {
+                        // Cooperative handoff: if a submitting/relay thread is
+                        // actively waiting on this list, yield after this chunk
+                        // so it steals and finishes remaining chunks inline.
+                        if yield_to_waiter && wake && !inner.chunks.is_empty() {
+                            inner.active = false;
+                            active_guard.1 = false;
+                            let requeue = self.waiters.load(Acquire) == 0 && !inner.queued;
+                            if requeue {
+                                inner.queued = true;
+                            }
+                            drop(inner);
+                            self.moved.notify_all();
+                            if requeue {
+                                held(&READY).push_back(self.clone());
+                                WORK.notify_one();
+                            }
+                            return;
+                        }
                         let next_chunk = inner.chunks.pop_front();
                         if next_chunk.is_none() {
-                            inner.scheduled = false;
+                            inner.active = false;
+                            active_guard.1 = false;
                             drop(inner);
                             if wake {
                                 self.moved.notify_all();
@@ -625,7 +776,8 @@ impl Recording {
                     }
                 } else {
                     let Some(chunk) = inner.chunks.pop_front() else {
-                        inner.scheduled = false;
+                        inner.active = false;
+                        active_guard.1 = false;
                         let wake = self.waiters.load(Acquire) != 0;
                         drop(inner);
                         if wake {
@@ -646,7 +798,7 @@ impl Recording {
                 self.moved.notify_all();
             }
             // (A global table is read under [`reading`], at each draw.)
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            let (_calls, closed) = exec(back, &chunk, &self.abandoned);
             prev = Some((chunk, closed));
         }
     }
@@ -695,7 +847,7 @@ thread_local! {
 
 /// Scales deferred-list translator workers across all modern CPUs without
 /// oversubscribing physical cores alongside the title's 8 recording threads:
-/// `<=4T -> 2`, `<=8T -> 4`, `<=12T -> 5`, `<=16T -> 6`, `<=20T -> 8`,
+/// `<=4T -> 2`, `<=8T -> 4`, `<=12T -> 5`, `<=16T -> 7`, `<=20T -> 8`,
 /// `<=24T -> 10`, `>24T -> 12`.
 /// Overrideable via `DAIRI_TRANSLATE_WORKERS` / `LARP_DEFER_THREADS` / `LARP_THIN_THREADS`.
 fn threads_for(cpus: usize, override_raw: Option<&str>) -> usize {
@@ -709,7 +861,7 @@ fn threads_for(cpus: usize, override_raw: Option<&str>) -> usize {
         0..=4 => 2,
         5..=8 => 4,
         9..=12 => 5,
-        13..=16 => 6,
+        13..=16 => 7,
         17..=20 => 8,
         21..=24 => 10,
         _ => 12,
@@ -876,9 +1028,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     if !pending.is_empty() {
         // Promote every queued recording in this blocking submission to the
-        // front of `READY` (preserving batch order) and immediately claim one
-        // for this thread if available.
-        let mut first_claimed: Option<Arc<Recording>> = None;
+        // front of `READY` (preserving batch order) so workers focus on this
+        // submission first while the submitting thread steals chunks inline.
         let mut promoted = SUBMIT_PROMOTED.take();
         promoted.clear();
         {
@@ -892,49 +1043,41 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                         promoted.push(r);
                     }
                 }
-                if let Some((first, rest)) = promoted.split_first() {
-                    first_claimed = Some(first.clone());
-                    for r in rest.iter().rev() {
-                        ready.push_front(r.clone());
-                    }
+                for r in promoted.iter().rev() {
+                    ready.push_front(r.clone());
                 }
             }
         }
         promoted.clear();
         SUBMIT_PROMOTED.set(promoted);
-        if let Some(rec) = first_claimed {
-            rec.run_guarded();
-        }
-        // Drain all remaining incomplete recordings: prefer stealing any
-        // queued item in this batch over sleeping on an in-flight item.
+
+        // Drain all remaining incomplete recordings: steal pending chunks
+        // inline on the submitting/relay thread rather than sleeping passively
+        // behind normal-priority workers.
         loop {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
                 break;
             }
-            let claimed = {
-                let mut ready = held(&READY);
-                let mut found = None;
-                for rec in &pending {
-                    if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                        found = ready.remove(pos);
-                        break;
-                    }
+            let mut stole_any = false;
+            for rec in &pending {
+                if !rec.done() && rec.try_steal_inline() {
+                    stole_any = true;
+                    break;
                 }
-                found
-            };
-            if let Some(rec) = claimed {
-                rec.run_guarded();
+            }
+            if stole_any {
                 continue;
             }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait briefly on the first one.
+            // All remaining recordings are actively mid-chunk on `larp-list-*`
+            // workers: register as a waiter on the first one so the worker
+            // yields remaining chunks back to us immediately after its current
+            // chunk finishes.
             let target = &pending[0];
+            let _waiter = WaiterGuard::new(target);
             let inner = held(&target.inner);
-            if !target.done() {
-                target.waiters.fetch_add(1, AcqRel);
+            if !target.done() && (REWRITING.get() || inner.active || inner.chunks.is_empty()) {
                 let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
-                target.waiters.fetch_sub(1, Release);
                 drop(res);
             }
         }
@@ -1990,7 +2133,7 @@ mod upload_tests {
         assert_eq!(threads_for(4, None), 2);
         assert_eq!(threads_for(8, None), 4);
         assert_eq!(threads_for(12, None), 5);
-        assert_eq!(threads_for(16, None), 6);
+        assert_eq!(threads_for(16, None), 7);
         assert_eq!(threads_for(20, None), 8);
         assert_eq!(threads_for(24, None), 10);
         assert_eq!(threads_for(32, None), 12);
@@ -2053,5 +2196,129 @@ mod upload_tests {
         assert!(!da.load(Ordering::SeqCst) && !db.load(Ordering::SeqCst));
         list.thin.leave();
         assert!(da.load(Ordering::SeqCst) && db.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn inline_work_stealing_completes_chunks_once_in_order_with_safe_com_lifetime() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        #[repr(C)]
+        struct Dummy {
+            object: Object,
+            dropped: *const AtomicBool,
+        }
+        impl Drop for Dummy {
+            fn drop(&mut self) {
+                // SAFETY: `dropped` lives on the test stack until after all threads join.
+                unsafe { (*self.dropped).store(true, Ordering::SeqCst) };
+            }
+        }
+        extern "system" fn dummy_release(this: This) -> u32 {
+            object::release_boxed::<Dummy>(this)
+        }
+        static DUMMY_TABLE: Table<8> = {
+            let mut f = object::missing_table::<{ object::PIPELINE }, 8>();
+            f[2] = dummy_release as *const ();
+            Table(f)
+        };
+
+        // Run multiple concurrent rounds proving:
+        // 1) A worker running chunk 0 cooperatively yields chunks 1..N to the waiting thread.
+        // 2) Every chunk executes strictly once in FIFO order (zero double execution, zero race).
+        // 3) Pinned COM objects remain alive throughout every stolen chunk and release after CLOSE.
+        for round in 0..8u64 {
+            const CHUNKS: u64 = 12;
+            let dropped = Arc::new(AtomicBool::new(false));
+            let dummy = Box::into_raw(Box::new(Dummy {
+                object: Object::new(&DUMMY_TABLE),
+                dropped: Arc::as_ptr(&dropped),
+            }))
+            .cast_const()
+            .cast::<Object>();
+            object::add_ref(dummy); // recording's pinned ref
+
+            let rec = Arc::new(super::Recording::new(0));
+            {
+                let mut inner = super::held(&rec.inner);
+                // Non-zero sentinel so `run_active_with` does not allocate a real D3D12 back list.
+                inner.back = 0x1000;
+                rec.back_ptr.store(0x1000, Ordering::Release);
+                inner.refs.push(dummy as usize);
+                for seq in 0..CHUNKS {
+                    inner.chunks.push_back(vec![seq, u64::from(seq + 1 == CHUNKS)]);
+                }
+                inner.queued = true;
+            }
+            rec.handed.store(CHUNKS, Ordering::Release);
+
+            let executed = Arc::new(Mutex::new(Vec::<u64>::new()));
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let stolen_by_waiter = Arc::new(AtomicUsize::new(0));
+            let worker_started = Arc::new(Barrier::new(2));
+            let waiter_registered = Arc::new(AtomicBool::new(false));
+
+            let rec_w = Arc::clone(&rec);
+            let exec_w = Arc::clone(&executed);
+            let inf_w = Arc::clone(&in_flight);
+            let drop_w = Arc::clone(&dropped);
+            let bar_w = Arc::clone(&worker_started);
+            let reg_w = Arc::clone(&waiter_registered);
+
+            let worker = std::thread::spawn(move || {
+                rec_w.run_from_worker_with(true, |_back, chunk, _abandoned| {
+                    // Single-thread exclusivity check on host command list.
+                    assert_eq!(inf_w.fetch_add(1, Ordering::SeqCst), 0, "concurrent chunk execution detected");
+                    assert!(!drop_w.load(Ordering::SeqCst), "COM object released before chunk completed");
+                    let seq = chunk[0];
+                    let closed = chunk[1] != 0;
+                    if seq == 0 {
+                        bar_w.wait();
+                        // Give the waiter a moment to register on `rec.waiters` so handoff fires.
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+                        while !reg_w.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                            std::thread::yield_now();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    exec_w.lock().unwrap().push(seq);
+                    assert_eq!(inf_w.fetch_sub(1, Ordering::SeqCst), 1);
+                    (1, closed)
+                });
+            });
+
+            // Wait until the worker is inside chunk 0, then wait + steal remaining chunks inline!
+            worker_started.wait();
+            waiter_registered.store(true, Ordering::Release);
+            let exec_m = Arc::clone(&executed);
+            let inf_m = Arc::clone(&in_flight);
+            let drop_m = Arc::clone(&dropped);
+            let stole_m = Arc::clone(&stolen_by_waiter);
+            rec.wait_with(true, |_back, chunk, _abandoned| {
+                assert_eq!(inf_m.fetch_add(1, Ordering::SeqCst), 0, "concurrent chunk execution detected");
+                assert!(!drop_m.load(Ordering::SeqCst), "COM object released before stolen chunk completed");
+                let seq = chunk[0];
+                let closed = chunk[1] != 0;
+                stole_m.fetch_add(1, Ordering::Relaxed);
+                exec_m.lock().unwrap().push(seq);
+                assert_eq!(inf_m.fetch_sub(1, Ordering::SeqCst), 1);
+                (1, closed)
+            });
+
+            worker.join().expect("worker thread must not panic");
+            assert!(rec.done(), "round {round}: recording must be marked done");
+            assert!(
+                stolen_by_waiter.load(Ordering::Relaxed) >= 1,
+                "round {round}: waiting thread should have stolen remaining chunks inline"
+            );
+            let seqs = executed.lock().unwrap().clone();
+            let expected: Vec<u64> = (0..CHUNKS).collect();
+            assert_eq!(seqs, expected, "round {round}: chunks must execute exactly once in strict FIFO order");
+            assert!(dropped.load(Ordering::SeqCst), "round {round}: COM object must be released after CLOSE");
+
+            // Clear sentinel back pointer so `Recording::drop` does not close or free `0x1000`.
+            super::held(&rec.inner).back = 0;
+            rec.back_ptr.store(0, Ordering::Release);
+        }
     }
 }

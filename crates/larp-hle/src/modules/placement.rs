@@ -205,30 +205,197 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
-/// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where cache
-/// sizes differ, or one sufficiently large domain when equal-sized L3 caches
-/// span multiple CCDs; otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<(u64, u64)> {
-    /// A cache's entry: its level at 8, its size at 12, its processors'
-    /// mask at 40 and their group at 48.
-    const ENTRY: usize = 56;
-    let cores = classed_cores().ok()?;
+/// `PROCESSOR_NUMBER` for `SetThreadIdealProcessorEx`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessorNumber {
+    group: u16,
+    number: u8,
+    reserved: u8,
+}
+
+/// Pure L3-cache-domain & core-class topology plan derived from
+/// `GetLogicalProcessorInformationEx` without mutating host state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct L3TopologyPlan {
+    /// Distinct non-empty L3 cache domains within `allowed`, sorted by
+    /// descending cache size then lowest processor index.
+    pub(crate) domains: Vec<u64>,
+    /// Preferred L3 domain for latency-critical GPU relay/submit threads
+    /// (`Some(mask)` when >= 2 distinct L3 domains exist; soft ideal-processor hint).
+    pub(crate) relay_domain: Option<u64>,
+    /// Secondary L3 domain for background workers when >= 2 distinct L3 domains
+    /// exist and no dedicated E-cores are present.
+    pub(crate) background_domain: Option<u64>,
+    /// Hard affinity mask for title & frame threads when cores are asymmetric
+    /// or a single CCD holds >= `CONSOLE_PROCESSORS`; `None` on uniform/dual-CCX CPUs.
+    pub(crate) hard_bound: Option<u64>,
+    /// Dedicated E-core mask on hybrid CPUs (e.g. Intel 12th–15th Gen).
+    pub(crate) background_ecores: u64,
+}
+
+/// Classifies host cores and L3 cache domains into an [`L3TopologyPlan`].
+/// Handles single-L3, dual-CCX (e.g. 2x4C Zen 2), dual-CCD (e.g. 2x8C Zen 3/4/5/X3D),
+/// and Intel Hybrid topologies cleanly without ever hard-locking away cores a title needs.
+pub(crate) fn l3_topology_plan(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64) -> Option<L3TopologyPlan> {
+    if allowed == 0 {
+        return None;
+    }
     let fastest = cores.iter().map(|core| core.0).max()?;
-    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
-    // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
-        .unwrap_or_default()
+    let fast = cores
         .iter()
-        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
-        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
+        .filter(|core| core.0 == fastest)
+        .fold(0u64, |all, core| all | core.1);
+    let fast_allowed = fast & allowed;
+    if fast_allowed == 0 {
+        return None;
+    }
+
+    // Collect distinct non-empty L3 domains overlapping `allowed`.
+    let mut ranked: Vec<(u64, u64)> = caches
+        .iter()
+        .filter_map(|&(size, mask)| {
+            let masked = mask & allowed;
+            (masked != 0).then_some((size, masked))
+        })
         .collect();
-    let under = largest_cache_mask(&caches, fast);
+    ranked.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.trailing_zeros().cmp(&b.1.trailing_zeros()))
+    });
+    let mut domains: Vec<u64> = Vec::new();
+    for &(_, mask) in &ranked {
+        if !domains.contains(&mask) {
+            domains.push(mask);
+        }
+    }
+
+    let under = largest_cache_mask(caches, fast);
     let preferred = if under & fast != 0 { under & fast } else { fast };
-    // A second equal-class cache domain is not an efficiency core.
-    Some((preferred, fast))
+    let wanted = preferred & allowed;
+    let hard_bound = if wanted != 0 && wanted != allowed {
+        Some(wanted)
+    } else {
+        None
+    };
+    let background_ecores = spare_cores(allowed, fast);
+
+    let (relay_domain, background_domain) = if domains.len() >= 2 {
+        let primary = domains[0];
+        let secondary = domains[1..].iter().copied().fold(0u64, |a, b| a | b);
+        (Some(primary), (secondary != 0).then_some(secondary))
+    } else {
+        (None, None)
+    };
+
+    Some(L3TopologyPlan {
+        domains,
+        relay_domain,
+        background_domain,
+        hard_bound,
+        background_ecores,
+    })
+}
+
+/// Parses `DAIRI_BG_PRIORITY` (fallback `LARP_BG_PRIORITY`).
+/// Defaults to `true` (`THREAD_PRIORITY_BELOW_NORMAL`) so background pipeline
+/// compilers and bulk `dstorage` workers never preempt `larp-relay` or title
+/// render threads; set `DAIRI_BG_PRIORITY=normal` (or `0`/`off`) to opt out.
+pub(crate) fn bg_priority_below_normal(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("normal" | "0" | "off" | "false" | "no")
+    )
+}
+
+fn bg_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DAIRI_BG_PRIORITY")
+            .or_else(|_| std::env::var("LARP_BG_PRIORITY"))
+            .ok();
+        bg_priority_below_normal(raw.as_deref())
+    })
+}
+
+/// Picks the `slot`-th logical processor bit in `mask` (stepping across even
+/// SMT siblings first so multiple threads spread across physical cores in the
+/// same L3 domain rather than crowding one core).
+fn pick_ideal_cpu(mask: u64, slot: u64) -> Option<u8> {
+    if mask == 0 {
+        return None;
+    }
+    let mut primary = [0u8; 64];
+    let mut pn = 0usize;
+    let mut secondary = [0u8; 64];
+    let mut sn = 0usize;
+    let mut m = mask;
+    while m != 0 {
+        let bit = m.trailing_zeros() as u8;
+        m &= m - 1;
+        if bit % 2 == 0 {
+            primary[pn] = bit;
+            pn += 1;
+        } else {
+            secondary[sn] = bit;
+            sn += 1;
+        }
+    }
+    let total = pn + sn;
+    let idx = (slot as usize) % total;
+    Some(if idx < pn { primary[idx] } else { secondary[idx - pn] })
+}
+
+static RELAY_L3_MASK: AtomicU64 = AtomicU64::new(0);
+static BG_L3_MASK: AtomicU64 = AtomicU64::new(0);
+static RELAY_IDEAL_NEXT: AtomicU64 = AtomicU64::new(0);
+static BG_IDEAL_NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// Applies a soft `SetThreadIdealProcessorEx` L3-domain hint to `thread`
+/// without altering its affinity mask.
+fn set_ideal_processor_hint(thread: *mut c_void, mask: u64, counter: &AtomicU64) -> Option<u8> {
+    let slot = counter.fetch_add(1, Relaxed);
+    let cpu = pick_ideal_cpu(mask, slot)?;
+    let ideal = ProcessorNumber {
+        group: 0,
+        number: cpu,
+        reserved: 0,
+    };
+    let set = host!("kernel32.dll", "SetThreadIdealProcessorEx": extern "system" fn(*mut c_void, *const ProcessorNumber, *mut ProcessorNumber) -> i32);
+    if set(thread, &ideal, std::ptr::null_mut()) != 0 {
+        Some(cpu)
+    } else {
+        None
+    }
+}
+
+/// Reads host core + L3 cache topology once.
+fn topology_plan() -> Option<&'static L3TopologyPlan> {
+    static PLAN: OnceLock<Option<L3TopologyPlan>> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        /// A cache's entry: its level at 8, its size at 12, its processors'
+        /// mask at 40 and their group at 48.
+        const ENTRY: usize = 56;
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
+            return None;
+        }
+        let Ok(cores) = classed_cores() else {
+            tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
+            return None;
+        };
+        let caches: Vec<(u64, u64)> = described(CACHE)
+            .unwrap_or_default()
+            .iter()
+            .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+            .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
+            .collect();
+        l3_topology_plan(&cores, &caches, allowed as u64)
+    })
+    .as_ref()
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -259,17 +426,21 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Reads the mode and host L3/core topology, registering frame-thread L3
+/// placement and background-worker isolation hooks before any title code runs.
 pub fn start() {
-    if let Some(mask) = bound_to() {
+    let bound = bound_to();
+    if let Some(mask) = bound {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
+    }
+    if bound.is_some() || RELAY_L3_MASK.load(Relaxed) != 0 {
         larp_gpu::on_frame_thread(frame_thread);
-        if background_ecores_mask().is_some() {
-            larp_gpu::on_background_thread(bind_background_ecores);
-        }
-        #[cfg(feature = "diagnostics")]
+    }
+    if background_ecores_mask().is_some() || BG_L3_MASK.load(Relaxed) != 0 || bg_priority_enabled() {
+        larp_gpu::on_background_thread(configure_background_worker);
+    }
+    #[cfg(feature = "diagnostics")]
+    if bound.is_some() {
         larp_gpu::on_report(report);
     }
 }
@@ -305,6 +476,33 @@ fn background_ecores_mask() -> Option<usize> {
 /// Number of background E-cores available for offload (0 when disabled or non-hybrid).
 pub(crate) fn background_ecores_count() -> usize {
     background_ecores_mask().map_or(0, |m| m.count_ones() as usize)
+}
+
+/// Isolates (`isolate = true`) or restores (`false`) the current background
+/// worker thread (in-world pipeline compilers, bulk `dstorage` workers):
+/// 1) On Intel Hybrid CPUs, binds to E-cores (`LARP_BG_ECORES=1`).
+/// 2) On multi-CCX / multi-CCD CPUs without E-cores, sets a soft ideal-processor
+///    hint onto the secondary L3 domain (without locking affinity).
+/// 3) Lowers thread priority to `THREAD_PRIORITY_BELOW_NORMAL` (opt-out via
+///    `DAIRI_BG_PRIORITY=normal`) so background jobs never preempt `larp-relay`
+///    or title render threads.
+pub(crate) fn configure_background_worker(isolate: bool) {
+    bind_background_ecores(isolate);
+    if isolate {
+        let bg_l3 = BG_L3_MASK.load(Relaxed);
+        if bg_l3 != 0 && background_ecores_mask().is_none() {
+            let _ = set_ideal_processor_hint(current_thread(), bg_l3, &BG_IDEAL_NEXT);
+        }
+    }
+    if bg_priority_enabled() {
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        const THREAD_PRIORITY_NORMAL: i32 = 0;
+        let set_prio = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+        let _ = set_prio(
+            current_thread(),
+            if isolate { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL },
+        );
+    }
 }
 
 /// Binds (`ecores_only = true`) or unbinds (`false`) the current background worker
@@ -344,31 +542,39 @@ fn bound_to() -> Option<usize> {
 }
 
 fn chosen() -> Option<usize> {
-    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
-    let (mut allowed, mut system) = (0usize, 0usize);
-    if get(process, &mut allowed, &mut system) == 0 {
-        tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
-        return None;
+    let plan = topology_plan()?;
+    BACKGROUND_MASK.store(plan.background_ecores, Relaxed);
+    if let Some(relay) = plan.relay_domain {
+        RELAY_L3_MASK.store(relay, Relaxed);
     }
-    let Some((better, fast)) = better() else {
-        tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
+    if let Some(bg) = plan.background_domain {
+        BG_L3_MASK.store(bg, Relaxed);
+    }
+    let Some(wanted) = plan.hard_bound else {
+        if let (Some(relay), Some(bg)) = (plan.relay_domain, plan.background_domain) {
+            tracing::info!(
+                domains = plan.domains.len(),
+                relay_l3 = listed(relay),
+                background_l3 = listed(bg),
+                bg_below_normal = bg_priority_enabled(),
+                "thread placement: detected multi-CCX L3 domains on uniform cores; using soft ideal-processor L3 hints without hard affinity lock"
+            );
+        } else {
+            let all = plan.domains.first().copied().unwrap_or(0);
+            tracing::info!(
+                processors = listed(all),
+                bg_below_normal = bg_priority_enabled(),
+                "thread placement: single L3 uniform cores; no hard affinity lock (background priority isolation active)"
+            );
+        }
         return None;
     };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
-        tracing::info!(
-            processors = listed(allowed as u64),
-            "thread placement: the host's cores are all alike to the process; nothing is bound"
-        );
-        return None;
-    }
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
     tracing::info!(
         bound = listed(wanted),
-        free = listed(allowed as u64),
+        domains = plan.domains.len(),
         background = ?background_ecores_mask().map(|m| listed(m as u64)),
+        bg_l3 = ?plan.background_domain.map(listed),
+        bg_below_normal = bg_priority_enabled(),
         "thread placement: selected title and background processors"
     );
     Some(wanted as usize)
@@ -464,9 +670,16 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
     start(parameter)
 }
 
-/// Binds a thread of the layer's that does a frame's work (`larp_gpu::on_frame_thread`).
+/// Places a latency-critical layer frame/relay thread (`larp_gpu::on_frame_thread`):
+/// applies hard binding when configured, and on multi-CCX CPUs sets a soft
+/// `SetThreadIdealProcessorEx` preference on the primary L3 domain.
 fn frame_thread() {
-    bind(current_thread(), Side::Layer);
+    let thread = current_thread();
+    bind(thread, Side::Layer);
+    let relay_l3 = RELAY_L3_MASK.load(Relaxed);
+    if relay_l3 != 0 {
+        let _ = set_ideal_processor_hint(thread, relay_l3, &RELAY_IDEAL_NEXT);
+    }
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -830,5 +1043,73 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn l3_topology_plan_handles_single_l3_dual_ccx_dual_ccd_and_intel_hybrid() {
+        use super::{bg_priority_below_normal, l3_topology_plan, pick_ideal_cpu};
+
+        // 1. Single-L3 uniform 8C/16T (e.g. Zen 3/4/5 single CCD)
+        let single_cores: Vec<(u8, u64)> = (0..8).map(|c| (0, 0b11u64 << (c * 2))).collect();
+        let single = l3_topology_plan(&single_cores, &[(32 << 20, 0xffff)], 0xffff).unwrap();
+        assert_eq!(single.domains, vec![0xffff]);
+        assert_eq!(single.relay_domain, None);
+        assert_eq!(single.background_domain, None);
+        assert_eq!(single.hard_bound, None);
+        assert_eq!(single.background_ecores, 0);
+
+        // 2. Dual-CCX 2x4C Zen 2 (8C/16T with two 16 MB L3 domains):
+        // Never hard-locks away the second CCX, but identifies relay & background L3 domains.
+        let ccx0 = 0x00ffu64;
+        let ccx1 = 0xff00u64;
+        let dual_ccx = l3_topology_plan(&single_cores, &[(16 << 20, ccx1), (16 << 20, ccx0)], 0xffff).unwrap();
+        assert_eq!(dual_ccx.domains, vec![ccx0, ccx1]);
+        assert_eq!(dual_ccx.hard_bound, None);
+        assert_eq!(dual_ccx.relay_domain, Some(ccx0));
+        assert_eq!(dual_ccx.background_domain, Some(ccx1));
+        assert_eq!(dual_ccx.background_ecores, 0);
+
+        // 3. Dual-CCD 2x8C (16C/32T, e.g. X3D 96 MB on CCD1 + 32 MB on CCD0):
+        // Picks largest L3 domain as primary hard-bound & relay domain, other CCD as background.
+        let ccd0 = 0x0000_ffffu64;
+        let ccd1 = 0xffff_0000u64;
+        let dual_ccd_cores: Vec<(u8, u64)> = (0..16).map(|c| (0, 0b11u64 << (c * 2))).collect();
+        let dual_ccd = l3_topology_plan(
+            &dual_ccd_cores,
+            &[(32 << 20, ccd0), (96 << 20, ccd1)],
+            ccd0 | ccd1,
+        )
+        .unwrap();
+        assert_eq!(dual_ccd.domains, vec![ccd1, ccd0]);
+        assert_eq!(dual_ccd.hard_bound, Some(ccd1));
+        assert_eq!(dual_ccd.relay_domain, Some(ccd1));
+        assert_eq!(dual_ccd.background_domain, Some(ccd0));
+
+        // 4. Intel Hybrid (6P+8E = 20T, shared L3):
+        // Hard-binds title/frame threads to P-cores and offloads background to E-cores.
+        let mut hybrid_cores: Vec<(u8, u64)> = (0..6).map(|c| (1, 0b11u64 << (c * 2))).collect();
+        for e in 12..20 {
+            hybrid_cores.push((0, 1u64 << e));
+        }
+        let all_20 = (1u64 << 20) - 1;
+        let hybrid = l3_topology_plan(&hybrid_cores, &[(24 << 20, all_20)], all_20).unwrap();
+        assert_eq!(hybrid.domains, vec![all_20]);
+        assert_eq!(hybrid.hard_bound, Some(0x0fff));
+        assert_eq!(hybrid.background_ecores, 0xff000);
+        assert_eq!(hybrid.relay_domain, None);
+
+        // Ideal CPU round-robin spreads across physical cores (even SMT threads first).
+        assert_eq!(pick_ideal_cpu(ccx0, 0), Some(0));
+        assert_eq!(pick_ideal_cpu(ccx0, 1), Some(2));
+        assert_eq!(pick_ideal_cpu(ccx0, 2), Some(4));
+        assert_eq!(pick_ideal_cpu(ccx0, 3), Some(6));
+        assert_eq!(pick_ideal_cpu(ccx0, 4), Some(1));
+
+        // DAIRI_BG_PRIORITY defaults to BELOW_NORMAL with clean opt-out.
+        assert!(bg_priority_below_normal(None));
+        assert!(bg_priority_below_normal(Some("below_normal")));
+        assert!(!bg_priority_below_normal(Some("normal")));
+        assert!(!bg_priority_below_normal(Some("0")));
+        assert!(!bg_priority_below_normal(Some("off")));
     }
 }

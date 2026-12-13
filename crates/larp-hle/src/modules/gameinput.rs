@@ -144,6 +144,57 @@ pub enum LastInput {
 
 /// [`LastInput`] encoded as a u8; 0 until any input is seen.
 static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Pending challenger [`LastInput`] code (0 when none) for lock-free fast path.
+static PENDING_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Minimum sustained duration (ms) of input from a different device before
+/// live-auto prompts flip between KBM and Controller, preventing mouse
+/// micro-jitter or stick drift from triggering Scaleform layout flicker.
+const PROMPT_SWITCH_DEBOUNCE_MS: u64 = 400;
+/// Maximum gap (ms) between consecutive challenger events to still count as
+/// sustained activity rather than isolated accidental bumps.
+const PROMPT_SWITCH_GAP_MS: u64 = 350;
+
+#[derive(Debug, Default)]
+struct InputDebounce {
+    current: Option<LastInput>,
+    pending: Option<(LastInput, u64, u64)>,
+}
+
+impl InputDebounce {
+    fn observe(&mut self, input: LastInput, now_ms: u64) -> LastInput {
+        let Some(active) = self.current else {
+            self.current = Some(input);
+            self.pending = None;
+            return input;
+        };
+        if input == active {
+            self.pending = None;
+            return active;
+        }
+        match self.pending {
+            Some((cand, first_ms, last_ms))
+                if cand == input && now_ms.saturating_sub(last_ms) <= PROMPT_SWITCH_GAP_MS =>
+            {
+                if now_ms.saturating_sub(first_ms) >= PROMPT_SWITCH_DEBOUNCE_MS {
+                    self.current = Some(input);
+                    self.pending = None;
+                    return input;
+                }
+                self.pending = Some((cand, first_ms, now_ms));
+            }
+            _ => {
+                self.pending = Some((input, now_ms, now_ms));
+            }
+        }
+        active
+    }
+}
+
+static INPUT_DEBOUNCE: Mutex<InputDebounce> = Mutex::new(InputDebounce {
+    current: None,
+    pending: None,
+});
 
 impl LastInput {
     const fn code(self) -> u8 {
@@ -221,7 +272,18 @@ pub fn shutdown() {
 }
 
 pub(crate) fn note_input(input: LastInput) {
-    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+    let code = input.code();
+    // Lock-free fast path in steady state when active device matches and no switch is pending.
+    if LAST_INPUT.load(Ordering::Relaxed) == code && PENDING_INPUT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let now_ms = now() / 1000;
+    let mut deb = INPUT_DEBOUNCE.lock().unwrap_or_else(|e| e.into_inner());
+    let active = deb.observe(input, now_ms);
+    let pending_code = deb.pending.map_or(0, |(c, _, _)| c.code());
+    drop(deb);
+    PENDING_INPUT.store(pending_code, Ordering::Relaxed);
+    LAST_INPUT.store(active.code(), Ordering::Relaxed);
 }
 
 /// The kind of device the player used last; `None` until any input is seen.
@@ -397,16 +459,22 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// The performance panel's key (F9) and 30-second benchmark key (F11)
+/// (`larp_gpu::overlay::perf`): rising edge triggers each; the title never sees them.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
-    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == F9);
-    if HELD.swap(held, Ordering::Relaxed) != held && held {
+    const F11: u8 = 0x7A;
+    static HELD_F9: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static HELD_F11: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held_f9 = keys.iter().any(|k| k.virtual_key == F9);
+    if HELD_F9.swap(held_f9, Ordering::Relaxed) != held_f9 && held_f9 {
         larp_gpu::overlay::perf::toggle();
     }
-    keys.retain(|k| k.virtual_key != F9);
+    let held_f11 = keys.iter().any(|k| k.virtual_key == F11);
+    if HELD_F11.swap(held_f11, Ordering::Relaxed) != held_f11 && held_f11 {
+        larp_gpu::overlay::perf::toggle_benchmark();
+    }
+    keys.retain(|k| k.virtual_key != F9 && k.virtual_key != F11);
     keys
 }
 
@@ -1875,5 +1943,38 @@ mod extended_scan_tests {
             super::unpack_rumble_motors(super::pack_rumble_motors(0, 0, 0xFFFF, 1)),
             (0, 0, 0xFFFF, 1)
         );
+    }
+
+    #[test]
+    fn live_auto_prompt_debounce_blocks_brief_jitter_and_switches_on_sustained_input() {
+        use super::{InputDebounce, LastInput};
+
+        let mut deb = InputDebounce::default();
+        // First ever input adopts immediately without lag.
+        assert_eq!(deb.observe(LastInput::PlayStationPad, 1000), LastInput::PlayStationPad);
+
+        // Single accidental mouse bump or brief <400ms KBM jitter must NOT switch prompts.
+        assert_eq!(deb.observe(LastInput::KeyboardMouse, 1200), LastInput::PlayStationPad);
+        assert_eq!(deb.observe(LastInput::KeyboardMouse, 1450), LastInput::PlayStationPad);
+        // Active pad input cancels any pending switch.
+        assert_eq!(deb.observe(LastInput::PlayStationPad, 1500), LastInput::PlayStationPad);
+        assert_eq!(deb.observe(LastInput::KeyboardMouse, 1550), LastInput::PlayStationPad);
+
+        // Isolated bumps separated by >350ms gap reset the window and never trigger a flip.
+        assert_eq!(deb.observe(LastInput::KeyboardMouse, 2000), LastInput::PlayStationPad);
+        assert_eq!(deb.observe(LastInput::KeyboardMouse, 2400), LastInput::PlayStationPad);
+        assert_eq!(deb.observe(LastInput::KeyboardMouse, 2800), LastInput::PlayStationPad);
+
+        // Sustained KBM input >=400ms (starting after a >350ms gap, with <=350ms spacing) flips cleanly.
+        assert_eq!(deb.observe(LastInput::KeyboardMouse, 3300), LastInput::PlayStationPad);
+        assert_eq!(deb.observe(LastInput::KeyboardMouse, 3450), LastInput::PlayStationPad);
+        assert_eq!(deb.observe(LastInput::KeyboardMouse, 3590), LastInput::PlayStationPad);
+        assert_eq!(deb.observe(LastInput::KeyboardMouse, 3700), LastInput::KeyboardMouse);
+
+        // Once on KBM, brief controller stick drift (<400ms) is ignored.
+        assert_eq!(deb.observe(LastInput::PlayStationPad, 4000), LastInput::KeyboardMouse);
+        assert_eq!(deb.observe(LastInput::PlayStationPad, 4300), LastInput::KeyboardMouse);
+        // Sustained pad usage >=400ms flips back cleanly.
+        assert_eq!(deb.observe(LastInput::PlayStationPad, 4420), LastInput::PlayStationPad);
     }
 }

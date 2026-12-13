@@ -35,6 +35,17 @@ impl Kind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrashReport {
+    pub category: String,
+    pub title: String,
+    pub summary: String,
+    pub suggestion: String,
+    pub exit_code: String,
+    pub sanitized_report: String,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Status {
@@ -44,6 +55,7 @@ struct Status {
     done: Option<u64>,
     total: Option<u64>,
     failed: bool,
+    crash_report: Option<CrashReport>,
 }
 
 #[derive(Serialize, Clone)]
@@ -269,6 +281,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_SUBMIT_AHEAD",
 ];
 
 /// A `LARP_*` or `DAIRI_*` variable (its name in upper case) the launcher owns: cleared
@@ -570,6 +583,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
         _ => {}
     }
+    if launch.submit_ahead {
+        child.env("DAIRI_SUBMIT_AHEAD", "1");
+    }
     if let Some(pct) = launch.custom_upscaler_scale {
         let scale = format!("{:.2}", f64::from(pct.clamp(33, 100)) / 100.0);
         child.env("DAIRI_UPSCALER_SCALE", scale);
@@ -717,10 +733,11 @@ impl Runner {
         }
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
+        let log_path = logs.join("launcher.log");
         let log = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(logs.join("launcher.log"))?;
+            .open(&log_path)?;
         let mut output = Output {
             app,
             log,
@@ -731,6 +748,7 @@ impl Runner {
                 done: None,
                 total: None,
                 failed: false,
+                crash_report: None,
             },
         };
         *active = Active {
@@ -776,7 +794,18 @@ impl Runner {
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
-                            diagnose_exit(kind, &report, &root, &config.paths.data_dir)
+                            let diag = diagnose_exit(kind, &report, &root, &config.paths.data_dir);
+                            if matches!(kind, Kind::Play | Kind::Shaders) {
+                                output.status.crash_report = Some(build_crash_doctor_report(
+                                    kind,
+                                    &report,
+                                    &diag,
+                                    &root,
+                                    &config.paths.data_dir,
+                                    &log_path,
+                                ));
+                            }
+                            diag
                         }
                     }
                     Err(error) => {
@@ -1179,6 +1208,275 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     message
 }
 
+/// Strips Windows/Unix local user profile paths (`C:\Users\<name>\`, `/Users/<name>/`,
+/// `/home/<name>/`) and literal `%USERNAME%` occurrences before sharing a bug report.
+pub(crate) fn sanitize_bug_report(raw: &str, username: Option<&str>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let lower = raw.to_ascii_lowercase();
+    let lbytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Match `<Drive>:\users\<seg>` or `<Drive>:/users/<seg>`
+        if i + 9 < bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && lbytes[i + 3..].starts_with(b"users")
+            && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
+        {
+            let sep = bytes[i + 2] as char;
+            let mut end = i + 9;
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b']' | b',' | b';'
+                )
+            {
+                end += 1;
+            }
+            if end > i + 9 {
+                out.push(bytes[i] as char);
+                out.push(':');
+                out.push(sep);
+                out.push_str("Users");
+                out.push(sep);
+                out.push_str("<REDACTED>");
+                i = end;
+                continue;
+            }
+        }
+        // Match `/users/<seg>` or `/home/<seg>`
+        for prefix in ["/users/", "/home/"] {
+            if lbytes[i..].starts_with(prefix.as_bytes()) {
+                let mut end = i + prefix.len();
+                while end < bytes.len()
+                    && !matches!(
+                        bytes[end],
+                        b'/' | b'\\' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b']' | b',' | b';'
+                    )
+                {
+                    end += 1;
+                }
+                if end > i + prefix.len() {
+                    out.push_str(prefix);
+                    out.push_str("<REDACTED>");
+                    i = end;
+                    break;
+                }
+            }
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if let Some(user) = username.map(str::trim).filter(|u| u.len() >= 3) {
+        let needle = user.to_ascii_lowercase();
+        let mut scrubbed = String::with_capacity(out.len());
+        let out_lower = out.to_ascii_lowercase();
+        let mut pos = 0usize;
+        while let Some(found) = out_lower[pos..].find(&needle) {
+            let abs = pos + found;
+            scrubbed.push_str(&out[pos..abs]);
+            scrubbed.push_str("<REDACTED>");
+            pos = abs + user.len();
+        }
+        scrubbed.push_str(&out[pos..]);
+        return scrubbed;
+    }
+    out
+}
+
+fn read_tail(path: &Path, max_bytes: u64) -> String {
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(max_bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Classifies a non-zero exit into a structured Crash Doctor diagnostic card and
+/// builds a privacy-sanitized bug report ready to copy to clipboard.
+pub(crate) fn analyze_crash_doctor(
+    kind: Kind,
+    code: Option<i32>,
+    diag_summary: &str,
+    crash_tail: &str,
+    log_tail: &str,
+    hw_line: &str,
+    username: Option<&str>,
+) -> CrashReport {
+    let hex = code.map(|c| c as u32);
+    let exit_code = match (code, hex) {
+        (Some(raw), Some(h)) => format!("{raw} (0x{h:08X})"),
+        _ => "unknown".into(),
+    };
+    let combined = format!("{diag_summary}\n{crash_tail}\n{log_tail}").to_ascii_lowercase();
+    let mod_fault = fault_site(&combined, hex.unwrap_or(0))
+        .is_some_and(|(m, _)| m.contains("nighthawk") || m.ends_with(".asi"));
+    let (category, title, suggestion) = if matches!(hex, Some(0x887A_0005..=0x887A_0007))
+        || combined.contains("dred")
+        || combined.contains("aftermath")
+        || combined.contains("host gpu failure")
+        || combined.contains("device removed")
+        || combined.contains("dxgi_error_device_hung")
+    {
+        (
+            "GPU TDR",
+            "GPU Timeout / Device Removed",
+            "Apply NVIDIA Shader Profile in Settings -> Game & Paths, update GPU drivers, lower VRAM preset if on 6-8 GB cards, and disable conflicting overlays (RivaTuner/Afterburner).",
+        )
+    } else if combined.contains("os error 1455")
+        || combined.contains("paging file is too small")
+        || combined.contains("windows commit limit reached")
+        || combined.contains("out of video memory")
+        || combined.contains("out of memory")
+        || combined.contains("bad_alloc")
+        || combined.contains("8007000e")
+    {
+        (
+            "VRAM Pressure",
+            "Memory or Pagefile Exhausted",
+            "Set Windows pagefile to System Managed (20+ GB free on OS drive), close browsers/heavy apps, and select the matching VRAM preset on the Play tab.",
+        )
+    } else if mod_fault
+        || combined.contains("mods\\")
+        || combined.contains("mods/")
+        || combined.contains("nighthawk.dll")
+        || combined.contains("mod load")
+        || combined.contains(".asi+")
+    {
+        (
+            "Mod Crash",
+            "Mod Compatibility Fault Detected",
+            "Open the Mods tab to temporarily disable recently added .dll/.asi mods and verify whether the crash clears.",
+        )
+    } else if hex == Some(0xC000_0135)
+        || combined.contains("d3d12 xdxr error")
+        || combined.contains("887e0003")
+        || combined.contains("sl.interposer.dll")
+        || combined.contains("d3d12core.dll")
+        || combined.contains("missing 'shader-replace'")
+        || combined.contains("dll not found")
+    {
+        (
+            "Missing Runtime",
+            "Required Runtime or DLL Missing",
+            "Open the Runtimes tab to verify Direct3D 12 Agility SDK, SDL3, and DLSS/Streamline files, and ensure the full dairi-win64.zip archive was extracted.",
+        )
+    } else if combined.contains("nvwgf2umx.dll")
+        || combined.contains("amdxc64.dll")
+        || combined.contains("mfgunlocker")
+        || combined.contains("dxgi_error_device_reset")
+        || combined.contains("driver reset")
+    {
+        (
+            "Driver Reset",
+            "Graphics Driver or Frame Gen Reset",
+            "Update your GPU driver, test with Frame Generation / MFG-Unlocker turned off, and click Play again.",
+        )
+    } else {
+        (
+            "Crash",
+            "Unexpected Process Exit",
+            "Review the summary below, click Copy Sanitized Bug Report to share safely without personal paths, or inspect launcher.log.",
+        )
+    };
+
+    let tail_excerpt: String = log_tail
+        .lines()
+        .rev()
+        .take(35)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let raw_report = format!(
+        "DAIRI v{} Crash Doctor Report\n\
+         Operation: {}\n\
+         Category:  {} ({})\n\
+         Exit Code: {}\n\
+         Hardware:  {}\n\
+         Summary:   {}\n\
+         \n--- Crash Record ---\n{}\n\
+         \n--- Recent Log Tail ---\n{}\n",
+        crate::updater::CURRENT_VERSION,
+        kind.label(),
+        category,
+        title,
+        exit_code,
+        hw_line,
+        diag_summary,
+        if crash_tail.trim().is_empty() { "(none)" } else { crash_tail.trim() },
+        if tail_excerpt.trim().is_empty() { "(none)" } else { tail_excerpt.trim() },
+    );
+
+    CrashReport {
+        category: category.into(),
+        title: title.into(),
+        summary: sanitize_bug_report(diag_summary, username),
+        suggestion: suggestion.into(),
+        exit_code,
+        sanitized_report: sanitize_bug_report(&raw_report, username),
+    }
+}
+
+fn build_crash_doctor_report(
+    kind: Kind,
+    report: &RunReport,
+    diag_summary: &str,
+    root: &Path,
+    data_dir: &Path,
+    log_path: &Path,
+) -> CrashReport {
+    let crash_tail = if !report.fault.is_empty() {
+        report.fault.join("\n")
+    } else {
+        [data_dir, root]
+            .into_iter()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .find_map(|dir| {
+                let text = read_tail(&dir.join("7952987A").join("crashes.log"), 64 * 1024);
+                latest_crash_record(&text, report.pid, report.started).map(str::to_owned)
+            })
+            .unwrap_or_default()
+    };
+    let log_tail = read_tail(log_path, 32 * 1024);
+    let hw = crate::hardware::detect();
+    let vram_gb = hw.vram_bytes.map_or(0, |b| b >> 30);
+    let ram_gb = hw.total_ram_bytes.map_or(0, |b| b >> 30);
+    let hw_line = format!(
+        "{} ({} GB VRAM) | {} GB RAM | {}T | {}",
+        hw.gpu.as_deref().unwrap_or("Unknown GPU"),
+        vram_gb,
+        ram_gb,
+        hw.logical_cores,
+        hw.os,
+    );
+    let username = std::env::var("USERNAME").ok();
+    analyze_crash_doctor(
+        kind,
+        report.exit.code(),
+        diag_summary,
+        &crash_tail,
+        &log_tail,
+        &hw_line,
+        username.as_deref(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1561,5 +1859,80 @@ mod tests {
                 ("DAIRI_LOG".into(), "debug".into()),
             ]
         );
+    }
+
+    #[test]
+    fn crash_doctor_categorizes_faults_and_sanitizes_user_paths() {
+        assert!(is_managed_larp_env("DAIRI_SUBMIT_AHEAD"));
+        assert!(is_managed_larp_env("LARP_SUBMIT_AHEAD"));
+
+        // Sanitizer must scrub drive user paths, POSIX user paths, and literal %USERNAME%.
+        let dirty = "Fault at C:\\Users\\SecretUser\\Downloads\\dairi\\dairi.exe and d:/users/AnotherName/game plus user SecretUser";
+        let clean = sanitize_bug_report(dirty, Some("SecretUser"));
+        assert!(!clean.contains("SecretUser"), "username leaked: {clean}");
+        assert!(!clean.contains("AnotherName"), "path user leaked: {clean}");
+        assert!(clean.contains("C:\\Users\\<REDACTED>\\Downloads\\dairi\\dairi.exe"), "{clean}");
+        assert!(clean.contains("d:/Users/<REDACTED>/game"), "{clean}");
+
+        // Category 1: GPU TDR
+        let tdr = analyze_crash_doctor(
+            Kind::Play,
+            Some(0x887A_0006_u32 as i32),
+            "GPU failure (0x887A0006)",
+            "DRED breadcrumb fault at C:\\Users\\Alice\\dairi",
+            "",
+            "RTX 5060 Ti (16 GB VRAM) | 32 GB RAM | 16T",
+            Some("Alice"),
+        );
+        assert_eq!(tdr.category, "GPU TDR");
+        assert!(!tdr.sanitized_report.contains("Alice"));
+
+        // Category 2: VRAM Pressure
+        let oom = analyze_crash_doctor(
+            Kind::Play,
+            Some(101),
+            "Windows ran out of virtual memory / pagefile (os error 1455)",
+            "",
+            "LLVM ERROR: out of memory",
+            "RTX 3070 (8 GB VRAM)",
+            Some("Bob"),
+        );
+        assert_eq!(oom.category, "VRAM Pressure");
+
+        // Category 3: Mod Crash
+        let mod_crash = analyze_crash_doctor(
+            Kind::Play,
+            Some(0xC000_0005_u32 as i32),
+            "Crash (0xC0000005)",
+            "larp: unhandled exception 0xc0000005 at NightHAWK.dll+0x4210",
+            "",
+            "RTX 4080 (16 GB VRAM)",
+            None,
+        );
+        assert_eq!(mod_crash.category, "Mod Crash");
+
+        // Category 4: Missing Runtime
+        let rt = analyze_crash_doctor(
+            Kind::Play,
+            Some(0xC000_0135_u32 as i32),
+            "Missing runtime DLL",
+            "",
+            "D3D12Core.dll not found",
+            "RTX 4070 (12 GB VRAM)",
+            None,
+        );
+        assert_eq!(rt.category, "Missing Runtime");
+
+        // Category 5: Driver Reset
+        let drv = analyze_crash_doctor(
+            Kind::Play,
+            Some(0xC000_0005_u32 as i32),
+            "Crash in NVIDIA driver",
+            "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x112233",
+            "",
+            "RTX 4090 (24 GB VRAM)",
+            None,
+        );
+        assert_eq!(drv.category, "Driver Reset");
     }
 }

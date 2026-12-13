@@ -300,6 +300,7 @@ fn cpu_percent() -> Option<CpuPercentages> {
 
 pub(crate) use sampler::frame;
 pub(super) use sampler::{drawn, off_present};
+pub use bench::toggle_benchmark;
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Uses
 /// `select_nth_unstable_by` for the mean duration of the slowest fraction.
@@ -535,8 +536,10 @@ mod sampler {
     }
 
     /// One of the title's frames reached the host's present (on either
-    /// path).
-    pub(crate) fn frame() {
+    /// path). Also feeds the built-in F11 30-second benchmark when active.
+    pub(crate) fn frame(prep_us: u64, thin_wait_us: u64) {
+        let now = Instant::now();
+        super::bench::on_frame(now, prep_us, thin_wait_us);
         if Size::of(toggles()) == Size::Off {
             return;
         }
@@ -545,7 +548,6 @@ mod sampler {
         if Size::of(t) == Size::Off {
             return;
         }
-        let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.toggles != t) {
             *held = Some(Sampler::new(t, now));
         }
@@ -1005,6 +1007,466 @@ mod sampler {
                     assert!(label.len() + 1 + value.len() <= COLUMNS as usize, "row too wide: {label} {value}");
                 }
             }
+        }
+    }
+}
+
+/// Built-in 30-second live benchmark (`F11`): shows a Crimson Carbon top banner
+/// while sampling, writes a sanitized JSON summary on completion, and displays
+/// a 10-second on-screen summary card before hiding cleanly.
+mod bench {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use super::super::{Band, Panel, Row, Span, Tone};
+
+    const BENCH_DURATION_SECS: f64 = 30.0;
+    const SUMMARY_DISPLAY: Duration = Duration::from_secs(10);
+    const BANNER_REFRESH: Duration = Duration::from_millis(200);
+    const CRIMSON_RGB: [u8; 3] = [0xe1, 0x1d, 0x48];
+    const BENCH_COLUMNS: u16 = 36;
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) struct BenchSummary {
+        pub duration_s: f64,
+        pub frames: usize,
+        pub avg_fps: f64,
+        pub one_percent_low_fps: f64,
+        pub point_one_percent_low_fps: f64,
+        pub avg_prep_ms: f64,
+        pub max_thin_wait_ms: f64,
+        pub vram_peak_mb: u64,
+        pub gpu_tier: String,
+        pub cpu_tier: String,
+        pub timestamp_unix: u64,
+    }
+
+    impl BenchSummary {
+        /// Serializes to clean JSON with zero local user paths.
+        pub(super) fn to_json(&self) -> String {
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            format!(
+                "{{\n  \"tool\": \"DAIRI\",\n  \"timestamp_unix\": {},\n  \"duration_s\": {:.2},\n  \"frames\": {},\n  \"avg_fps\": {:.2},\n  \"one_percent_low_fps\": {:.2},\n  \"point_one_percent_low_fps\": {:.2},\n  \"avg_prep_ms\": {:.2},\n  \"max_thin_wait_ms\": {:.2},\n  \"vram_peak_mb\": {},\n  \"gpu_tier\": \"{}\",\n  \"cpu_tier\": \"{}\"\n}}\n",
+                self.timestamp_unix,
+                self.duration_s,
+                self.frames,
+                self.avg_fps,
+                self.one_percent_low_fps,
+                self.point_one_percent_low_fps,
+                self.avg_prep_ms,
+                self.max_thin_wait_ms,
+                self.vram_peak_mb,
+                esc(&self.gpu_tier),
+                esc(&self.cpu_tier),
+            )
+        }
+    }
+
+    fn detect_gpu_tier(budget_bytes: Option<u64>) -> String {
+        match budget_bytes.map(|b| b >> 30) {
+            Some(gb) if gb >= 13 => "16+ GB".into(),
+            Some(gb) if gb >= 9 => "10-12 GB".into(),
+            Some(gb) if gb > 0 => "6-8 GB".into(),
+            _ => "unknown".into(),
+        }
+    }
+
+    fn detect_cpu_tier(logical_threads: usize) -> String {
+        format!("{logical_threads}T")
+    }
+
+    /// Computes exact benchmark percentiles and timing statistics from captured samples.
+    pub(super) fn compute_benchmark_summary(
+        frame_ms: &[f32],
+        prep_ms: &[f32],
+        thin_wait_ms: &[f32],
+        vram_peak_mb: u64,
+        duration_s: f64,
+        gpu_tier: &str,
+        cpu_tier: &str,
+        timestamp_unix: u64,
+    ) -> BenchSummary {
+        let frames = frame_ms.len();
+        let total_ms: f64 = frame_ms.iter().map(|&v| f64::from(v)).sum();
+        let effective_s = if duration_s > 0.001 {
+            duration_s
+        } else {
+            (total_ms / 1000.0).max(0.001)
+        };
+        let avg_fps = if frames > 0 { frames as f64 / effective_s } else { 0.0 };
+        let (one_low_ms, tenth_low_ms) = if let Some([one, tenth, _]) = super::frame_lows(frame_ms.iter().copied()) {
+            (f64::from(one), f64::from(tenth))
+        } else if frames > 0 {
+            let mut sorted = frame_ms.to_vec();
+            sorted.sort_by(|a, b| b.total_cmp(a));
+            let k1 = frames.div_ceil(100).max(1);
+            let k01 = frames.div_ceil(1000).max(1);
+            let m1 = sorted[..k1].iter().map(|&v| f64::from(v)).sum::<f64>() / k1 as f64;
+            let m01 = sorted[..k01].iter().map(|&v| f64::from(v)).sum::<f64>() / k01 as f64;
+            (m1, m01)
+        } else {
+            (0.0, 0.0)
+        };
+        let to_fps = |ms: f64| if ms > 0.001 { 1000.0 / ms } else { 0.0 };
+        let avg_prep_ms = if !prep_ms.is_empty() {
+            prep_ms.iter().map(|&v| f64::from(v)).sum::<f64>() / prep_ms.len() as f64
+        } else {
+            0.0
+        };
+        let max_thin_wait_ms = thin_wait_ms
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max) as f64;
+        BenchSummary {
+            duration_s: effective_s,
+            frames,
+            avg_fps,
+            one_percent_low_fps: to_fps(one_low_ms),
+            point_one_percent_low_fps: to_fps(tenth_low_ms),
+            avg_prep_ms,
+            max_thin_wait_ms,
+            vram_peak_mb,
+            gpu_tier: gpu_tier.to_owned(),
+            cpu_tier: cpu_tier.to_owned(),
+            timestamp_unix,
+        }
+    }
+
+    /// Resolves benchmark log output directory: beside `dairi-portable.txt` in portable
+    /// mode, otherwise `%LOCALAPPDATA%\larp\logs`.
+    pub(super) fn bench_log_dir(exe_dir: Option<&Path>, local_app_data: Option<&Path>) -> Option<PathBuf> {
+        if let Some(dir) = exe_dir
+            && dir.join("dairi-portable.txt").is_file()
+        {
+            return Some(dir.join("logs"));
+        }
+        local_app_data.map(|p| p.join("larp").join("logs"))
+    }
+
+    fn save_summary_json(summary: &BenchSummary) -> String {
+        let filename = format!("dairi-bench-{}.json", summary.timestamp_unix);
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+        let local_app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let Some(dir) = bench_log_dir(exe_dir.as_deref(), local_app.as_deref()) else {
+            return filename;
+        };
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let path = dir.join(&filename);
+            if let Err(err) = std::fs::write(&path, summary.to_json()) {
+                tracing::warn!(%err, file = %filename, "benchmark: failed to write summary JSON");
+            }
+        }
+        filename
+    }
+
+    fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
+        Span { column, text: text.into(), tone }
+    }
+
+    fn right(columns: u16, text: impl Into<String>, tone: Tone) -> Span {
+        let text = text.into();
+        span(columns.saturating_sub(text.chars().count() as u16), text, tone)
+    }
+
+    fn row_kv(label: &str, value: impl Into<String>, tone: Tone) -> Row {
+        Row {
+            band: Band::Plain,
+            spans: vec![span(0, label, Tone::Dim), right(BENCH_COLUMNS, value, tone)],
+        }
+    }
+
+    pub(super) fn running_panel(elapsed_s: f64, live_fps: f64) -> Panel {
+        let banner = format!("BENCHMARK {:.1}s / {:.0}s", elapsed_s.min(BENCH_DURATION_SECS), BENCH_DURATION_SECS);
+        let fps_text = if live_fps > 0.1 { format!("{live_fps:.0} fps") } else { "sampling".into() };
+        Panel {
+            columns: BENCH_COLUMNS,
+            rows: vec![
+                Row {
+                    band: Band::Title,
+                    spans: vec![
+                        span(0, "DAIRI", Tone::Heading),
+                        right(BENCH_COLUMNS, "F11 STOP", Tone::Rgb(CRIMSON_RGB)),
+                    ],
+                },
+                Row {
+                    band: Band::Plain,
+                    spans: vec![
+                        span(0, banner, Tone::Rgb(CRIMSON_RGB)),
+                        right(BENCH_COLUMNS, fps_text, Tone::Value),
+                    ],
+                },
+            ],
+        }
+    }
+
+    pub(super) fn summary_panel(summary: &BenchSummary, file_name: &str) -> Panel {
+        let short_file = if file_name.chars().count() > 26 {
+            let tail: String = file_name.chars().rev().take(23).collect::<Vec<_>>().into_iter().rev().collect();
+            format!("...{tail}")
+        } else {
+            file_name.to_owned()
+        };
+        Panel {
+            columns: BENCH_COLUMNS,
+            rows: vec![
+                Row {
+                    band: Band::Title,
+                    spans: vec![
+                        span(0, "DAIRI BENCHMARK", Tone::Heading),
+                        right(BENCH_COLUMNS, format!("{:.1}s DONE", summary.duration_s), Tone::Rgb(super::super::ok_rgb())),
+                    ],
+                },
+                row_kv("Avg FPS", format!("{:.1} fps ({} f)", summary.avg_fps, summary.frames), Tone::Value),
+                row_kv("1% / 0.1% Low", format!("{:.1} / {:.1} fps", summary.one_percent_low_fps, summary.point_one_percent_low_fps), Tone::Rgb(CRIMSON_RGB)),
+                row_kv("Prep / Max thin", format!("{:.1} / {:.1} ms", summary.avg_prep_ms, summary.max_thin_wait_ms), Tone::Value),
+                row_kv("VRAM Peak", format!("{} MB", summary.vram_peak_mb), Tone::Value),
+                row_kv("HW Tier", format!("{} / {}", summary.gpu_tier, summary.cpu_tier), Tone::Dim),
+                row_kv("Saved", short_file, Tone::Dim),
+            ],
+        }
+    }
+
+    enum State {
+        Idle,
+        Running {
+            started: Instant,
+            last_frame: Instant,
+            last_banner: Instant,
+            frame_ms: Vec<f32>,
+            prep_ms: Vec<f32>,
+            thin_wait_ms: Vec<f32>,
+            vram_peak_mb: u64,
+        },
+        Summary {
+            until: Instant,
+        },
+    }
+
+    static BENCH: Mutex<State> = Mutex::new(State::Idle);
+
+    fn finalize_and_show(
+        started: Instant,
+        now: Instant,
+        frame_ms: &[f32],
+        prep_ms: &[f32],
+        thin_wait_ms: &[f32],
+        vram_peak_mb: u64,
+    ) -> State {
+        let duration_s = now.duration_since(started).as_secs_f64();
+        let budget = crate::host::host().and_then(|h| h.video_memory_groups()).map(|g| g[0][0]);
+        let gpu_tier = detect_gpu_tier(budget);
+        let threads = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(1);
+        let cpu_tier = detect_cpu_tier(threads);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let summary = compute_benchmark_summary(
+            frame_ms,
+            prep_ms,
+            thin_wait_ms,
+            vram_peak_mb,
+            duration_s,
+            &gpu_tier,
+            &cpu_tier,
+            ts,
+        );
+        let filename = save_summary_json(&summary);
+        tracing::info!(
+            duration_s = format_args!("{:.2}", summary.duration_s),
+            frames = summary.frames,
+            avg_fps = format_args!("{:.1}", summary.avg_fps),
+            one_pct_low = format_args!("{:.1}", summary.one_percent_low_fps),
+            point_one_pct_low = format_args!("{:.1}", summary.point_one_percent_low_fps),
+            avg_prep_ms = format_args!("{:.2}", summary.avg_prep_ms),
+            max_thin_wait_ms = format_args!("{:.2}", summary.max_thin_wait_ms),
+            vram_peak_mb = summary.vram_peak_mb,
+            gpu_tier = %summary.gpu_tier,
+            cpu_tier = %summary.cpu_tier,
+            file = %filename,
+            "benchmark: 30s run completed"
+        );
+        super::super::show_at_top(summary_panel(&summary, &filename));
+        State::Summary { until: now + SUMMARY_DISPLAY }
+    }
+
+    /// Starts or stops the built-in 30-second DAIRI benchmark (`F11`).
+    pub fn toggle_benchmark() {
+        let now = Instant::now();
+        let mut guard = BENCH.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *guard, State::Idle) {
+            State::Running {
+                started,
+                frame_ms,
+                prep_ms,
+                thin_wait_ms,
+                vram_peak_mb,
+                ..
+            } => {
+                if frame_ms.is_empty() {
+                    ACTIVE.store(false, Ordering::Release);
+                    super::super::hide_top();
+                    *guard = State::Idle;
+                } else {
+                    *guard = finalize_and_show(started, now, &frame_ms, &prep_ms, &thin_wait_ms, vram_peak_mb);
+                    ACTIVE.store(true, Ordering::Release);
+                }
+            }
+            State::Idle | State::Summary { .. } => {
+                let vram_mb = crate::host::host()
+                    .and_then(|h| h.video_memory_groups())
+                    .map_or(0, |g| g[0][1] >> 20);
+                super::super::show_at_top(running_panel(0.0, 0.0));
+                *guard = State::Running {
+                    started: now,
+                    last_frame: now,
+                    last_banner: now,
+                    frame_ms: Vec::with_capacity(4096),
+                    prep_ms: Vec::with_capacity(4096),
+                    thin_wait_ms: Vec::with_capacity(4096),
+                    vram_peak_mb: vram_mb,
+                };
+                ACTIVE.store(true, Ordering::Release);
+                tracing::info!("benchmark: started 30s F11 capture");
+            }
+        }
+    }
+
+    /// Per-present benchmark tick; lock-free 1-atomic fast path when inactive.
+    pub(super) fn on_frame(now: Instant, prep_us: u64, thin_wait_us: u64) {
+        if !ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = BENCH.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *guard {
+            State::Idle => {
+                ACTIVE.store(false, Ordering::Release);
+            }
+            State::Summary { until } => {
+                if now >= *until {
+                    *guard = State::Idle;
+                    ACTIVE.store(false, Ordering::Release);
+                    super::super::hide_top();
+                }
+            }
+            State::Running {
+                started,
+                last_frame,
+                last_banner,
+                frame_ms,
+                prep_ms,
+                thin_wait_ms,
+                vram_peak_mb,
+            } => {
+                let dt_ms = now.duration_since(*last_frame).as_secs_f32() * 1000.0;
+                *last_frame = now;
+                if dt_ms > 0.0 {
+                    frame_ms.push(dt_ms);
+                    prep_ms.push(prep_us as f32 / 1000.0);
+                    thin_wait_ms.push(thin_wait_us as f32 / 1000.0);
+                }
+                let elapsed_s = now.duration_since(*started).as_secs_f64();
+                if now.duration_since(*last_banner) >= BANNER_REFRESH {
+                    *last_banner = now;
+                    if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+                        *vram_peak_mb = (*vram_peak_mb).max(g[0][1] >> 20);
+                    }
+                    let live_fps = if elapsed_s > 0.1 { frame_ms.len() as f64 / elapsed_s } else { 0.0 };
+                    super::super::show_at_top(running_panel(elapsed_s, live_fps));
+                }
+                if elapsed_s >= BENCH_DURATION_SECS {
+                    let s_start = *started;
+                    let f_copy = std::mem::take(frame_ms);
+                    let p_copy = std::mem::take(prep_ms);
+                    let t_copy = std::mem::take(thin_wait_ms);
+                    let peak = *vram_peak_mb;
+                    *guard = finalize_and_show(s_start, now, &f_copy, &p_copy, &t_copy, peak);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn benchmark_summary_math_and_sanitized_json_export() {
+            // 990 frames at 16.0 ms (~62.5 fps) + 9 frames at 40.0 ms + 1 spike at 100.0 ms.
+            let mut frames = vec![16.0f32; 990];
+            frames.extend(std::iter::repeat_n(40.0f32, 9));
+            frames.push(100.0f32);
+            let preps = vec![8.5f32; 1000];
+            let mut thins = vec![4.0f32; 999];
+            thins.push(42.5f32);
+
+            let summary = compute_benchmark_summary(
+                &frames,
+                &preps,
+                &thins,
+                9840,
+                16.3,
+                "16+ GB",
+                "16T",
+                1_750_000_000,
+            );
+            assert_eq!(summary.frames, 1000);
+            assert!((summary.avg_fps - (1000.0 / 16.3)).abs() < 0.01);
+            // Slowest 1% (10 frames) = 9*40 + 1*100 = 460 ms -> mean 46.0 ms -> 21.739 fps.
+            assert!((summary.one_percent_low_fps - (1000.0 / 46.0)).abs() < 0.02);
+            // Slowest 0.1% (1 frame) = 100.0 ms -> 10.0 fps.
+            assert!((summary.point_one_percent_low_fps - 10.0).abs() < 0.01);
+            assert!((summary.avg_prep_ms - 8.5).abs() < 0.01);
+            assert!((summary.max_thin_wait_ms - 42.5).abs() < 0.01);
+            assert_eq!(summary.vram_peak_mb, 9840);
+
+            let json = summary.to_json();
+            assert!(json.contains("\"tool\": \"DAIRI\""));
+            assert!(json.contains("\"avg_fps\": 61.35"));
+            assert!(json.contains("\"one_percent_low_fps\": 21.74"));
+            assert!(json.contains("\"point_one_percent_low_fps\": 10.00"));
+            assert!(json.contains("\"vram_peak_mb\": 9840"));
+            assert!(!json.contains("C:\\Users\\"), "JSON must never embed local user paths");
+            assert!(!json.contains("Users/"), "JSON must never embed local user paths");
+
+            // Running & summary panels must fit cleanly inside BENCH_COLUMNS.
+            for panel in [running_panel(14.2, 62.4), summary_panel(&summary, "dairi-bench-1750000000.json")] {
+                for row in &panel.rows {
+                    for s in &row.spans {
+                        assert!(
+                            s.column as usize + s.text.chars().count() <= panel.columns as usize,
+                            "span overflow: {:?}",
+                            s
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn benchmark_log_dir_prefers_portable_over_local_appdata() {
+            let tmp = std::env::temp_dir().join(format!("dairi-bench-dir-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+            let appdata = PathBuf::from("X:\\FakeLocalAppData");
+
+            // Without dairi-portable.txt -> falls back to %LOCALAPPDATA%\larp\logs.
+            assert_eq!(
+                bench_log_dir(Some(&tmp), Some(&appdata)),
+                Some(appdata.join("larp").join("logs"))
+            );
+
+            // With dairi-portable.txt beside exe -> writes to <exe_dir>/logs.
+            std::fs::write(tmp.join("dairi-portable.txt"), "").unwrap();
+            assert_eq!(
+                bench_log_dir(Some(&tmp), Some(&appdata)),
+                Some(tmp.join("logs"))
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
         }
     }
 }

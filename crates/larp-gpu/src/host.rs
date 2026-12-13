@@ -8374,18 +8374,34 @@ impl Host {
         let ahead = coalesce.is_none();
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
         // Each texture is taken once to the copy layout and once out of it.
-        let mut seen = std::collections::BTreeSet::new();
-        let mut to_copy = Vec::new();
-        let mut back = Vec::new();
+        // Reuse thread-local scratch buffers so uploads incur zero heap allocations.
+        thread_local! {
+            static OBJ_SEEN: std::cell::RefCell<FastSet<usize>> =
+                std::cell::RefCell::new(FastSet::default());
+            static OBJ_TO_COPY: std::cell::RefCell<Vec<crate::barriers::Texture>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+            static OBJ_BACK: std::cell::RefCell<Vec<crate::barriers::Texture>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut seen = OBJ_SEEN.take();
+        seen.clear();
+        let mut to_copy = OBJ_TO_COPY.take();
+        to_copy.clear();
+        let mut back = OBJ_BACK.take();
+        back.clear();
         for u in &uploads {
             if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
                 continue;
             }
-            let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
-            to_copy.extend(there);
-            back.extend(from);
+            crate::barriers::bracket_into(&u.host, crate::barriers::ACCESS_COPY_DEST, &mut to_copy, &mut back);
         }
+        seen.clear();
+        OBJ_SEEN.set(seen);
         let Some((lease, list)) = self.small_list() else {
+            to_copy.clear();
+            back.clear();
+            OBJ_TO_COPY.set(to_copy);
+            OBJ_BACK.set(back);
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
         crate::cardzones::layer(&list, ahead, "layer: uploads into texture objects");
@@ -8410,29 +8426,16 @@ impl Host {
                         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                     }
                 }
-                crate::barriers::record_textures(&list, &back);
-                if !ahead {
-                    // Subresources already in a COPY_DEST-compatible layout
-                    // (COMMON / DIRECT_QUEUE_COMMON / COPY_DEST) are skipped by
-                    // `barriers::bracket`. In a standalone ExecuteCommandLists
-                    // the submit boundary synced those writes; in a coalesced
-                    // batch, emit an explicit global enhanced barrier so
-                    // subsequent lists in the same batch observe the copies.
-                    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-                        let global = D3D12_GLOBAL_BARRIER {
-                            SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                            SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-                        };
-                        let group = D3D12_BARRIER_GROUP {
-                            Type: D3D12_BARRIER_TYPE_GLOBAL,
-                            NumBarriers: 1,
-                            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
-                        };
-                        list7.Barrier(&[group]);
-                    }
-                }
+                // Subresources already in a COPY_DEST-compatible layout
+                // (COMMON / DIRECT_QUEUE_COMMON / COPY_DEST) are skipped by
+                // `barriers::bracket_into`. In a coalesced batch, batch the
+                // texture restore barriers with the global copy->all barrier in
+                // one `ID3D12GraphicsCommandList7::Barrier()` call.
+                let batch_global = (!ahead).then_some(crate::barriers::Global {
+                    sync: [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+                    access: [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
+                });
+                crate::barriers::record_textures_and_global(&list, &back, batch_global);
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -8446,6 +8449,10 @@ impl Host {
                 Ok(())
             })()
         };
+        to_copy.clear();
+        back.clear();
+        OBJ_TO_COPY.set(to_copy);
+        OBJ_BACK.set(back);
         if let Err(e) = sent {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
@@ -14632,7 +14639,7 @@ impl Meter {
         }
         self.plots.frame();
         crate::list::thin_frame(now);
-        crate::overlay::perf::frame();
+        crate::overlay::perf::frame(h_us[HITCH_PREP], h_us[HITCH_THIN_WAIT]);
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -15137,12 +15144,14 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            let mut read = crate::barriers::BracketBuf::new();
+            let mut unread = crate::barriers::BracketBuf::new();
+            crate::barriers::bracket_into(shown, crate::barriers::ACCESS_COPY_SOURCE, &mut read, &mut unread);
             for plane in &over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
-                read.extend(there);
-                unread.extend(from);
+                crate::barriers::bracket_into(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE, &mut read, &mut unread);
             }
+            read.coalesce();
+            unread.coalesce();
             crate::barriers::record_textures(list, &read);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.

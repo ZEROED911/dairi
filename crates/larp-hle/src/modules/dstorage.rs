@@ -592,17 +592,10 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
-    crate::modules::placement::bind_background_ecores(true);
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
-        );
-    }
+    // Isolate bulk decompression onto E-cores / secondary L3 domain and
+    // BELOW_NORMAL priority (opt-out via `DAIRI_BG_PRIORITY=normal`) so
+    // streaming bursts never preempt `larp-relay` or title render threads.
+    crate::modules::placement::configure_background_worker(true);
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {

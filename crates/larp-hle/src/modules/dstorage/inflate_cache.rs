@@ -67,24 +67,46 @@ impl Shard {
     }
 }
 
+/// Adaptive decoded zlib working-set budget (MiB) scaled by physical RAM:
+/// - `>= 64 GB` (`60+ GiB`): `1,536 MB`
+/// - `32 GB` (`28+ GiB`):    `1,024 MB`
+/// - `16 GB` (`14+ GiB`):    `512 MB`
+/// - `< 14 GiB`:             `0 MB` (disabled to protect low-RAM hosts)
 fn budget_mb(ram: Option<u64>) -> usize {
     match ram {
-        Some(48..) => 768,
-        Some(24..) => 512,
-        Some(15..) => 192,
+        Some(60..) => 1536,
+        Some(28..) => 1024,
+        Some(14..) => 512,
         _ => 0,
     }
+}
+
+fn resolve_budget_mb(override_raw: Option<&str>, ram_gib: Option<u64>) -> usize {
+    override_raw
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or_else(|| budget_mb(ram_gib))
+        .min(4096)
 }
 
 fn budget() -> usize {
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        let mb = std::env::var("LARP_INFLATE_CACHE_MB")
+        let override_raw = std::env::var("DAIRI_DSTORAGE_CACHE_MB")
             .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
-            .min(2048);
-        tracing::info!(mb, "dstorage: decoded zlib working set");
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("LARP_DSTORAGE_CACHE_MB")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("LARP_INFLATE_CACHE_MB")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let ram = super::total_ram_gib();
+        let mb = resolve_budget_mb(override_raw.as_deref(), ram);
+        tracing::info!(mb, ram_gib = ram.unwrap_or(0), "dstorage: decoded zlib working set");
         mb * MIB / SHARDS
     })
 }
@@ -287,5 +309,24 @@ mod tests {
         }
         assert_ne!(original, other);
         assert_ne!(original, key(2));
+    }
+
+    #[test]
+    fn adaptive_budget_scales_across_16_32_64_gb_and_honors_override() {
+        assert_eq!(budget_mb(None), 0);
+        assert_eq!(budget_mb(Some(8)), 0);
+        assert_eq!(budget_mb(Some(15)), 512);
+        assert_eq!(budget_mb(Some(16)), 512);
+        assert_eq!(budget_mb(Some(31)), 1024);
+        assert_eq!(budget_mb(Some(32)), 1024);
+        assert_eq!(budget_mb(Some(63)), 1536);
+        assert_eq!(budget_mb(Some(64)), 1536);
+        assert_eq!(budget_mb(Some(128)), 1536);
+
+        assert_eq!(resolve_budget_mb(None, Some(32)), 1024);
+        assert_eq!(resolve_budget_mb(Some("2048"), Some(16)), 2048);
+        assert_eq!(resolve_budget_mb(Some("0"), Some(64)), 0);
+        assert_eq!(resolve_budget_mb(Some("99999"), Some(32)), 4096);
+        assert_eq!(resolve_budget_mb(Some("bad"), Some(32)), 1024);
     }
 }

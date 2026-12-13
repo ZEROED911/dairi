@@ -357,7 +357,11 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
             let glyph = glyphs.get(&character)?;
             let place = |[x, y]: EmPoint| [x + pen, down - y];
             contours.extend(glyph.contours.iter().map(|contour| contour.map(place)));
-            pen += glyph.advance_ems;
+            pen += if glyph.advance_ems.is_finite() {
+                glyph.advance_ems.max(0.0)
+            } else {
+                0.0
+            };
         }
         placed.push(contours);
         down += ROW_EMS;
@@ -393,16 +397,22 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
         .min(room / (bottom - top))
         .min(TALLEST_ROW_TWIPS / tallest_row);
     let middle = f64::from(CELL_TWIPS) / 2.0;
+    let min_coord = LABEL_MARGIN_TWIPS;
+    let max_coord = CELL_TWIPS - LABEL_MARGIN_TWIPS;
     let mut contours = Vec::new();
     for (row, (low, high)) in placed.iter().zip(&widths) {
-        // Inside the cell by construction, so the conversion keeps the value.
+        // Inside the cell by construction and explicitly clamped inside
+        // `[LABEL_MARGIN_TWIPS, CELL_TWIPS - LABEL_MARGIN_TWIPS]` so no
+        // outlier host glyph point can expand the Scaleform icon's bounds.
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "a position inside one icon cell"
+            reason = "a position clamped inside one icon cell"
         )]
         let twips = |[x, y]: EmPoint| Point {
-            x: (middle + (x - (low + high) / 2.0) * scale).round() as i32,
-            y: (middle + (y - (top + bottom) / 2.0) * scale).round() as i32,
+            x: ((middle + (x - (low + high) / 2.0) * scale).round() as i32)
+                .clamp(min_coord, max_coord),
+            y: ((middle + (y - (top + bottom) / 2.0) * scale).round() as i32)
+                .clamp(min_coord, max_coord),
         };
         contours.extend(row.iter().map(|contour| contour.map(twips)));
     }
@@ -1489,6 +1499,45 @@ mod tests {
             assert!(classes.contains(&(id, class)));
         }
         assert_eq!(exported.iter().map(|look| look.style).collect::<Vec<_>>(), [None, Some(Style::KeyCaps)]);
+    }
+
+    #[test]
+    fn key_cap_label_clamps_extreme_glyph_bounds_inside_cell() {
+        use super::{CELL_TWIPS, Glyph, LABEL_MARGIN_TWIPS, label};
+        use larp_formats::gfx::{Contour, Edge};
+
+        let mut glyphs = HashMap::new();
+        glyphs.insert(
+            'X',
+            Glyph {
+                contours: vec![Contour {
+                    start: [-50.0, -50.0],
+                    edges: vec![
+                        Edge::Curve {
+                            control: [100.0, 200.0],
+                            to: [80.0, 40.0],
+                        },
+                        Edge::Line([-50.0, -50.0]),
+                    ],
+                }],
+                advance_ems: -2.0,
+            },
+        );
+        let contours = label(&["XX"], &glyphs).expect("extreme glyph must still render");
+        for c in &contours {
+            for pt in c.points() {
+                assert!(
+                    (LABEL_MARGIN_TWIPS..=CELL_TWIPS - LABEL_MARGIN_TWIPS).contains(&pt.x),
+                    "x out of bounds: {}",
+                    pt.x
+                );
+                assert!(
+                    (LABEL_MARGIN_TWIPS..=CELL_TWIPS - LABEL_MARGIN_TWIPS).contains(&pt.y),
+                    "y out of bounds: {}",
+                    pt.y
+                );
+            }
+        }
     }
 
 }

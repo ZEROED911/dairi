@@ -403,8 +403,10 @@ button.status-pill.is-nighthawk:hover {
   border-radius: 999px;
 }
 
-/* Workspace canvas with Stealth Hero radial crimson ambiance */
+/* Workspace canvas with Stealth Hero radial crimson ambiance & 16:9 hero backdrop */
 .workspace {
+  position: relative;
+  overflow: hidden;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -413,6 +415,64 @@ button.status-pill.is-nighthawk:hover {
     radial-gradient(circle at top right, color-mix(in srgb, var(--accent) 14%, transparent), transparent 52%),
     var(--bg);
   border-radius: 0;
+}
+
+.workspace > .canvas {
+  position: relative;
+  z-index: 1;
+}
+
+.hero-backdrop-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.hero-backdrop-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 56% 46%;
+  opacity: var(--hero-backdrop-opacity, 0.75);
+  transition: opacity 220ms var(--ease), filter 220ms var(--ease);
+}
+
+.hero-backdrop-layer.hero-backdrop-subdued .hero-backdrop-img {
+  opacity: calc(var(--hero-backdrop-opacity, 0.75) * 0.62);
+  filter: blur(3px) brightness(0.76);
+}
+
+.hero-backdrop-vignette {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse at 68% 44%, rgba(225, 29, 72, 0.18), transparent 56%),
+    linear-gradient(180deg, rgba(8, 8, 10, 0.22) 0%, transparent 40%, #08080a 100%),
+    linear-gradient(90deg, rgba(8, 8, 10, 0.96) 0%, rgba(8, 8, 10, 0.82) 34%, rgba(8, 8, 10, 0.28) 68%, rgba(8, 8, 10, 0.58) 100%);
+}
+
+html[dir="rtl"] .hero-backdrop-vignette {
+  background:
+    radial-gradient(ellipse at 32% 44%, rgba(225, 29, 72, 0.18), transparent 56%),
+    linear-gradient(180deg, rgba(8, 8, 10, 0.22) 0%, transparent 40%, #08080a 100%),
+    linear-gradient(270deg, rgba(8, 8, 10, 0.96) 0%, rgba(8, 8, 10, 0.82) 34%, rgba(8, 8, 10, 0.28) 68%, rgba(8, 8, 10, 0.58) 100%);
+}
+
+.workspace.has-hero-backdrop :is(.stealth-hero, .glass-card, .facts-bar, .live-panel, .shader-drawer) {
+  background: rgba(14, 14, 18, 0.74);
+  border-color: rgba(255, 255, 255, 0.09);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.workspace.has-hero-backdrop .stealth-hero {
+  background:
+    linear-gradient(135deg, rgba(225, 29, 72, 0.16) 0%, rgba(14, 14, 18, 0.72) 56%),
+    rgba(14, 14, 18, 0.74);
 }
 
 html[dir="rtl"] .workspace {
@@ -1904,4 +1964,96 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+/* Crash Doctor Diagnostic Card */
+.crash-doctor-host {
+  margin-bottom: 14px;
+}
+
+.crash-doctor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 18px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  border-radius: var(--r);
+  background:
+    linear-gradient(135deg, rgba(225, 29, 72, 0.14) 0%, rgba(14, 14, 18, 0.92) 60%),
+    var(--glass-strong);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32);
+}
+
+.crash-doctor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.crash-doctor-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.crash-doctor-tag {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.crash-doctor-cat {
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--danger) 50%, var(--border));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.crash-doctor-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-subtle);
+}
+
+.crash-doctor-title {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--fg);
+}
+
+.crash-doctor-summary {
+  font-size: 13px;
+  color: var(--fg-muted);
+  line-height: 1.45;
+}
+
+.crash-doctor-suggestion {
+  font-size: 12.5px;
+  color: var(--fg);
+  padding: 8px 10px;
+  border-inline-start: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--bg) 65%, transparent);
+  border-radius: 0 4px 4px 0;
+}
+
+.crash-doctor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
 }

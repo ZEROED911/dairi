@@ -54,6 +54,7 @@ import type {
   BindingsPayload,
   Bootstrap,
   Config,
+  CrashReport,
   Definition,
   Hardware,
   LaunchOptions,
@@ -81,6 +82,7 @@ import type {
   Values,
 } from './types'
 import { backendText } from './backend-text'
+import heroBackdropUrl from './assets/dairi-hero.jpg'
 import './theme.css'
 import './style.css'
 import './shell.css'
@@ -171,6 +173,9 @@ let pathStates: Record<keyof Paths, PathCheckState> = {
 }
 type NoticeAction = { label: string; action: string; primary?: boolean }
 let notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
+let crashReport: CrashReport | null = null
+let crashReportCopied = false
+let backdropSaveTimer: number | undefined
 let logLines: StoredLogLine[] = []
 let logFilter: LogFilter = 'all'
 let autoScroll = true
@@ -1437,6 +1442,8 @@ function updateQuickGraphics(): void {
   updateHeroHeader()
   const host = el('quick-graphics-body')
   if (host) host.innerHTML = renderQuickGraphicsInner()
+  syncHeroBackdrop()
+  renderCrashDoctor()
   updateChrome()
 }
 
@@ -2112,11 +2119,61 @@ function commitCapturedKey(token: string): void {
   void persistBindings(t('Keybind saved'))
 }
 
+function syncHeroBackdrop(): void {
+  const ws = el('workspace')
+  const layer = el('hero-backdrop-layer')
+  const show = Boolean(config?.theme?.heroBackdrop !== false)
+  if (ws) ws.classList.toggle('has-hero-backdrop', show)
+  if (layer) {
+    layer.hidden = !show
+    layer.classList.toggle('hero-backdrop-subdued', show && tab !== 'Play')
+  }
+}
+
+function renderCrashDoctor(): void {
+  const host = el('crash-doctor-host')
+  if (!host) return
+  if (!crashReport) {
+    host.hidden = true
+    host.innerHTML = ''
+    return
+  }
+  host.hidden = false
+  const copyLabel = crashReportCopied ? tx('Sanitized report copied') : tx('Copy Sanitized Bug Report')
+  host.innerHTML = `
+    <article class="crash-doctor-card" aria-label="${tx('Crash Doctor')}">
+      <div class="crash-doctor-head">
+        <div class="crash-doctor-badges">
+          <span class="crash-doctor-tag">${tx('Crash Doctor')}</span>
+          <span class="crash-doctor-cat">${esc(crashReport.category)}</span>
+          <span class="crash-doctor-code">${tx('Exit code {0}', crashReport.exitCode)}</span>
+        </div>
+        <button type="button" class="btn sm ghost" data-action="dismiss-crash-report" aria-label="${tx('Dismiss')}">
+          ${icons.close}
+        </button>
+      </div>
+      <h3 class="crash-doctor-title">${esc(crashReport.title)}</h3>
+      <p class="crash-doctor-summary">${esc(backendText(crashReport.summary))}</p>
+      <p class="crash-doctor-suggestion">${esc(crashReport.suggestion)}</p>
+      <div class="crash-doctor-actions">
+        <button type="button" class="btn sm primary" data-action="copy-crash-report">
+          ${crashReportCopied ? icons.check : icons.copy}<span>${copyLabel}</span>
+        </button>
+        <button type="button" class="btn sm" data-action="open-logs">
+          ${icons.folder}<span>${tx('Open Logs Folder')}</span>
+        </button>
+      </div>
+    </article>`
+}
+
 function renderAppearanceSection(): string {
   const active = detectActivePreset(config.theme)
   const custom = hasCustomTokenOverrides(config.theme)
   const preset = getPreset(active)
   const resolved = resolveEffectiveTokens(config.theme)
+  const backdropOn = config.theme.heroBackdrop !== false
+  const backdropOpacity = Math.min(85, Math.max(35, Math.round(config.theme.backdropOpacity ?? 75)))
+  const backdropPct = ((backdropOpacity - 35) / (85 - 35)) * 100
   const chips = PALETTE_PRESETS.map(p => {
     const pressed = p.id === active && !custom
     return `<button type="button" class="theme-chip" data-preset="${p.id}" aria-pressed="${pressed}" title="${tx(p.tagline)}">
@@ -2169,6 +2226,36 @@ function renderAppearanceSection(): string {
           </div>
           <div class="setting-control-cell">
             <div class="theme-presets-inline">${chips}</div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <label class="setting-label" for="hero-backdrop-toggle">${esc(t('Hero Backdrop'))}</label>
+            </div>
+            <p class="setting-desc">${esc(t('Displays the signature DAIRI 16:9 widescreen hero backdrop behind the Play stage.'))}</p>
+          </div>
+          <div class="setting-control-cell">
+            <label class="switch">
+              <input type="checkbox" id="hero-backdrop-toggle" data-theme-backdrop="1"${backdropOn ? ' checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+        <div class="setting-row${backdropOn ? '' : ' is-disabled'}">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <label class="setting-label" for="backdrop-opacity-slider">${esc(t('Backdrop Opacity'))}</label>
+            </div>
+            <p class="setting-desc">${esc(t('Adjusts hero backdrop visibility (35%–85%).'))}</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="slider-control">
+              <input type="range" id="backdrop-opacity-slider" class="slider-input" data-theme-opacity="1"
+                min="35" max="85" step="1" value="${backdropOpacity}" style="--fill:${backdropPct.toFixed(1)}%"
+                aria-label="${tx('Backdrop Opacity')}"${backdropOn ? '' : ' disabled'}>
+              <span class="slider-readout" id="backdrop-opacity-readout">${backdropOpacity}%</span>
+            </div>
           </div>
         </div>
         <div class="setting-row">
@@ -3236,6 +3323,8 @@ function renderPane(): void {
       break
   }
 
+  syncHeroBackdrop()
+  renderCrashDoctor()
   updateChrome()
 }
 
@@ -4102,7 +4191,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'palette-reset': {
       const activePreset = detectActivePreset(config.theme)
       const custom = hasCustomTokenOverrides(config.theme)
-      config.theme = custom ? buildThemeForPreset(activePreset) : buildThemeForPreset('crimson-carbon')
+      config.theme = custom
+        ? buildThemeForPreset(activePreset, config.theme)
+        : buildThemeForPreset('crimson-carbon', config.theme)
       applyThemeToDocument(config.theme)
       drawPaletteDrawer()
       updatePaletteTrigger()
@@ -4274,6 +4365,18 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       updateDismissed = true
       drawUpdateUi()
       break
+    case 'copy-crash-report':
+      if (crashReport) {
+        await navigator.clipboard.writeText(crashReport.sanitizedReport)
+        crashReportCopied = true
+        renderCrashDoctor()
+      }
+      break
+    case 'dismiss-crash-report':
+      crashReport = null
+      crashReportCopied = false
+      renderCrashDoctor()
+      break
   }
 }
 
@@ -4282,7 +4385,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * ============================================================================ */
 
 function drawUpdateUi(): void {
-  const version = boot?.appVersion || '0.6.3'
+  const version = boot?.appVersion || '1.2.0'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -4493,8 +4596,9 @@ function wireEvents(): void {
         applyGraphicsPreset(button.dataset.graphicsPreset as 'performance' | 'balanced' | 'quality' | 'ultra')
       } else if (button.dataset.preset) {
         const nextPreset = button.dataset.preset as PresetId
-        config.theme = buildThemeForPreset(nextPreset)
+        config.theme = buildThemeForPreset(nextPreset, config.theme)
         applyThemeToDocument(config.theme)
+        syncHeroBackdrop()
         drawPaletteDrawer()
         updatePaletteTrigger()
         await saveConfig()
@@ -4508,6 +4612,12 @@ function wireEvents(): void {
     const target = event.target as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement
     if (target.dataset.launcherLanguage) {
       void changeLanguage(target.value).catch(error => setNotice(error, true))
+    } else if (target.dataset.themeBackdrop) {
+      config.theme.heroBackdrop = (target as HTMLInputElement).checked
+      applyThemeToDocument(config.theme)
+      syncHeroBackdrop()
+      drawSettingsTabContent()
+      void saveConfig()
     } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
     } else if (target.dataset.setting) {
@@ -4561,6 +4671,18 @@ function wireEvents(): void {
         nextInp.focus()
         if (caret != null) nextInp.setSelectionRange(caret, caret)
       }
+    } else if (target.dataset.themeOpacity) {
+      const val = Math.min(85, Math.max(35, Number.parseInt(target.value, 10) || 75))
+      config.theme.backdropOpacity = val
+      const pct = ((val - 35) / (85 - 35)) * 100
+      target.style.setProperty('--fill', `${pct.toFixed(1)}%`)
+      const readout = el('backdrop-opacity-readout')
+      if (readout) readout.textContent = `${val}%`
+      applyThemeToDocument(config.theme)
+      window.clearTimeout(backdropSaveTimer)
+      backdropSaveTimer = window.setTimeout(() => {
+        void saveConfig()
+      }, 220)
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
       const idx = Number.parseInt(target.value, 10)
@@ -4854,7 +4976,7 @@ function mountShell(): void {
             <span class="brand-logo" data-tauri-drag-region>${icons.brand}</span>
             <span class="brand-wordmark" data-tauri-drag-region>DAIRI</span>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates')}">
-              <span class="rail-update-ver">v${esc(boot?.appVersion || '1.1.0')}</span>
+              <span class="rail-update-ver">v${esc(boot?.appVersion || '1.2.0')}</span>
             </button>
           </div>
 
@@ -4881,7 +5003,11 @@ function mountShell(): void {
           </div>
         </header>
 
-        <div class="workspace">
+        <div class="workspace" id="workspace">
+          <div class="hero-backdrop-layer" id="hero-backdrop-layer" aria-hidden="true" hidden>
+            <img class="hero-backdrop-img" src="${heroBackdropUrl}" alt="">
+            <div class="hero-backdrop-vignette"></div>
+          </div>
           <main class="canvas" id="canvas">
             <div class="canvas-inner">
               <header class="page-head" id="page-head">
@@ -4889,6 +5015,7 @@ function mountShell(): void {
                 <p class="page-meta" id="topbar-meta"></p>
               </header>
               <div class="update-banner" id="update-banner" role="region" aria-label="${tx('DAIRI update')}" hidden></div>
+              <div class="crash-doctor-host" id="crash-doctor-host" role="region" aria-label="${tx('Crash Doctor')}" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
               <div id="pane" role="tabpanel"></div>
             </div>
@@ -4958,10 +5085,20 @@ async function main(): Promise<void> {
     listen<ProcessStatus>('process-status', ({ payload }) => {
       const wasActive = !!process?.active
       process = payload
-      if (process.active && !wasActive) resetLiveMetrics(process.kind)
+      if (process.active && !wasActive) {
+        resetLiveMetrics(process.kind)
+        crashReport = null
+        crashReportCopied = false
+        renderCrashDoctor()
+      }
       if (!process.active) {
         stopping = false
         telemetry.startedAt = null
+        if (process.failed && process.crashReport) {
+          crashReport = process.crashReport
+          crashReportCopied = false
+          renderCrashDoctor()
+        }
         if (process.failed && process.message) {
           const refined = refineFailureNotice(process.message)
           setNotice(refined.text, true, refined.actions)
@@ -5026,16 +5163,13 @@ async function main(): Promise<void> {
   }
   drawUpdateUi()
 
-  // First start: open PC Setup once so new users see the recommended fixes.
-  let setupSeen = true
+  // Always open on Play first; refresh PC Setup diagnostics silently in the background.
   try {
-    setupSeen = localStorage.getItem('dairi.setupSeen') === '1' || localStorage.getItem('vodka.setupSeen') === '1'
     localStorage.setItem('dairi.setupSeen', '1')
   } catch {
-    // No storage: skip the first-run jump.
+    // No storage available.
   }
-  if (!setupSeen) selectTab('Setup')
-  else void refreshSetup()
+  void refreshSetup()
 
   void invoke<Hardware>('hardware_info')
     .then(result => {

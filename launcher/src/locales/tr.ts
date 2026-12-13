@@ -935,5 +935,16 @@ export default {
   "No mods installed yet. Drop .dll or .asi files into the mods folder.": "Henüz mod yüklü değil. .dll veya .asi dosyalarını mods klasörüne bırakın.",
   "Open mods folder": "mods klasörünü aç",
   "Refresh": "Yenile",
-  "{0} active · {1} disabled": "{0} etkin · {1} devre dışı"
+  "{0} active · {1} disabled": "{0} etkin · {1} devre dışı",
+  "Async Submit-Ahead (CPU Boost)": "Asenkron Ön Gönderim (CPU Desteği)",
+  "Offloads D3D12 queue submissions onto a dedicated thread to reduce CPU frame-time spikes. Default off; disable if you encounter stability issues.": "CPU kare süresi sıçramalarını azaltmak için D3D12 kuyruk gönderimlerini ayrı bir iş parçacığına aktarır. Varsayılan olarak kapalıdır; kararlılık sorunu yaşarsanız kapatın.",
+  "Hero Backdrop": "Ana Arka Plan",
+  "Displays the signature DAIRI 16:9 widescreen hero backdrop behind the Play stage.": "Oyna ekranının arkasında DAIRI 16:9 geniş ekran arka plan görselini gösterir.",
+  "Backdrop Opacity": "Arka Plan Opaklığı",
+  "Adjusts hero backdrop visibility (35%–85%).": "Ana arka plan görselinin görünürlüğünü ayarlar (%35–85).",
+  "Crash Doctor": "Çökme Doktoru",
+  "Exit code {0}": "Çıkış kodu {0}",
+  "Copy Sanitized Bug Report": "Temizlenmiş Hata Raporunu Kopyala",
+  "Sanitized report copied": "Temizlenmiş rapor kopyalandı",
+  "Dismiss": "Kapat"
 } satisfies Record<string, string>

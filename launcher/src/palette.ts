@@ -237,17 +237,23 @@ export function hasCustomTokenOverrides(theme: Theme): boolean {
   return Object.keys(theme.colors).length > 0
 }
 
-export function buildThemeForPreset(id: PresetId): Theme {
+export function buildThemeForPreset(id: PresetId, current?: Theme): Theme {
   const preset = getPreset(id)
+  const heroBackdrop = current?.heroBackdrop ?? true
+  const backdropOpacity = Math.min(85, Math.max(35, Math.round(current?.backdropOpacity ?? 75)))
   if (id === 'ink') {
     return {
       preset: preset.backendPreset,
       colors: { ...preset.tokens },
+      heroBackdrop,
+      backdropOpacity,
     }
   }
   return {
     preset: preset.backendPreset,
     colors: {},
+    heroBackdrop,
+    backdropOpacity,
   }
 }
 
@@ -277,6 +283,9 @@ export function applyThemeToDocument(theme: Theme): void {
   const root = document.documentElement
   const active = detectActivePreset(theme)
   root.dataset.theme = active
+  const opacity = Math.min(85, Math.max(35, Math.round(theme.backdropOpacity ?? 75)))
+  root.style.setProperty('--hero-backdrop-opacity', (opacity / 100).toFixed(2))
+  root.dataset.heroBackdrop = theme.heroBackdrop === false ? 'off' : 'on'
   const resolved = resolveEffectiveTokens(theme)
   for (const { key } of THEME_TOKENS) {
     const custom = theme.colors[key]

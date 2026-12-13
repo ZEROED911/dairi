@@ -1158,7 +1158,9 @@ fn dump_one(
     let texture = &copy.texture;
     // Every submission has run: the texture is in the layouts they left,
     // and the dump's list takes it to where a copy reads it and back.
-    let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+    let mut there = crate::barriers::BracketBuf::new();
+    let mut back = crate::barriers::BracketBuf::new();
+    crate::barriers::bracket_into(copy, crate::barriers::ACCESS_COPY_SOURCE, &mut there, &mut back);
     let read = {
         crate::barriers::record_textures(&list.list, &there);
         let read = read_back(&host.device, &list.list, texture);

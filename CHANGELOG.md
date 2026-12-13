@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.2.0 - Work-Stealing Relay, L3 Topology Isolation, F11 Benchmark, Crash Doctor & Signature Hero Backdrop
+
+### CPU & Frame-Time Breakthroughs
+- **Inline Work-Stealing on Deferred Command Lists (`list/thin.rs`):** When the relay/submitting thread waits on an unfinished deferred list, it now steals and executes pending chunks inline (with cooperative chunk-level worker handoff and RAII zero-strand guarantees) instead of sleeping passively in `Condvar::wait`, cutting `max_thin_wait_ms` spikes under heavy Ray Reconstruction + 4× MFG load. Scales default translator workers for 8C/16T CPUs to `7` at `normal` priority (`DAIRI_DEFER_PRIORITY` overrideable).
+- **L3-Cache-Domain Hinting & Background Worker Isolation (`placement.rs`, `dstorage.rs`):** Detects multi-CCX / multi-L3 topologies even on uniform-core CPUs (Zen 2/3/4/5 & Intel Hybrid), softly hints GPU relay/submit threads to preferred L3 cores via `SetThreadIdealProcessorEx`, and lowers bulk background workers (DirectStorage inflation & offline pipelines) to `THREAD_PRIORITY_BELOW_NORMAL` (`DAIRI_BG_PRIORITY=normal` opt-out) so they never preempt render/relay threads.
+- **Zero-Allocation Enhanced Barrier Batching (`barriers.rs`, `host.rs`, `dlssfg.rs`, `copyback.rs`, `capture.rs`):** Replaced per-draw `Vec<Texture>` heap allocations in `barriers::bracket()` with stack-inline `BracketBuf` (`bracket_into`), thread-local scratch reuse, order-safe texture barrier coalescing, and combined texture+global barrier emission (`record_textures_and_global`).
+- **Lock-Free Descriptor Heap Tracking (`descriptor/host.rs`):** Replaced `Mutex<BTreeSet<u32>>` and SipHash `Mutex<HashSet<u32>>` with lock-free atomic `SlotBitset` and `DirtySlots` bitmaps, eliminating SipHash and mutex contention across high-draw frames.
+- **Async Submit-Ahead & Adaptive DirectStorage Cache (`submitahead.rs`, `inflate_cache.rs`):** Migrated `DAIRI_SUBMIT_AHEAD` (with silent `LARP_SUBMIT_AHEAD` fallback) and exposed an opt-in **"Async Submit-Ahead (CPU Boost)"** toggle in Launcher Settings. Scaled decoded zlib working-set budgets dynamically with system RAM (`512 MB` on 16 GB, `1,024 MB` on 32 GB, `1,536 MB` on 64 GB+, overrideable via `DAIRI_DSTORAGE_CACHE_MB`).
+
+### Visual Polish, HUD & Rendering Stability
+- **Live-Auto Prompt Debounce & Glyph Bounds Clamping (`gameinput.rs`, `prompts.rs`, `prompts/playstation.rs`, `prompts/font.rs`):** Added a 400 ms sustained-input hysteresis filter before flipping live-auto KBM/Controller prompts (preventing incidental mouse jitter or stick drift from triggering Scaleform layout shifts) and clamped redrawn key-cap & PlayStation lettering coordinates strictly inside their glyph bounds.
+- **Streamline Frame-1 Extent Guard & 4B-Aligned 8-Byte Views (`streamline.rs`, `byteviews.rs`):** Blocked premature Frame-1 `slDLSSGSetOptions(Off)` calls before DLSS-G is ever armed and guarded `On` calls against `0×0` extents; extended `ID3D12Device15` byte-offset SRV fallback to cover 4-byte-aligned 8-byte views (`offset=4476 element=8`) cleanly.
+- **0% Shader Cache Invalidation:** `crates/larp-shader/` and `shaders/replace/` remain completely untouched.
+
+### Pro Ecosystem & Signature Stealth Hero Redesign
+- **Built-In 30-Second Benchmark (`F11` in `overlay/perf.rs`):** Toggle a live 30-second capture with a Crimson Carbon top banner (`BENCHMARK 14.2s / 30s`), automatic 10-second on-screen summary card (`Avg FPS`, `1% / 0.1% Low`, `Avg prep / Max thin`, `VRAM Peak MB`, GPU/CPU tier), and privacy-clean JSON export (`logs/dairi-bench-<timestamp>.json`).
+- **Launcher Crash Doctor (`launcher/src-tauri/src/process.rs`):** Automatically inspects `launcher.log` and crash records on non-zero exits, classifies faults (`GPU TDR`, `VRAM Pressure`, `Mod Crash`, `Missing Runtime`, `Driver Reset`), renders a Crimson Carbon diagnostic card, and provides one-click **"Copy Sanitized Bug Report"** scrubbing local usernames and `C:\Users\<name>\` paths across all 13 locales.
+- **Signature 16:9 Hero Backdrop & Appearance Controls:** Integrated the widescreen DAIRI hero backdrop full-bleed behind the Play stage with RTL-mirroring cinematic carbon vignette, crimson glow, frosted-glass floating cards, and persisted **Settings → Appearance** controls (`Hero Backdrop` On/Off + `Backdrop Opacity` 35%–85%) across all 13 locales.
+
+---
+
 ## 1.1.0 - CPU Frame-Time Breakthrough, Clean Streamline Sync & Mods Manager
 
 ### Performance & Frame Pacing

@@ -65,6 +65,7 @@ export interface LaunchOptions {
   useMfgUnlocker: boolean
   mfgUnlocker: string
   keepMeshPipelines: string
+  submitAhead: boolean
   customUpscalerScale: number | null
   customEnv: string
 }
@@ -72,6 +73,8 @@ export interface LaunchOptions {
 export interface Theme {
   preset: string
   colors: Values
+  heroBackdrop: boolean
+  backdropOpacity: number
 }
 
 export interface Config {
@@ -146,6 +149,15 @@ export interface ModsStatus {
   entries: ModEntry[]
 }
 
+export interface CrashReport {
+  category: string
+  title: string
+  summary: string
+  suggestion: string
+  exitCode: string
+  sanitizedReport: string
+}
+
 export interface ProcessStatus {
   kind: ProcessKind
   active: boolean
@@ -153,6 +165,7 @@ export interface ProcessStatus {
   done: number | null
   total: number | null
   failed: boolean
+  crashReport?: CrashReport | null
 }
 
 export interface LogLine {

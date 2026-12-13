@@ -251,16 +251,16 @@ pub(crate) fn behind<'a>(
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
-    let mut to = Vec::new();
-    let mut from = Vec::new();
+    let mut to = crate::barriers::BracketBuf::new();
+    let mut from = crate::barriers::BracketBuf::new();
     for copy in &sources {
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if !there.is_empty() {
+        let added = crate::barriers::bracket_into(copy, crate::barriers::ACCESS_COPY_SOURCE, &mut to, &mut from);
+        if added > 0 {
             moved.push(Arc::as_ptr(copy) as usize);
         }
-        to.extend(there);
-        from.extend(back);
     }
+    to.coalesce();
+    from.coalesce();
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
     // The textures are live (the runs and the work hold them).

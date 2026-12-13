@@ -72,6 +72,8 @@ pub struct LaunchOptions {
     pub mfg_unlocker: PathBuf,
     /// Mesh-stage pipeline residency (`"auto"` = auto on >=32 GB RAM, `"on"`, or `"off"`).
     pub keep_mesh_pipelines: String,
+    /// Offload title queue submissions onto a dedicated thread (`DAIRI_SUBMIT_AHEAD=1`).
+    pub submit_ahead: bool,
     /// Optional custom DLSS / upscaler render scale percentage (`33..=100`, #974).
     pub custom_upscaler_scale: Option<u8>,
     /// Optional newline-separated `KEY=VALUE` custom environment variables (#1026).
@@ -112,17 +114,30 @@ impl Default for LaunchOptions {
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
             keep_mesh_pipelines: "auto".into(),
+            submit_ahead: false,
             custom_upscaler_scale: None,
             custom_env: String::new(),
         }
     }
 }
 
+fn default_hero_backdrop() -> bool {
+    true
+}
+
+fn default_backdrop_opacity() -> u8 {
+    75
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Theme {
     pub preset: String,
     pub colors: settings::Values,
+    #[serde(default = "default_hero_backdrop")]
+    pub hero_backdrop: bool,
+    #[serde(default = "default_backdrop_opacity")]
+    pub backdrop_opacity: u8,
 }
 
 impl Default for Theme {
@@ -130,6 +145,8 @@ impl Default for Theme {
         Self {
             preset: "crimson-carbon".into(),
             colors: Default::default(),
+            hero_backdrop: default_hero_backdrop(),
+            backdrop_opacity: default_backdrop_opacity(),
         }
     }
 }
@@ -289,6 +306,11 @@ impl Config {
                     config.launch.game_language = "auto".into();
                     dirty = true;
                 }
+                let opacity = config.theme.backdrop_opacity.clamp(35, 85);
+                if opacity != config.theme.backdrop_opacity {
+                    config.theme.backdrop_opacity = opacity;
+                    dirty = true;
+                }
                 if dirty {
                     let _ = config.save(base);
                 }
@@ -394,6 +416,10 @@ impl Config {
                 "crimson-carbon" | "ember" | "obsidian" | "paper" | "zinc" | "chalk"
             ),
             "Unknown theme"
+        );
+        ensure!(
+            (35..=85).contains(&self.theme.backdrop_opacity),
+            "Backdrop opacity must be between 35 and 85"
         );
         for (key, value) in &self.theme.colors {
             let digits = value.strip_prefix('#').unwrap_or("");
@@ -612,7 +638,21 @@ mod tests {
     fn default_theme_is_crimson_carbon() {
         let cfg = Config::default();
         assert_eq!(cfg.theme.preset, "crimson-carbon");
+        assert!(cfg.theme.hero_backdrop);
+        assert_eq!(cfg.theme.backdrop_opacity, 75);
+        assert!(!cfg.launch.submit_ahead);
         cfg.validate().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            r#"{"theme": {"preset": "crimson-carbon", "heroBackdrop": false, "backdropOpacity": 99}}"#,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert!(!loaded.theme.hero_backdrop);
+        assert_eq!(loaded.theme.backdrop_opacity, 85);
+        loaded.validate().unwrap();
     }
 
     #[test]

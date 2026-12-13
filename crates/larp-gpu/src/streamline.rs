@@ -1088,12 +1088,27 @@ pub(crate) fn stepped_down_max() -> Option<u32> {
     (cap > 0).then_some(cap)
 }
 
+/// Pure guard preventing premature `slDLSSGSetOptions` calls on Frame 1 before
+/// Streamline has valid non-zero color/mvec extents:
+/// - Skips `Off` calls when DLSS-G was never turned on (`given == 0`, unless `force`).
+/// - Rejects `On` calls if either swapchain/color or motion-vector extents are `0x0`.
+fn should_skip_dlssg_set(on: bool, given: u32, force: bool, color_w: u32, color_h: u32, mvec_w: u32, mvec_h: u32) -> bool {
+    if !on {
+        return !force && given == 0;
+    }
+    color_w == 0 || color_h == 0 || mvec_w == 0 || mvec_h == 0
+}
+
 /// DLSS-G on (`count` frames generated to each of the title's) or off,
 /// for the presents after this; given only where it changes. Its resources
 /// are kept while it is off, so it comes back without a stall.
 /// Returns `Some(active_count)` on success (possibly stepped down to what the
 /// card supports), or `None` if Streamline refused even 1 generated frame.
 pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
+    dlssg_inner(on, count, false)
+}
+
+fn dlssg_inner(on: bool, count: u32, force: bool) -> Option<u32> {
     let api = api()?;
     let requested = count.max(1);
     let effective = if on {
@@ -1103,7 +1118,8 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
         requested
     };
     let key = 1 + u32::from(on) * 8 + effective;
-    if GIVEN.load(Relaxed) == key {
+    let given = GIVEN.load(Relaxed);
+    if !force && given == key {
         return Some(effective);
     }
     let viewport = viewport();
@@ -1111,6 +1127,9 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     let mvec_packed = MVEC_EXTENT.load(Acquire);
     let (color_w, color_h) = ((color_packed >> 32) as u32, color_packed as u32);
     let (mvec_w, mvec_h) = ((mvec_packed >> 32) as u32, mvec_packed as u32);
+    if should_skip_dlssg_set(on, given, force, color_w, color_h, mvec_w, mvec_h) {
+        return if on { None } else { Some(effective) };
+    }
     let _sync = present_sync();
     let mut try_count = effective;
     loop {
@@ -1173,7 +1192,7 @@ pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
     // A failed off call must also invalidate the cached on state so the
     // next present retries instead of reporting a cache hit.
     GIVEN.store(0, Relaxed);
-    dlssg(false, 1)?;
+    dlssg_inner(false, 1, true)?;
     let requested = count.clamp(1, 3);
     let cap = STEPPED_DOWN_MAX.load(Relaxed);
     Some(if cap > 0 { requested.min(cap) } else { requested })
@@ -1376,5 +1395,22 @@ mod tests {
         assert!(!can_query_dlssg_state_on_thread(42, 42, false));
         assert!(!can_query_dlssg_state_on_thread(99, 42, true));
         assert!(can_query_dlssg_state_on_thread(42, 42, true));
+    }
+
+    #[test]
+    fn dlssg_set_guard_skips_initial_off_and_zero_extents() {
+        use super::should_skip_dlssg_set;
+
+        // Loading screen before DLSS-G was ever turned on: skip Off to avoid 0x0 warnings.
+        assert!(should_skip_dlssg_set(false, 0, false, 2560, 1440, 0, 0));
+        // Forced Off (e.g., dlssg_rearm) is NOT skipped even when given == 0.
+        assert!(!should_skip_dlssg_set(false, 0, true, 2560, 1440, 0, 0));
+        // Turning Off after DLSS-G was previously On is NOT skipped.
+        assert!(!should_skip_dlssg_set(false, 10, false, 2560, 1440, 1706, 960));
+        // Turning On with any 0x0 extent is blocked until valid tags exist.
+        assert!(should_skip_dlssg_set(true, 0, false, 0, 1440, 1706, 960));
+        assert!(should_skip_dlssg_set(true, 0, false, 2560, 1440, 0, 960));
+        // Turning On with valid non-zero extents proceeds.
+        assert!(!should_skip_dlssg_set(true, 0, false, 2560, 1440, 1706, 960));
     }
 }

@@ -124,7 +124,11 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     $previous = @{}
     foreach ($name in $Env.Keys) {
         $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-        [Environment]::SetEnvironmentVariable($name, $Env[$name], 'Process')
+        if ([string]::IsNullOrEmpty($Env[$name])) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($name, [string]$Env[$name], 'Process')
+        }
     }
     Push-Location -LiteralPath $Dir
     # cargo and pnpm report progress on stderr; with output redirected, Windows PowerShell
@@ -136,7 +140,11 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     } finally {
         Pop-Location
         foreach ($name in $previous.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            if ([string]::IsNullOrEmpty($previous[$name])) {
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, [string]$previous[$name], 'Process')
+            }
         }
     }
 }
@@ -235,14 +243,21 @@ if ($SkipBuild) {
         throw 'Pass either -PgoGenerate or -PgoUse, not both.'
     }
     $remapParts = New-Object System.Collections.Generic.List[string]
-    if ($env:USERPROFILE) {
-        $remapParts.Add("--remap-path-prefix=$($env:USERPROFILE)=/dairi")
+    $addRemapBothCases = {
+        param([string]$p)
+        if (-not $p) { return }
+        $remapParts.Add("--remap-path-prefix=$p=/dairi")
+        if ($p.Length -ge 2 -and $p[1] -eq ':') {
+            $upper = $p.Substring(0, 1).ToUpperInvariant() + $p.Substring(1)
+            $lower = $p.Substring(0, 1).ToLowerInvariant() + $p.Substring(1)
+            if ($upper -cne $p) { $remapParts.Add("--remap-path-prefix=$upper=/dairi") }
+            if ($lower -cne $p) { $remapParts.Add("--remap-path-prefix=$lower=/dairi") }
+        }
     }
-    if ($env:CARGO_HOME -and (-not $env:USERPROFILE -or -not $env:CARGO_HOME.StartsWith($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase))) {
-        $remapParts.Add("--remap-path-prefix=$($env:CARGO_HOME)=/dairi")
-    }
-    $remapParts.Add("--remap-path-prefix=$repo=/dairi")
-    $remapFlags = $remapParts -join ' '
+    if ($env:USERPROFILE) { & $addRemapBothCases $env:USERPROFILE }
+    if ($env:CARGO_HOME) { & $addRemapBothCases $env:CARGO_HOME }
+    & $addRemapBothCases $repo
+    $remapFlags = ($remapParts | Select-Object -Unique) -join ' '
 
     $rustFlags = "-C target-cpu=$TargetCpu $remapFlags"
     if ($PgoGenerate) {
@@ -266,6 +281,8 @@ if ($SkipBuild) {
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
         RUSTFLAGS = $remapFlags
         CARGO_ENCODED_RUSTFLAGS = $null
+        CARGO_PROFILE_RELEASE_LTO = $null
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $null
         CARGO_TARGET_DIR = $launcherTargetDir
         DAIRI_BUILD_ID = $buildId
     } { cargo build --release --locked }

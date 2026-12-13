@@ -15,10 +15,10 @@ pub fn is_blackwell_gpu_name(name: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
-    vram_bytes: Option<usize>,
-    total_ram_bytes: Option<u64>,
-    logical_cores: usize,
-    os: String,
+    pub(crate) vram_bytes: Option<usize>,
+    pub(crate) total_ram_bytes: Option<u64>,
+    pub(crate) logical_cores: usize,
+    pub(crate) os: String,
     pub native_mfg: bool,
 }
 

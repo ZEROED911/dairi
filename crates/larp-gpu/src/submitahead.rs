@@ -55,19 +55,32 @@ fn opted_value(v: &str) -> bool {
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
+/// Resolves whether submit-ahead is enabled from explicit `DAIRI_SUBMIT_AHEAD`
+/// (taking precedence when present) or legacy `LARP_SUBMIT_AHEAD`.
+fn enabled_from(dairi: Option<&str>, larp: Option<&str>) -> bool {
+    if let Some(v) = dairi {
+        return opted_value(v);
+    }
+    larp.is_some_and(opted_value)
+}
+
+/// Whether `DAIRI_SUBMIT_AHEAD=1` (or legacy `LARP_SUBMIT_AHEAD=1`) is active (opt-in, default off).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        let dairi = std::env::var("DAIRI_SUBMIT_AHEAD").ok();
+        let larp = std::env::var("LARP_SUBMIT_AHEAD").ok();
+        if !enabled_from(dairi.as_deref(), larp.as_deref()) {
             return false;
         }
         if !crate::host::late() {
-            tracing::warn!("submit ahead (LARP_SUBMIT_AHEAD): requires late submission, and LARP_GPU_TIMING is set; off");
+            tracing::warn!(
+                "submit ahead (DAIRI_SUBMIT_AHEAD): requires late submission, and GPU timing is set; off"
+            );
             return false;
         }
         tracing::info!(
-            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
+            "submit ahead (DAIRI_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
              ExecuteCommandLists returns once host lists are detached"
         );
         true
@@ -327,6 +340,11 @@ mod tests {
         assert!(!opted_value("false"));
         assert!(!opted_value(""));
         assert!(!opted_value("2"));
+        assert!(super::enabled_from(Some("1"), None));
+        assert!(super::enabled_from(None, Some("1")));
+        assert!(!super::enabled_from(Some("0"), Some("1")));
+        assert!(super::enabled_from(Some("on"), Some("0")));
+        assert!(!super::enabled_from(None, None));
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.

@@ -473,7 +473,11 @@ fn set(text: &str, glyphs: &HashMap<char, Glyph>) -> Option<(Vec<Vec<Contour<EmP
                 .map(|contour| contour.map(place))
                 .collect::<Vec<_>>(),
         );
-        pen += glyph.advance_ems;
+        pen += if glyph.advance_ems.is_finite() {
+            glyph.advance_ems.max(0.0)
+        } else {
+            0.0
+        };
     }
     let room = characters.iter().flatten().flat_map(Contour::points).fold(
         [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
@@ -483,7 +487,9 @@ fn set(text: &str, glyphs: &HashMap<char, Glyph>) -> Option<(Vec<Vec<Contour<EmP
 }
 
 /// `text` from `glyphs`, as large as fits in `room` and centred in it,
-/// each character's contours apart.
+/// each character's contours apart. Every emitted point (including curve
+/// control points) is clamped strictly inside `room` so host fonts never
+/// expand an icon's Scaleform bounding box.
 fn lettering(
     text: &str,
     glyphs: &HashMap<char, Glyph>,
@@ -493,7 +499,12 @@ fn lettering(
     let scale =
         ((room[2] - room[0]) / (own[2] - own[0])).min((room[3] - room[1]) / (own[3] - own[1]));
     let (to, from) = (middle(room), middle(own));
-    let place = |[x, y]: EmPoint| [to[0] + (x - from[0]) * scale, to[1] + (y - from[1]) * scale];
+    let place = |[x, y]: EmPoint| {
+        [
+            (to[0] + (x - from[0]) * scale).clamp(room[0], room[2]),
+            (to[1] + (y - from[1]) * scale).clamp(room[1], room[3]),
+        ]
+    };
     Some(
         characters
             .iter()
@@ -1442,5 +1453,39 @@ pub(crate) mod tests {
         }
         let filled = polygon(&corners, true);
         assert_eq!(filled.edges.last().unwrap().points()[1], filled.start);
+    }
+
+    #[test]
+    fn playstation_lettering_clamps_extreme_control_points_inside_room() {
+        use std::collections::HashMap;
+        use super::{Glyph, lettering};
+
+        let mut glyphs = HashMap::new();
+        glyphs.insert(
+            'L',
+            Glyph {
+                contours: vec![Contour {
+                    start: [-20.0, -30.0],
+                    edges: vec![
+                        Edge::Curve {
+                            control: [150.0, 250.0],
+                            to: [40.0, 10.0],
+                        },
+                        Edge::Line([-20.0, -30.0]),
+                    ],
+                }],
+                advance_ems: -1.5,
+            },
+        );
+        let room = [100.0, 200.0, 900.0, 800.0];
+        let drawn = lettering("LL", &glyphs, room).expect("lettering must succeed");
+        for char_contours in &drawn {
+            for contour in char_contours {
+                for [x, y] in contour.points() {
+                    assert!((room[0]..=room[2]).contains(&x), "x out of room: {x}");
+                    assert!((room[1]..=room[3]).contains(&y), "y out of room: {y}");
+                }
+            }
+        }
     }
 }

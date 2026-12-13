@@ -83,19 +83,237 @@ pub(crate) struct HostHeap {
     /// `stage::REGION` never outlive its mapping; larp #5488). Every slot of
     /// the heap lies below that count.
     shifts: Option<(u64, std::sync::Arc<Shifts>)>,
-    /// Title slots holding buffer views. Such a view gets its host slot
-    /// (and its memory a host copy) only when something reads it: a draw
-    /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
-    /// buffers from the whole heap.
-    buffers: Mutex<std::collections::BTreeSet<u32>>,
+    /// Title slots holding buffer views, tracked in a lock-free atomic bitset
+    /// (with out-of-range fallback) to avoid `BTreeSet` pointer chasing and
+    /// mutex contention across 5,500–15,659 draws/frame.
+    buffers: SlotBitset,
     /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    /// [`HostHeap::buffer_changes`] last took them, tracked via a lock-free
+    /// atomic dirty bitset (zero SipHash, zero per-write mutex overhead).
+    changed: DirtySlots,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+}
+
+/// Lock-free atomic bitset tracking active buffer-view descriptor slots
+/// (`0..capacity`), preserving exact sorted ascending enumeration without
+/// `BTreeSet` node allocations or read-side mutex locks.
+struct SlotBitset {
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    len: std::sync::atomic::AtomicUsize,
+    overflow: Mutex<std::collections::BTreeSet<u32>>,
+}
+
+impl SlotBitset {
+    fn new(capacity: u32) -> Self {
+        let words = (capacity as usize).div_ceil(64);
+        Self {
+            bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            len: std::sync::atomic::AtomicUsize::new(0),
+            overflow: Mutex::default(),
+        }
+    }
+
+    #[inline]
+    fn insert(&self, index: u32) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        let word = (index >> 6) as usize;
+        if let Some(slot) = self.bits.get(word) {
+            let bit = 1u64 << (index & 63);
+            if slot.fetch_or(bit, AcqRel) & bit == 0 {
+                self.len.fetch_add(1, Relaxed);
+                return true;
+            }
+            return false;
+        }
+        let inserted = self.overflow.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+        if inserted {
+            self.len.fetch_add(1, Relaxed);
+        }
+        inserted
+    }
+
+    #[inline]
+    fn remove(&self, index: u32) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        let word = (index >> 6) as usize;
+        if let Some(slot) = self.bits.get(word) {
+            let bit = 1u64 << (index & 63);
+            if slot.fetch_and(!bit, AcqRel) & bit != 0 {
+                self.len.fetch_sub(1, Relaxed);
+                return true;
+            }
+            return false;
+        }
+        let removed = self.overflow.lock().unwrap_or_else(|e| e.into_inner()).remove(&index);
+        if removed {
+            self.len.fetch_sub(1, Relaxed);
+        }
+        removed
+    }
+
+    #[inline]
+    fn contains(&self, index: u32) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let word = (index >> 6) as usize;
+        if let Some(slot) = self.bits.get(word) {
+            return (slot.load(Acquire) & (1u64 << (index & 63))) != 0;
+        }
+        self.overflow.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    #[inline]
+    fn len(&self) -> usize {
+        self.len.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn collect_all(&self) -> Vec<u32> {
+        use std::sync::atomic::Ordering::Acquire;
+        let mut out = Vec::with_capacity(self.len.load(std::sync::atomic::Ordering::Relaxed));
+        for (w, atom) in self.bits.iter().enumerate() {
+            let mut mask = atom.load(Acquire);
+            if mask == 0 {
+                continue;
+            }
+            let base = (w as u32) << 6;
+            while mask != 0 {
+                let tz = mask.trailing_zeros();
+                out.push(base + tz);
+                mask &= mask - 1;
+            }
+        }
+        let overflow = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+        if !overflow.is_empty() {
+            out.extend(overflow.iter().copied());
+        }
+        out
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn collect_from(&self, from: u32, most: usize) -> Vec<u32> {
+        use std::sync::atomic::Ordering::Acquire;
+        let mut out = Vec::new();
+        if most == 0 {
+            return out;
+        }
+        let start_word = (from >> 6) as usize;
+        let start_bit = from & 63;
+        for (w, atom) in self.bits.iter().enumerate().skip(start_word) {
+            let mut mask = atom.load(Acquire);
+            if w == start_word {
+                mask &= !0u64 << start_bit;
+            }
+            if mask == 0 {
+                continue;
+            }
+            let base = (w as u32) << 6;
+            while mask != 0 {
+                let tz = mask.trailing_zeros();
+                out.push(base + tz);
+                if out.len() >= most {
+                    return out;
+                }
+                mask &= mask - 1;
+            }
+        }
+        let overflow = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+        for &idx in overflow.range(from..) {
+            out.push(idx);
+            if out.len() >= most {
+                break;
+            }
+        }
+        out
+    }
+}
+
+/// Lock-free dirty-slot tracker replacing `Mutex<HashSet<u32>>` (eliminating
+/// SipHash and per-write mutex locks across descriptor writes).
+#[derive(Default)]
+struct DirtyState {
+    words: Vec<u32>,
+    overflow: crate::host::FastSet<u32>,
+}
+
+struct DirtySlots {
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    has_any: std::sync::atomic::AtomicBool,
+    dirty: Mutex<DirtyState>,
+}
+
+impl DirtySlots {
+    fn new(capacity: u32) -> Self {
+        let words = (capacity as usize).div_ceil(64);
+        Self {
+            bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            has_any: std::sync::atomic::AtomicBool::new(false),
+            dirty: Mutex::default(),
+        }
+    }
+
+    #[inline]
+    fn insert(&self, index: u32) {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        let word = (index >> 6) as usize;
+        if let Some(slot) = self.bits.get(word) {
+            let bit = 1u64 << (index & 63);
+            let prev = slot.fetch_or(bit, AcqRel);
+            if prev != 0 {
+                // Word is already recorded in `dirty.words`: lock-free fast path!
+                return;
+            }
+            let mut state = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            state.words.push(word as u32);
+            self.has_any.store(true, Release);
+            return;
+        }
+        let mut state = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        state.overflow.insert(index);
+        self.has_any.store(true, Release);
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    #[inline]
+    fn contains(&self, index: u32) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let word = (index >> 6) as usize;
+        if let Some(slot) = self.bits.get(word) {
+            return (slot.load(Acquire) & (1u64 << (index & 63))) != 0;
+        }
+        self.dirty.lock().unwrap_or_else(|e| e.into_inner()).overflow.contains(&index)
+    }
+
+    fn take_all(&self) -> Vec<u32> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        if !self.has_any.load(Acquire) {
+            return Vec::new();
+        }
+        let (words, overflow) = {
+            let mut state = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let words = std::mem::take(&mut state.words);
+            let overflow = std::mem::take(&mut state.overflow);
+            self.has_any.store(false, Release);
+            (words, overflow)
+        };
+        let mut out = Vec::with_capacity(words.len() * 4 + overflow.len());
+        for w in words {
+            let mut mask = self.bits[w as usize].swap(0, AcqRel);
+            let base = w << 6;
+            while mask != 0 {
+                let tz = mask.trailing_zeros();
+                out.push(base + tz);
+                mask &= mask - 1;
+            }
+        }
+        if !overflow.is_empty() {
+            out.extend(overflow);
+        }
+        out
+    }
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -512,8 +730,8 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             shifts,
-            buffers: Mutex::default(),
-            changed: Mutex::default(),
+            buffers: SlotBitset::new(if sampler { 0 } else { count }),
+            changed: DirtySlots::new(if sampler { 0 } else { count }),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1427,36 +1645,33 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.iter().copied().collect()
+        self.buffers.collect_all()
     }
 
     /// Up to `most` of the title slots that hold buffer views, from slot
     /// `from` up, in order.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slots_from(&self, from: u32, most: usize) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.range(from..).take(most).copied().collect()
+        self.buffers.collect_from(from, most)
     }
 
     /// How many title slots hold buffer views.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slot_count(&self) -> usize {
-        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.buffers.len()
     }
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        self.changed.take_all()
     }
 
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
-        self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+        self.changed.contains(index)
     }
 
     /// The title gave title slot `index` back to its view pool
@@ -1467,9 +1682,9 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        if self.buffers.contains(index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            self.changed.insert(index);
         }
     }
 
@@ -1506,21 +1721,17 @@ impl HostHeap {
         if stride.is_none() && self.mirror.as_ref().is_some_and(|m| !m.is_buffer(index)) {
             return;
         }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
-            buffers.insert(index);
+            self.buffers.insert(index);
             true
         } else {
-            buffers.remove(&index)
+            self.buffers.remove(index)
         };
         if let Some(mirror) = &self.mirror {
             mirror.set_buffer(index, stride.is_some());
         }
         if was {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
+            self.changed.insert(index);
         }
     }
 
@@ -1923,7 +2134,7 @@ impl HostHeap {
             if made.get() != 0 {
                 #[cfg(feature = "diagnostics")]
                 {
-                    let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+                    let buffer = self.buffers.contains(index);
                     let was = made.get();
                     let what = || match view_at(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
@@ -4361,5 +4572,95 @@ mod tests {
         assert_eq!(s.clear_range_count(3, 4), 1);
         assert_eq!(s.take(1), Some(3));
         assert_eq!(s.take(1), None);
+    }
+
+    #[test]
+    fn slot_bitset_and_dirty_slots_preserve_set_semantics_under_concurrent_stress() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        // Deterministic single-threaded semantics (including out-of-range overflow slots).
+        let bitset = SlotBitset::new(256);
+        assert!(bitset.insert(0));
+        assert!(!bitset.insert(0));
+        assert!(bitset.insert(63));
+        assert!(bitset.insert(64));
+        assert!(bitset.insert(255));
+        assert!(bitset.insert(300)); // overflow
+        assert_eq!(bitset.len(), 5);
+        assert!(bitset.contains(64) && bitset.contains(300) && !bitset.contains(65));
+        assert_eq!(bitset.collect_all(), vec![0, 63, 64, 255, 300]);
+        assert_eq!(bitset.collect_from(64, 2), vec![64, 255]);
+        assert!(bitset.remove(63));
+        assert!(!bitset.remove(63));
+        assert!(bitset.remove(300));
+        assert_eq!(bitset.len(), 3);
+        assert_eq!(bitset.collect_all(), vec![0, 64, 255]);
+
+        // Concurrent multi-threaded stress: 6 writers inserting/removing across 512 slots
+        // while a drainer continuously calls `take_all()` with zero lost writes.
+        let shared_buf = Arc::new(SlotBitset::new(512));
+        let shared_dirty = Arc::new(DirtySlots::new(512));
+        let mut handles = Vec::new();
+        for tid in 0..6u32 {
+            let b = Arc::clone(&shared_buf);
+            let d = Arc::clone(&shared_dirty);
+            handles.push(std::thread::spawn(move || {
+                for round in 0..40u32 {
+                    let base = tid * 80;
+                    for off in 0..64u32 {
+                        let slot = base + off;
+                        b.insert(slot);
+                        d.insert(slot);
+                        if (slot + round) % 5 == 0 {
+                            b.remove(slot);
+                            d.insert(slot);
+                        }
+                    }
+                    // Also exercise overflow slot > 512.
+                    let extra = 600 + tid;
+                    b.insert(extra);
+                    d.insert(extra);
+                }
+            }));
+        }
+
+        let mut drained = BTreeSet::new();
+        for _ in 0..20 {
+            for s in shared_dirty.take_all() {
+                drained.insert(s);
+            }
+            std::thread::yield_now();
+        }
+        for h in handles {
+            h.join().expect("worker thread must not panic");
+        }
+        // Final drain after all writers complete must capture every remaining dirty slot.
+        for s in shared_dirty.take_all() {
+            drained.insert(s);
+        }
+        assert!(shared_dirty.take_all().is_empty(), "second consecutive drain must be empty");
+        assert!(!shared_dirty.contains(0));
+        assert!(!shared_dirty.contains(600));
+        shared_dirty.insert(7);
+        shared_dirty.insert(650);
+        assert!(shared_dirty.contains(7));
+        assert!(shared_dirty.contains(650));
+        let final_check = shared_dirty.take_all();
+        assert_eq!(final_check.len(), 2);
+        assert!(!shared_dirty.contains(7));
+        assert!(!shared_dirty.contains(650));
+
+        // Every slot written by all 6 threads must have been observed in `drained`.
+        for tid in 0..6u32 {
+            for off in 0..64u32 {
+                assert!(drained.contains(&(tid * 80 + off)), "missed dirty slot {}", tid * 80 + off);
+            }
+            assert!(drained.contains(&(600 + tid)), "missed overflow dirty slot {}", 600 + tid);
+        }
+        // Final SlotBitset len must exactly equal its enumerated count.
+        let active = shared_buf.collect_all();
+        assert_eq!(active.len(), shared_buf.len());
+        assert!(active.windows(2).all(|w| w[0] < w[1]), "collect_all must stay strictly sorted");
     }
 }

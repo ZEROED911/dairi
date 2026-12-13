@@ -1188,5 +1188,16 @@ export default {
   "No mods installed yet. Drop .dll or .asi files into the mods folder.": "尚未安装模组。请将 .dll 或 .asi 文件放入 mods 文件夹。",
   "Open mods folder": "打开 mods 文件夹",
   "Refresh": "刷新",
-  "{0} active · {1} disabled": "{0} 个启用 · {1} 个禁用"
+  "{0} active · {1} disabled": "{0} 个启用 · {1} 个禁用",
+  "Async Submit-Ahead (CPU Boost)": "异步提前提交（CPU 加速）",
+  "Offloads D3D12 queue submissions onto a dedicated thread to reduce CPU frame-time spikes. Default off; disable if you encounter stability issues.": "将 D3D12 队列提交卸载至独立线程以降低 CPU 帧时间波动。默认关闭；若遇稳定性问题请关闭。",
+  "Hero Backdrop": "主页背景图",
+  "Displays the signature DAIRI 16:9 widescreen hero backdrop behind the Play stage.": "在开始游戏界面背后显示 DAIRI 标志性 16:9 宽屏背景图。",
+  "Backdrop Opacity": "背景透明度",
+  "Adjusts hero backdrop visibility (35%–85%).": "调整主页背景图的可见度（35%–85%）。",
+  "Crash Doctor": "崩溃诊断",
+  "Exit code {0}": "退出代码 {0}",
+  "Copy Sanitized Bug Report": "复制脱敏错误报告",
+  "Sanitized report copied": "已复制脱敏报告",
+  "Dismiss": "关闭"
 } satisfies Record<string, string>

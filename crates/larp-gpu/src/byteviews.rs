@@ -109,16 +109,21 @@ pub(crate) fn supported(device: &ID3D12Device) -> bool {
 
 /// Minimum required byte alignment for `D3D12_BUFFER_SRV_BYTE_OFFSET::Offset`
 /// per Microsoft's `D3D12RevisedCreateViews` specification:
-/// - Power-of-two element sizes require full element alignment (up to 16 B).
-/// - Non-power-of-two formats/strides (e.g. `R32G32B32` = 12 B, stride = 24 B)
-///   require channel/power-of-two factor alignment `min(element & -element, 16)`
-///   (`12 -> 4`, `24 -> 8`, `6 -> 2`).
+/// - 8-byte elements (`R32G32_*`, `R16G16B16A16_*`, stride-8 structured) and
+///   12-byte elements (`R32G32B32_*`) accept 4-byte component/dword alignment
+///   when `ID3D12Device15::TryCreateShaderResourceView` validates the format
+///   (returning an error cleanly without removing the device if unsupported).
+/// - Other sizes require `min(element & -element, 16)` (`4 -> 4`, `16 -> 16`,
+///   `24 -> 8`, `6 -> 2`).
 pub(crate) const fn byte_offset_alignment(element: u64) -> u64 {
-    if element == 0 {
-        return 0;
+    match element {
+        0 => 0,
+        8 | 12 => 4,
+        _ => {
+            let lsb = element & element.wrapping_neg();
+            if lsb > 16 { 16 } else { lsb }
+        }
     }
-    let lsb = element & element.wrapping_neg();
-    if lsb > 16 { 16 } else { lsb }
 }
 
 /// Validates and clamps a byte-offset buffer SRV `(byte_offset, byte_size)`
@@ -235,27 +240,34 @@ mod tests {
     use super::{byte_offset_alignment, byte_offset_view_bounds};
 
     #[test]
-    fn byte_offset_alignment_and_bounds_support_unaligned_12_byte_typed_views() {
+    fn byte_offset_alignment_and_bounds_support_unaligned_8_and_12_byte_views() {
         assert_eq!(byte_offset_alignment(0), 0);
         assert_eq!(byte_offset_alignment(4), 4);
-        assert_eq!(byte_offset_alignment(8), 8);
+        assert_eq!(byte_offset_alignment(8), 4);
         assert_eq!(byte_offset_alignment(12), 4);
         assert_eq!(byte_offset_alignment(16), 16);
         assert_eq!(byte_offset_alignment(24), 8);
         assert_eq!(byte_offset_alignment(32), 16);
 
-        // Exact live-log case: offset=70688, element=12 (70688 % 12 == 8, 70688 % 4 == 0).
+        // Live-log case 1: offset=70688, element=12 (70688 % 12 == 8, 70688 % 4 == 0).
         let (off, size) = byte_offset_view_bounds(70688, 100, 12, 1 << 20).expect("4B-aligned 12B view must succeed");
         assert_eq!(off, 70688);
         assert_eq!(size, 1200);
         assert_eq!(size % 12, 0);
+
+        // Live-log case 2: offset=4476, element=8 (4476 % 8 == 4, 4476 % 4 == 0).
+        let (off8, size8) = byte_offset_view_bounds(4476, 100, 8, 1 << 20).expect("4B-aligned 8B view must succeed");
+        assert_eq!(off8, 4476);
+        assert_eq!(size8, 800);
+        assert_eq!(size8 % 8, 0);
 
         // Clamps count safely to remaining whole elements inside buffer width.
         let (off2, size2) = byte_offset_view_bounds(70688, 100, 12, 70688 + 30).unwrap();
         assert_eq!(off2, 70688);
         assert_eq!(size2, 24);
 
-        // Rejects misaligned 12B view (not 4B aligned) and misaligned 16B view.
+        // Rejects misaligned 8B/12B views (not 4B aligned) and misaligned 16B view.
+        assert_eq!(byte_offset_view_bounds(4478, 10, 8, 1 << 20), None);
         assert_eq!(byte_offset_view_bounds(70690, 10, 12, 1 << 20), None);
         assert_eq!(byte_offset_view_bounds(70692, 10, 16, 1 << 20), None);
         // Rejects OOB offset and zero element count.
