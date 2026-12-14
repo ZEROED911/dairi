@@ -109,18 +109,47 @@ struct Now<H> {
 
 /// The heaps copies are placed in, of `H` (a host heap; a stand-in in the
 /// tests).
+///
+/// A heap is made off the lock: making one is a call into the kernel of 1
+/// to 3 ms that also zeroes its 16 MiB, and every thread placing a copy
+/// waited on it. Its share of [`Counts::kept`] is counted before the lock
+/// is given back, so threads deciding meanwhile see it. Once the heap
+/// placed in now is half full, the next one is made ahead on a thread of
+/// its own ([`Slabs::ahead`]), so the thread that fills the heap finds the
+/// next one ready.
 struct Slabs<H> {
     counts: &'static Counts,
     now: Option<Now<H>>,
+    /// The next heap, made ahead, with its share of `kept`.
+    spare: Option<(H, Arc<Book>)>,
+    /// Whether the next heap is being made ahead (its share of `kept`
+    /// counted).
+    making: bool,
+}
+
+/// What [`Slabs::take`] found for a copy.
+enum Took<H> {
+    /// A place in a heap made already.
+    Placed(H, u64, Placed),
+    /// No heap holds it: make one off the lock (its share of `kept` is
+    /// counted) and give it to [`Slabs::made`], or say so to
+    /// [`Slabs::unmade`].
+    Make,
+    /// Commit the copy on its own.
+    Commit,
 }
 
 impl<H: Clone> Slabs<H> {
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+    const fn new(counts: &'static Counts) -> Self {
+        Self { counts, now: None, spare: None, making: false }
+    }
+
+    /// A place for a buffer of `size` bytes under the lock: what was found,
+    /// the heap let go (to drop once the lock is given back) and whether to
+    /// make the next heap ahead now.
+    fn take(&mut self, size: u64) -> (Took<H>, Option<Now<H>>, bool) {
         if size == 0 || size > LARGEST {
-            return None;
+            return (Took::Commit, None, false);
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
@@ -133,18 +162,29 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
-            return Some((n.heap.clone(), at, placed));
+            let took = Took::Placed(n.heap.clone(), at, placed);
+            return (took, None, self.ahead());
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
+        // The last heap is let go: the copies in it hold it.
+        let old = self.now.take();
+        if let Some((heap, book)) = self.spare.take() {
+            let took = self.start(heap, book, bytes);
+            return (took, old, self.ahead());
+        }
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
+            return (Took::Commit, old, false);
         }
-        let heap = make()?;
         counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
-        counts.live.fetch_add(bytes, Relaxed);
+        (Took::Make, old, false)
+    }
+
+    /// Places `bytes` at the start of `heap`, which becomes the one placed
+    /// in now.
+    fn start(&mut self, heap: H, book: Arc<Book>, bytes: u64) -> Took<H> {
+        let Some((at, end)) = fit(0, bytes) else {
+            return Took::Commit;
+        };
+        self.counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
             bytes,
@@ -154,7 +194,111 @@ impl<H: Clone> Slabs<H> {
             next: end,
             book,
         });
-        Some((heap, at, placed))
+        Took::Placed(heap, at, placed)
+    }
+
+    /// The heap made for [`Took::Make`]: the copy of `size` bytes is placed
+    /// at its start and it becomes the one placed in now. Returns the place
+    /// and the heap it replaces (made meanwhile by another thread; to drop
+    /// once the lock is given back).
+    fn made(&mut self, heap: H, size: u64) -> (Option<(H, u64, Placed)>, Option<Now<H>>) {
+        let book = Arc::new(Book { counts: self.counts });
+        let old = self.now.take();
+        match self.start(heap, book, size.next_multiple_of(ALIGN)) {
+            Took::Placed(h, at, p) => (Some((h, at, p)), old),
+            _ => (None, old),
+        }
+    }
+
+    /// No heap could be made for [`Took::Make`]: its share is given back.
+    fn unmade(&mut self) {
+        self.counts.kept.fetch_sub(HEAP, Relaxed);
+    }
+
+    /// Whether to make the next heap ahead: the one placed in now is half
+    /// full, none is made or being made, and the heaps kept may grow. Its
+    /// share of `kept` is counted here.
+    fn ahead(&mut self) -> bool {
+        let half = self.now.as_ref().is_some_and(|n| n.next >= HEAP / 2);
+        if !half || self.spare.is_some() || self.making {
+            return false;
+        }
+        let counts = self.counts;
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), 0) {
+            return false;
+        }
+        counts.kept.fetch_add(HEAP, Relaxed);
+        self.making = true;
+        true
+    }
+
+    /// The heap made ahead, or none if the host refused it.
+    fn ahead_made(&mut self, heap: Option<H>) {
+        self.making = false;
+        let book = Arc::new(Book { counts: self.counts });
+        match heap {
+            Some(heap) if self.spare.is_none() => self.spare = Some((heap, book)),
+            // Its share of `kept` goes with `book`.
+            _ => drop(book),
+        }
+    }
+}
+
+/// A fresh range for a buffer of `size` bytes in `slabs`' heaps, or None
+/// to commit it on its own. `make` makes a heap; `spawn` runs the making of
+/// the next heap ahead (on a thread of its own; in the tests, at once).
+fn place_in<H: Clone + Send + 'static>(
+    slabs: &'static Mutex<Slabs<H>>,
+    size: u64,
+    make: fn(bool) -> Option<H>,
+    shared: bool,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+) -> Option<(H, u64, Placed)> {
+    let (took, old, ahead) = lock_static(slabs).take(size);
+    drop(old);
+    if ahead {
+        spawn(Box::new(move || {
+            let heap = make(shared);
+            lock_static(slabs).ahead_made(heap);
+        }));
+    }
+    match took {
+        Took::Placed(heap, at, placed) => Some((heap, at, placed)),
+        Took::Commit => None,
+        Took::Make => match make(shared) {
+            Some(heap) => {
+                let (placed, old) = lock_static(slabs).made(heap, size);
+                drop(old);
+                placed
+            }
+            None => {
+                lock_static(slabs).unmade();
+                None
+            }
+        },
+    }
+}
+
+fn lock_static<H>(slabs: &'static Mutex<Slabs<H>>) -> std::sync::MutexGuard<'static, Slabs<H>> {
+    slabs.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs the making of a heap ahead on a thread of its own; at once if no
+/// thread can be had.
+fn spawn_ahead(job: Box<dyn FnOnce() + Send>) {
+    let job = std::sync::Arc::new(Mutex::new(Some(job)));
+    let theirs = job.clone();
+    let spawned = std::thread::Builder::new()
+        .name("dairi heap ahead".into())
+        .spawn(move || {
+            if let Some(job) = theirs.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                job();
+            }
+        });
+    if spawned.is_err()
+        && let Some(job) = job.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        job();
     }
 }
 
@@ -165,8 +309,8 @@ static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
-static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
+static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&COUNTS));
+static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&SHARED_COUNTS));
 
 fn copy_slab_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -189,7 +333,7 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !copy_slab_enabled() {
         return None;
     }
-    SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(false))
+    place_in(&SLABS, size, make, false, spawn_ahead)
 }
 
 /// Adapted from larpcity/larp#5400. Retain the heap on the resource
@@ -201,7 +345,7 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     let (heap, offset, placed) = if shared {
-        SHARED.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(true))?
+        place_in(&SHARED, size, make, true, spawn_ahead)?
     } else {
         place(size)?
     };
@@ -253,7 +397,7 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
     tracing::debug!(
         shared,
         live_mb = counts.live.load(Relaxed) >> 20,
-        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = counts.kept.load(Relaxed) >> 20,
         "host copies: a heap made for buffer copies"
     );
     Some(heap)
@@ -301,27 +445,128 @@ mod tests {
         assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
     }
 
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+    fn heap(_: bool) -> Option<u32> {
+        Some(MADE.fetch_add(1, Relaxed))
+    }
+
+    fn no_heap(_: bool) -> Option<u32> {
+        None
+    }
+
+    fn slabs(c: &'static Counts) -> &'static Mutex<Slabs<u32>> {
+        Box::leak(Box::new(Mutex::new(Slabs::new(c))))
+    }
+
+    /// Places with the heap ahead made at once.
+    fn place(s: &'static Mutex<Slabs<u32>>, size: u64, make: fn(bool) -> Option<u32>) -> Option<(u32, u64, Placed)> {
+        place_in(s, size, make, false, |job| job())
+    }
+
     #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            now: None,
-        };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
-        assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
+        let s = slabs(c);
+        let a = place(s, 1, heap).unwrap();
+        let b = place(s, ALIGN + 1, no_heap).unwrap();
+        assert_eq!((a.0, a.1, b.0, b.1), (a.0, 0, a.0, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert!(place(s, LARGEST + 1, no_heap).is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
         assert_eq!(c.kept.load(Relaxed), HEAP);
-        slabs.now = None;
+        lock_static(s).now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    /// Past half the heap the next is made ahead and counted; the copy that
+    /// does not fit goes in it with no heap made then.
+    #[test]
+    fn the_next_heap_is_made_ahead_and_taken_when_the_last_is_full() {
+        let c = counts();
+        let s = slabs(c);
+        let mut held = Vec::new();
+        held.push(place(s, LARGEST, heap).unwrap());
+        let first = held[0].0;
+        for _ in 1..HEAP / LARGEST {
+            // In the same heap; past its half, the next is made ahead.
+            let p = place(s, LARGEST, heap).unwrap();
+            assert_eq!(p.0, first);
+            held.push(p);
+        }
+        // Full, and the next heap made ahead.
+        assert!(lock_static(s).spare.is_some());
+        assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
+        // No heap may be made now: the one made ahead is taken.
+        let next = place(s, LARGEST, no_heap).unwrap();
+        assert_ne!(next.0, first);
+        assert_eq!(next.1, 0);
+        drop(held);
+        drop(next);
+        let mut g = lock_static(s);
+        g.now = None;
+        g.spare = None;
+        drop(g);
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+    }
+
+    /// A heap the host refuses gives its share back, made ahead or not.
+    #[test]
+    fn a_heap_refused_gives_its_share_back() {
+        let c = counts();
+        let s = slabs(c);
+        assert!(place(s, ALIGN, no_heap).is_none());
+        assert_eq!(c.kept.load(Relaxed), 0);
+        let mut g = lock_static(s);
+        g.now = Some(Now {
+            heap: 7,
+            next: HEAP / 2,
+            book: Arc::new(Book { counts: c }),
+        });
+        c.kept.fetch_add(HEAP, Relaxed);
+        assert!(g.ahead());
+        assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
+        g.ahead_made(None);
+        assert!(!g.making && g.spare.is_none());
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+    }
+
+    /// Threads placing at once all get distinct ranges, and the counts
+    /// come back to nothing.
+    #[test]
+    fn threads_placing_at_once_never_share_a_range() {
+        let c = counts();
+        let s = slabs(c);
+        let all: Vec<Vec<(u32, u64, Placed)>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(move || (0..400).filter_map(|_| place_in(s, ALIGN, heap, false, spawn_ahead)).collect()))
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let mut ranges: Vec<(u32, u64)> = all.iter().flatten().map(|p| (p.0, p.1)).collect();
+        let n = ranges.len();
+        assert!(n > 0);
+        ranges.sort_unstable();
+        ranges.dedup();
+        assert_eq!(ranges.len(), n, "a range placed twice");
+        drop(all);
+        // Wait for a heap made ahead on its thread to land.
+        for _ in 0..1000 {
+            if !lock_static(s).making {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let mut g = lock_static(s);
+        g.now = None;
+        g.spare = None;
+        drop(g);
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
@@ -331,16 +576,13 @@ mod tests {
     /// and the bytes of copies alive and of heaps kept at the end.
     fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            now: None,
-        };
+        let s = slabs(c);
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
+            match place(s, ALIGN, heap) {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
