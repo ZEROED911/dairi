@@ -547,13 +547,21 @@ struct ReadyMode {
     /// SeqCst fences where a worker parks and a push wakes it (in place of
     /// SeqCst on every count change).
     shards8: bool,
+    /// `DAIRI_EXP_THIN_FAST_PROMOTE=1`: a blocking submission's promotion
+    /// ([`ReadyQueues::promote_batch`]) takes no shard lock when every
+    /// recording it waits for is already done, and passes empty shards by
+    /// their atomic length before taking their mutex.
+    fast_promote: bool,
 }
 
 impl ReadyMode {
-    const DEFAULT: ReadyMode = ReadyMode { shards8: false };
+    const DEFAULT: ReadyMode = ReadyMode { shards8: false, fast_promote: false };
 
     fn from_env() -> ReadyMode {
-        let mode = ReadyMode { shards8: crate::exp_flag("THIN_SHARDS8") };
+        let mode = ReadyMode {
+            shards8: crate::exp_flag("THIN_SHARDS8"),
+            fast_promote: crate::exp_flag("THIN_FAST_PROMOTE"),
+        };
         if mode != ReadyMode::DEFAULT {
             tracing::info!(?mode, shards = mode.shards(), "thin lists: ready queue experiments on");
         }
@@ -565,7 +573,7 @@ impl ReadyMode {
     }
 
     fn track_len(self) -> bool {
-        self.shards8
+        self.shards8 || self.fast_promote
     }
 }
 
@@ -725,7 +733,16 @@ impl ReadyQueues {
         if self.queued_count.load(Acquire) == 0 {
             return;
         }
+        // Nothing of the batch left to find: no shard's lock.
+        if mode.fast_promote && pending.iter().all(|r| r.done()) {
+            return;
+        }
         for shard in &self.shards[..mode.shards()] {
+            // An empty shard, without its lock. Promotion only moves a
+            // recording ahead; one pushed after this read is still drained.
+            if mode.fast_promote && shard.len.load(Acquire) == 0 {
+                continue;
+            }
             let mut q = held(&shard.q);
             if q.is_empty() {
                 continue;
@@ -2742,17 +2759,61 @@ mod upload_tests {
 
     #[test]
     fn eight_shard_experiment_keeps_urgent_first_and_requeues_remaining_chunks() {
-        stealing_round(super::ReadyMode { shards8: true });
+        stealing_round(super::ReadyMode { shards8: true, fast_promote: false });
+    }
+
+    #[test]
+    fn fast_promote_experiment_keeps_urgent_first_and_requeues_remaining_chunks() {
+        stealing_round(super::ReadyMode { shards8: false, fast_promote: true });
+        stealing_round(super::ReadyMode { shards8: true, fast_promote: true });
+    }
+
+    #[test]
+    fn fast_promote_takes_no_shard_lock_when_the_batch_is_done() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        for mode in [super::ReadyMode::DEFAULT, super::ReadyMode { shards8: false, fast_promote: true }] {
+            let queues = super::ReadyQueues::new();
+            queues.mode.set(mode).expect("a fresh queue's mode");
+            let queued = Arc::new(super::Recording::new(0));
+            let finished = Arc::new(super::Recording::new(0));
+            finished.done.store(true, Ordering::Release);
+            queues.push(Arc::clone(&queued));
+            // Every recording the batch waits for is done.
+            // The shard the push used (the first): any lock of it here would never return.
+            let held_shard = super::held(&queues.shards[0].q);
+            let mut scratch = Vec::new();
+            if mode.fast_promote {
+                // Returns with a shard's lock held elsewhere: it took none.
+                queues.promote_batch(&[Arc::clone(&finished)], &mut scratch);
+                assert!(scratch.is_empty());
+            }
+            drop(held_shard);
+            queues.promote_batch(&[Arc::clone(&finished)], &mut scratch);
+            assert!(scratch.is_empty());
+            assert!(super::held(&queues.urgent).is_empty());
+            // One not done is still promoted ahead, past the empty shards.
+            queues.promote_batch(&[Arc::clone(&queued)], &mut scratch);
+            assert_eq!(scratch.len(), 1);
+            assert!(Arc::ptr_eq(&super::held(&queues.urgent)[0], &queued));
+            if mode.track_len() {
+                assert!(queues.shards.iter().all(|s| s.len.load(Ordering::Acquire) == 0));
+            }
+            assert!(Arc::ptr_eq(&queues.pop_or_steal(0).expect("the promoted one"), &queued));
+            assert_eq!(queues.backlog(), 0);
+        }
     }
 
     #[test]
     fn ready_modes_default_to_four_shards_and_eight_only_by_experiment() {
         let default = super::ReadyMode::DEFAULT;
         assert_eq!((default.shards(), default.track_len()), (4, false));
-        let eight = super::ReadyMode { shards8: true };
+        let eight = super::ReadyMode { shards8: true, fast_promote: false };
         assert_eq!((eight.shards(), eight.track_len()), (8, true));
+        let fast = super::ReadyMode { shards8: false, fast_promote: true };
+        assert_eq!((fast.shards(), fast.track_len()), (4, true));
         // Unset (as in this test run): the default.
-        if std::env::var_os("DAIRI_EXP_THIN_SHARDS8").is_none() {
+        if std::env::var_os("DAIRI_EXP_THIN_SHARDS8").is_none() && std::env::var_os("DAIRI_EXP_THIN_FAST_PROMOTE").is_none() {
             assert_eq!(super::ReadyMode::from_env(), default);
         }
     }
@@ -2801,7 +2862,8 @@ mod upload_tests {
     #[test]
     fn parked_workers_never_miss_a_push_in_either_mode() {
         producers_and_parked_workers(super::ReadyMode::DEFAULT);
-        producers_and_parked_workers(super::ReadyMode { shards8: true });
+        producers_and_parked_workers(super::ReadyMode { shards8: true, fast_promote: false });
+        producers_and_parked_workers(super::ReadyMode { shards8: true, fast_promote: true });
     }
 
     fn stealing_round(mode: super::ReadyMode) {
