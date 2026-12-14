@@ -1849,6 +1849,9 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("mips_inline", crate::mips::inline_total()),
         ("dstorage_waits", DSTORAGE_WAITS[0].load(Ordering::Relaxed)),
         ("dstorage_wait_ms", DSTORAGE_WAITS[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
+        ("gpu_detiles", crate::detile_gpu::totals()[0]),
+        ("cpu_detiles", crate::detile_gpu::totals()[1]),
+        ("detile_no_scratch", crate::detile_gpu::totals()[2]),
     ]
 }
 
@@ -18149,7 +18152,10 @@ mod mips_retire_batch_tests {
     #[test]
     fn session_summary_names_every_streaming_counter_in_order() {
         let names: Vec<&str> = super::streaming_counters().iter().map(|(name, _)| *name).collect();
-        assert_eq!(names, ["mips_paced", "mips_inline", "dstorage_waits", "dstorage_wait_ms"]);
+        assert_eq!(
+            names,
+            ["mips_paced", "mips_inline", "dstorage_waits", "dstorage_wait_ms", "gpu_detiles", "cpu_detiles", "detile_no_scratch"]
+        );
         let s = super::SessionStats::new();
         let line = s.line(0, &super::streaming_counters(), &[]);
         for name in names {

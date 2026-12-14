@@ -1893,10 +1893,12 @@ fn detile(
             crate::detile_gpu::prepare(layout, level - shift, source, f, n)
         })();
         if let Some(prepared) = source {
+            crate::detile_gpu::count(crate::detile_gpu::GPU);
             d.done.push((level, slice));
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
         } else {
+            crate::detile_gpu::count(crate::detile_gpu::CPU);
             cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
         }
     }

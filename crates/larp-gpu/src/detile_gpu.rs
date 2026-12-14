@@ -55,7 +55,62 @@ struct Scratch<T> {
 // burst. Driver work there can block command recording for hundreds of ms.
 // Keep a small reusable pool. Overflow is detiled on the requesting CPU
 // worker, which already has the complete source data.
-const SCRATCH_ARENAS: usize = 2;
+//
+// Two 8 MiB arenas were too few for a driving burst: the overflow went to
+// CPU detiling of road and vehicle levels on the streaming workers. The
+// bound now follows the card's memory ([`scratch_arenas`]): 32-64 MiB of
+// scratch, made only as bursts need it and reused after.
+const SCRATCH_ARENAS_LEAST: usize = 4;
+
+/// The scratch arenas allowed with a card memory budget of `budget` bytes:
+/// 4 under 11 GiB (8-10 GB cards), 6 under 14 GiB (12 GB), 8 from there
+/// (16 GB and more). With no budget known yet, the least.
+fn scratch_arenas(budget: Option<u64>) -> usize {
+    const GIB: u64 = 1 << 30;
+    match budget {
+        Some(b) if b >= 14 * GIB => 8,
+        Some(b) if b >= 11 * GIB => 6,
+        _ => SCRATCH_ARENAS_LEAST,
+    }
+}
+
+/// [`scratch_arenas`] for this card, settled at the first look that knows
+/// its budget.
+fn scratch_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    if let Some(most) = MOST.get() {
+        return *most;
+    }
+    match crate::cardmem::figures() {
+        Some(f) => *MOST.get_or_init(|| {
+            let most = scratch_arenas(Some(f.budget));
+            tracing::info!(arenas = most, mib_each = SCRATCH_BYTES >> 20, "GPU mip detile: scratch arenas at most");
+            most
+        }),
+        None => SCRATCH_ARENAS_LEAST,
+    }
+}
+
+/// Pieces detiled by compute and on the CPU, and why a piece eligible by
+/// its caller went to the CPU: [`DETILES`] indexes.
+pub(crate) const GPU: usize = 0;
+pub(crate) const CPU: usize = 1;
+const DECLINED_OFF: usize = 2;
+const DECLINED_LAYOUT: usize = 3;
+const DECLINED_SCRATCH: usize = 4;
+const DECLINED_UPLOAD: usize = 5;
+static DETILES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A streamed piece went to compute ([`GPU`]) or the CPU ([`CPU`]).
+pub(crate) fn count(which: usize) {
+    DETILES[which].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Pieces detiled by compute and by the CPU since the start, and the
+/// `prepare` declines for want of scratch (the session summary).
+pub(crate) fn totals() -> [u64; 3] {
+    [GPU, CPU, DECLINED_SCRATCH].map(|i| DETILES[i].load(Ordering::Relaxed))
+}
 
 struct ScratchPool<T> {
     arenas: Vec<Arc<Scratch<T>>>,
@@ -77,12 +132,13 @@ fn output_buffer(
     bytes: u64,
     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, u64, Arc<Scratch<ID3D12Resource>>)> {
-    output_buffer_in(&SCRATCH, bytes, make)
+    output_buffer_in(&SCRATCH, bytes, scratch_most(), make)
 }
 
 fn output_buffer_in<T: Clone>(
     scratch: &Mutex<ScratchPool<T>>,
     bytes: u64,
+    most: usize,
     make: impl FnOnce(u64) -> Option<T>,
 ) -> Option<(T, u64, Arc<Scratch<T>>)> {
     let len = bytes.checked_next_multiple_of(512)?;
@@ -103,7 +159,7 @@ fn output_buffer_in<T: Clone>(
             return Some((arena.buffer.clone(), at, arena.clone()));
         }
     }
-    if pool.creating || pool.arenas.len() >= SCRATCH_ARENAS {
+    if pool.creating || pool.arenas.len() >= most {
         return None;
     }
     pool.creating = true;
@@ -194,14 +250,26 @@ pub(crate) fn prepare(
     mut footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     output_bytes: u64,
 ) -> Option<Prepared> {
-    if !enabled() || !supports(layout, mip) || pass().is_none() || source.len() > u32::MAX as usize {
-        return None;
+    let declined = |why: usize| {
+        DETILES[why].fetch_add(1, Ordering::Relaxed);
+        None
+    };
+    if !enabled() || pass().is_none() {
+        return declined(DECLINED_OFF);
+    }
+    if !supports(layout, mip) || source.len() > u32::MAX as usize {
+        return declined(DECLINED_LAYOUT);
     }
     let host = crate::host::host()?;
     let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
-    let (output, output_at, scratch) =
-        output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size))?;
-    let (raw, raw_at, data) = crate::texevents::upload_memory(source.len() as u64)?;
+    let Some((output, output_at, scratch)) =
+        output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size))
+    else {
+        return declined(DECLINED_SCRATCH);
+    };
+    let Some((raw, raw_at, data)) = crate::texevents::upload_memory(source.len() as u64) else {
+        return declined(DECLINED_UPLOAD);
+    };
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };
     footprint.Offset = output_at;
@@ -319,7 +387,7 @@ mod tests {
     fn scratch_pool_bounds_bursts_and_reuses_only_retired_space() {
         let pool = Mutex::new(ScratchPool::new());
         let make = |size| pool.try_lock().ok().map(|_| size);
-        let reserve = |size| output_buffer_in(&pool, size, make);
+        let reserve = |size| output_buffer_in(&pool, size, 2, make);
         let first = reserve(1).unwrap();
         let rest = reserve(SCRATCH_BYTES - 512).unwrap();
         assert_eq!(rest.1, 512);
@@ -329,7 +397,7 @@ mod tests {
         drop(first);
         assert!(reserve(512).is_none());
         drop(rest);
-        let reused = output_buffer_in(&pool, 512, |_| panic!("should reuse")).unwrap();
+        let reused = output_buffer_in(&pool, 512, 2, |_| panic!("should reuse")).unwrap();
         assert_eq!(reused.1, 0);
         assert!(!Arc::ptr_eq(&second.2, &reused.2));
         assert!(reserve(SCRATCH_BYTES + 1).is_none());
@@ -337,13 +405,32 @@ mod tests {
     }
 
     #[test]
+    fn scratch_arenas_follow_the_card_and_a_burst_uses_them_all() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(scratch_arenas(None), 4);
+        assert_eq!(scratch_arenas(Some(7 * GIB)), 4);
+        assert_eq!(scratch_arenas(Some(10 * GIB)), 4);
+        assert_eq!(scratch_arenas(Some(11 * GIB)), 6);
+        // The field's 16 GB card: a 15,284 MB budget.
+        assert_eq!(scratch_arenas(Some(15284 << 20)), 8);
+        assert_eq!(scratch_arenas(Some(24 * GIB)), 8);
+        // A burst of eight full arenas held at once: all made with a bound
+        // of 8, where a bound of 2 sent six of them to the CPU.
+        for (most, made) in [(2usize, 2usize), (4, 4), (8, 8)] {
+            let pool = Mutex::new(ScratchPool::new());
+            let held: Vec<_> = (0..8).filter_map(|_| output_buffer_in(&pool, SCRATCH_BYTES, most, Some)).collect();
+            assert_eq!(held.len(), made, "bound {most}");
+        }
+    }
+
+    #[test]
     fn scratch_allocation_is_unlocked_and_failure_allows_retry() {
         let pool = Mutex::new(ScratchPool::<u64>::new());
-        assert!(output_buffer_in(&pool, 512, |_| {
-            assert!(output_buffer_in(&pool, 512, |_| panic!("concurrent allocation")).is_none());
+        assert!(output_buffer_in(&pool, 512, 2, |_| {
+            assert!(output_buffer_in(&pool, 512, 2, |_| panic!("concurrent allocation")).is_none());
             None
         }).is_none());
-        assert!(output_buffer_in(&pool, 512, Some).is_some());
+        assert!(output_buffer_in(&pool, 512, 2, Some).is_some());
     }
 
     fn layout(
