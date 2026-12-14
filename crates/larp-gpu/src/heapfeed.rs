@@ -2197,13 +2197,36 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// `crate::queue::Written`): what of it lies in the fed heap goes up to the
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
+///
+/// Cut to the heap and announced in pieces of at most [`LAYER_PIECE`]: since
+/// v1.5.0 a file or storage read into the heap and a title copy carried out
+/// in memory come here too (`crate::watch`'s `write_told`), megabytes at a
+/// time. A large piece's bytes go into write-combined upload memory with its
+/// writer counted in the queue's generation, and each submission waits for
+/// those writers ([`writers_done`]); one long copy held every submission
+/// behind it, past the 250 us after which that wait sleeps a millisecond at
+/// a time. Pieces keep each writer short. The bytes are final when told, and
+/// every piece is queued before this returns, so a submission after it still
+/// takes them all.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
     #[cfg(test)]
     LAYER_TOLD.with(|t| t.borrow_mut().push((at, len)));
     let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if end != 0 && at < end && at.saturating_add(len) > start {
-        written(at, len, Event::Layer);
+        for (a, b) in layer_pieces(at.max(start), at.saturating_add(len).min(end)) {
+            written(a, b - a, Event::Layer);
+        }
     }
+}
+
+/// The most of a layer write one writer takes at once ([`layer_wrote`]):
+/// some tens of microseconds into write-combined memory, inside the
+/// submission wait's first spin.
+const LAYER_PIECE: usize = 256 << 10;
+
+/// `[from, to)` in consecutive pieces of at most [`LAYER_PIECE`].
+fn layer_pieces(from: usize, to: usize) -> impl Iterator<Item = (usize, usize)> {
+    (from..to).step_by(LAYER_PIECE).map(move |a| (a, a.saturating_add(LAYER_PIECE).min(to)))
 }
 
 // Tests: every range `layer_wrote` was told on this thread.
@@ -3808,6 +3831,34 @@ mod coalesce_tests {
             gpu[b.start as usize..b.end as usize].copy_from_slice(&out);
         }
         assert_eq!(gpu, expected);
+    }
+}
+
+#[cfg(test)]
+mod layer_piece_tests {
+    use super::{LAYER_PIECE, layer_pieces};
+
+    #[test]
+    fn large_layer_writes_go_up_in_short_pieces_covering_every_byte_once() {
+        // A 4 MiB + 5 storage read into the heap: 17 pieces, in order, no gap.
+        let (from, to) = (0x7000_0010usize, 0x7000_0010 + (4 << 20) + 5);
+        let pieces: Vec<_> = layer_pieces(from, to).collect();
+        assert_eq!(pieces.len(), 17);
+        assert_eq!(pieces[0].0, from);
+        assert_eq!(pieces[16], (from + 16 * LAYER_PIECE, to));
+        for w in pieces.windows(2) {
+            assert_eq!(w[0].1, w[1].0);
+        }
+        assert!(pieces.iter().all(|&(a, b)| a < b && b - a <= LAYER_PIECE));
+        // Small writes stay one announcement, as before.
+        assert_eq!(layer_pieces(0x100, 0x180).collect::<Vec<_>>(), [(0x100, 0x180)]);
+        assert_eq!(layer_pieces(0, LAYER_PIECE).collect::<Vec<_>>(), [(0, LAYER_PIECE)]);
+        // Nothing for an empty or reversed range.
+        assert_eq!(layer_pieces(0x100, 0x100).count(), 0);
+        assert_eq!(layer_pieces(0x200, 0x100).count(), 0);
+        // Near the top of the address space, never an overflow.
+        let top = usize::MAX - 10;
+        assert_eq!(layer_pieces(top, usize::MAX).collect::<Vec<_>>(), [(top, usize::MAX)]);
     }
 }
 
