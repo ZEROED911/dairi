@@ -290,6 +290,10 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
 /// before each launch so a value from an earlier run cannot leak into this one.
 /// Any other variable is a user's diagnostic or tuning override and passes through.
 fn is_managed_larp_env(upper_name: &str) -> bool {
+    // `DAIRI_EXP_*` A/B experiments belong to the user: never cleared or set.
+    if upper_name.starts_with(EXP_PREFIX) {
+        return false;
+    }
     let canonical = upper_name
         .strip_prefix("DAIRI_")
         .map(|suffix| format!("LARP_{suffix}"));
@@ -300,6 +304,38 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .iter()
             .filter_map(|def| def.env)
             .any(|key| key.eq_ignore_ascii_case(check))
+}
+
+/// The prefix of the `DAIRI_EXP_*` A/B experiment switches.
+const EXP_PREFIX: &str = "DAIRI_EXP_";
+
+/// The `DAIRI_EXP_*` overrides dairi.exe starts with, as sorted `KEY=value`:
+/// the launcher's own environment (`parent`) as the command changes it
+/// (`set`: a value set, e.g. from Custom Env, or `None` for a key removed).
+/// Keys are matched without regard to case, as Windows does.
+fn active_exp_overrides<'a>(
+    parent: impl IntoIterator<Item = (String, String)>,
+    set: impl IntoIterator<Item = (&'a std::ffi::OsStr, Option<&'a std::ffi::OsStr>)>,
+) -> Vec<String> {
+    let mut env: std::collections::BTreeMap<String, (String, String)> = parent
+        .into_iter()
+        .map(|(key, value)| (key.to_ascii_uppercase(), (key, value)))
+        .collect();
+    for (key, value) in set {
+        let key = key.to_string_lossy().into_owned();
+        match value {
+            Some(value) => {
+                env.insert(key.to_ascii_uppercase(), (key, value.to_string_lossy().into_owned()));
+            }
+            None => {
+                env.remove(&key.to_ascii_uppercase());
+            }
+        }
+    }
+    env.into_iter()
+        .filter(|(upper, _)| upper.starts_with(EXP_PREFIX))
+        .map(|(_, (key, value))| format!("{key}={value}"))
+        .collect()
 }
 
 /// Parses newline-separated `KEY=VALUE` custom environment overrides (#1026).
@@ -762,6 +798,10 @@ impl Runner {
         if safe_mode && kind == Kind::Play {
             apply_safe_mode_overrides(&mut first);
         }
+        let exp_overrides = active_exp_overrides(
+            std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())),
+            first.get_envs(),
+        );
         if kind == Kind::Play && !safe_mode {
             settings::save(&config.paths.data_dir, &changes)?;
         }
@@ -805,6 +845,9 @@ impl Runner {
                 output.note(
                     "Safe Mode active: DAIRI_NO_MODS=1, DAIRI_SUBMIT_AHEAD=0 (your mods folder and saved settings are untouched).",
                 );
+            }
+            if !exp_overrides.is_empty() {
+                output.note(format!("Experiment overrides active: {}", exp_overrides.join(" ")));
             }
             let result = runner.run(first, &config, &root, &mut output);
             if kind == Kind::Play && config.launch.auto_minimize {
@@ -1997,6 +2040,59 @@ mod tests {
         assert!(is_managed_larp_env("DAIRI_RESOLUTION"));
         assert!(is_managed_larp_env("DAIRI_KEEP_MESH_PIPELINES"));
         assert!(is_managed_larp_env("LARP_CACHE_DIR"));
+    }
+
+    #[test]
+    fn dairi_exp_overrides_pass_through_untouched_and_are_listed() {
+        use std::ffi::OsStr;
+        // Never cleared from the launcher's environment, never set by it.
+        for key in ["DAIRI_EXP_THIN_SHARDS8", "DAIRI_EXP_DSTORAGE_SLOTS", "DAIRI_EXP_SENDPREP_CPU_BOUND"] {
+            assert!(!is_managed_larp_env(key), "{key} would be cleared");
+        }
+        // Custom Env keeps them as typed.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("dairi.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.custom_env = "DAIRI_EXP_DSTORAGE_SLOTS=8\nDAIRI_EXP_THIN_FAST_PROMOTE=1\n".into();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+        assert_eq!(env[OsStr::new("DAIRI_EXP_DSTORAGE_SLOTS")], Some(OsStr::new("8")));
+        assert_eq!(env[OsStr::new("DAIRI_EXP_THIN_FAST_PROMOTE")], Some(OsStr::new("1")));
+        assert!(child.get_envs().all(|(key, value)| {
+            !key.to_string_lossy().to_ascii_uppercase().starts_with(EXP_PREFIX) || value.is_some()
+        }), "a DAIRI_EXP_* key was removed");
+
+        // What dairi.exe starts with: the parent's, overridden by Custom Env.
+        let parent = [
+            ("DAIRI_EXP_THIN_SHARDS8".to_owned(), "1".to_owned()),
+            ("dairi_exp_dstorage_slots".to_owned(), "4".to_owned()),
+            ("DAIRI_EXP_GONE".to_owned(), "1".to_owned()),
+            ("DAIRI_TRAINER".to_owned(), "1".to_owned()),
+            ("PATH".to_owned(), "x".to_owned()),
+        ];
+        let set = [
+            (OsStr::new("DAIRI_EXP_DSTORAGE_SLOTS"), Some(OsStr::new("8"))),
+            (OsStr::new("DAIRI_EXP_GONE"), None),
+            (OsStr::new("LARP_LOG"), Some(OsStr::new("info"))),
+        ];
+        assert_eq!(
+            active_exp_overrides(parent, set),
+            ["DAIRI_EXP_DSTORAGE_SLOTS=8", "DAIRI_EXP_THIN_SHARDS8=1"]
+        );
+        assert!(active_exp_overrides(Vec::new(), child.get_envs()).len() == 2);
+        assert!(active_exp_overrides([("PATH".to_owned(), "x".to_owned())], []).is_empty());
     }
 
     #[test]
