@@ -129,6 +129,13 @@ fn put(place: Place, panel: Panel) {
     mark_shown(place);
 }
 
+/// Whether the settings menu (F10, the middle panel) shows. Frame
+/// generation steps aside while it does (`crate::dlssfg::steps_aside`,
+/// `crate::xefg::tag`); the F9 panel and the top panel do not count.
+pub(crate) fn menu_shown() -> bool {
+    SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
+}
+
 fn mark_shown(place: Place) {
     let slot = &SLOTS[place as usize];
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1017,6 +1024,26 @@ mod copy {
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         Some(buffer.clone())
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::{Place, mark_shown, menu_shown, take_away};
+
+    #[test]
+    fn only_the_f10_menu_counts_as_the_menu_shown() {
+        take_away(Place::Middle);
+        assert!(!menu_shown());
+        // The F9 panel alone: frame generation goes on.
+        mark_shown(Place::Corner);
+        assert!(!menu_shown());
+        mark_shown(Place::Middle);
+        assert!(menu_shown());
+        // Closing the menu with F9 still up: frame generation resumes.
+        take_away(Place::Middle);
+        assert!(!menu_shown());
+        take_away(Place::Corner);
     }
 }
 

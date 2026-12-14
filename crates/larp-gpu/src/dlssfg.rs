@@ -1524,6 +1524,7 @@ pub(crate) fn present(
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
     }
+    let plain = steps_aside(plain, menu_changes(crate::overlay::menu_shown()));
     let target = wanted();
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
@@ -1788,6 +1789,36 @@ const HITCH_RESET_MS: f64 = 90.0;
 /// a hitch DLSS-G must not generate across.
 fn hitch_resets_history(before: Option<Instant>, now: Instant) -> bool {
     before.is_some_and(|before| now.saturating_duration_since(before).as_secs_f64() * 1e3 > HITCH_RESET_MS)
+}
+
+/// Whether frame generation steps aside for this present (the title's frame
+/// is presented as it is): it is read back at once (`read_now`), or the F10
+/// settings menu shows. Generation runs on the title's pictures only, never
+/// over the menu, whose size and selection change in the middle of the
+/// screen; stepping aside drops the frame before, so the first frame after
+/// the menu resets history ([`history_reset`]).
+pub(crate) fn steps_aside(read_now: bool, menu_shown: bool) -> bool {
+    read_now || menu_shown
+}
+
+/// Whether a frame given to DLSS-G resets its history: the title says so, or
+/// there is no frame before it (frame generation stepped aside for the
+/// menu, a hitch, focus).
+fn history_reset(title_reset: bool, earlier_known: bool) -> bool {
+    title_reset || !earlier_known
+}
+
+/// `menu_shown`, saying when the menu starts or stops pausing generation.
+fn menu_changes(menu_shown: bool) -> bool {
+    static PAUSED: AtomicBool = AtomicBool::new(false);
+    if PAUSED.swap(menu_shown, Relaxed) != menu_shown && generated_each() != 0 {
+        if menu_shown {
+            tracing::info!("frame generation: paused while the F10 settings menu shows");
+        } else {
+            tracing::info!("frame generation: resumes after the F10 settings menu (history reset)");
+        }
+    }
+    menu_shown
 }
 
 #[inline]
@@ -2131,7 +2162,8 @@ fn streamline_frame(
         false
     };
     if plain {
-        return off(&mut earlier, &STEPPED_ASIDE, "plain");
+        let reason = if crate::overlay::menu_shown() { "f10_menu" } else { "plain" };
+        return off(&mut earlier, &STEPPED_ASIDE, reason);
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
@@ -2171,7 +2203,7 @@ fn streamline_frame(
             tracing::debug!(gap_ms = format_args!("{gap_ms:.1}"), resets = n, "DLSS frame generation: reset after a hitch");
         }
     }
-    let reset = inputs.reset || earlier.is_none();
+    let reset = history_reset(inputs.reset, earlier.is_some());
     let before = earlier.unwrap_or(view);
     let [right, up, forward, position] = view.axes();
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
@@ -2632,6 +2664,22 @@ mod tests {
             UiPrepMode::CompositeClearSdr
         );
         assert_eq!(select_ui_prep_mode(&[(3840, 2160, 28, true)], [1920, 1080], true, true, None), UiPrepMode::CompositeHdrPq);
+    }
+
+    #[test]
+    fn frame_generation_steps_aside_for_the_f10_menu_and_resumes_with_a_reset() {
+        use super::{history_reset, steps_aside};
+        // Gameplay: generated, the menu closed and the frame not read back.
+        assert!(!steps_aside(false, false));
+        // The F10 menu, or a frame read back at once: presented as it is.
+        assert!(steps_aside(false, true));
+        assert!(steps_aside(true, false));
+        assert!(steps_aside(true, true));
+        // Stepping aside drops the frame before: the first frame after the
+        // menu resets history, the next ones do not.
+        assert!(history_reset(false, false));
+        assert!(!history_reset(false, true));
+        assert!(history_reset(true, true));
     }
 
     #[test]

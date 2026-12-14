@@ -527,6 +527,15 @@ pub(crate) fn tag(
     let id = r.id;
     ensure_frame_started(api, r);
     r.tagged = false;
+    if crate::overlay::menu_shown() {
+        // The F10 menu: generation never runs over it. The frame's inputs
+        // go unused; enabled again after it, the first frame resets history
+        // (`reset_history` while it was off).
+        drop(crate::dlssfg::take_for_xefg());
+        r.meter.untagged += 1;
+        set_enabled(api, r, false);
+        return None;
+    }
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
