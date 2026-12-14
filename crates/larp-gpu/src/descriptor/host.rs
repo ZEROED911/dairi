@@ -316,6 +316,48 @@ impl DirtySlots {
     }
 }
 
+/// No slot: [`PASS_LOOKING`] outside a look.
+const NOT_LOOKING: (usize, u32) = (0, u32::MAX);
+
+thread_local! {
+    /// The heap and slot this thread's heap pass is looking at
+    /// ([`pass_look`]), as (heap address, slot); [`NOT_LOOKING`] outside.
+    static PASS_LOOKING: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new(NOT_LOOKING) };
+}
+
+/// Whether this thread's heap pass is looking at slot `index` of `heap`.
+fn pass_looking(heap: &HostHeap, index: u32) -> bool {
+    looking_at((std::ptr::from_ref(heap) as usize, index))
+}
+
+fn looking_at(slot: (usize, u32)) -> bool {
+    PASS_LOOKING.with(std::cell::Cell::get) == slot
+}
+
+/// Runs `look`, the heap pass's look at buffer slot `index` of `heap`
+/// (`crate::draw`): a making of that slot inside it does not name the slot
+/// for the next pass ([`HostHeap::buffer_changes`]). The pass looks at a
+/// slot the title wrote by making its view, and that making named the slot
+/// again: every slot written was looked at twice, the second time to find
+/// what the first look had just recorded. What the pass records comes from
+/// the view the look made, so the name added nothing. A write of the
+/// title's on another thread, a making of any other slot, or a making
+/// outside a look names a slot as before.
+pub(crate) fn pass_look<R>(heap: &HostHeap, index: u32, look: impl FnOnce() -> R) -> R {
+    look_at((std::ptr::from_ref(heap) as usize, index), look)
+}
+
+fn look_at<R>(slot: (usize, u32), look: impl FnOnce() -> R) -> R {
+    struct Restore((usize, u32));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PASS_LOOKING.with(|l| l.set(self.0));
+        }
+    }
+    let _restore = Restore(PASS_LOOKING.with(|l| l.replace(slot)));
+    look()
+}
+
 /// The key in `made` of a slot that shows a view made from its record while
 /// that record names another texture now ([`HostHeap::make_from`]): a key
 /// no record has (generation 0, which no record of a table entry carries
@@ -1753,7 +1795,7 @@ impl HostHeap {
         if let Some(mirror) = &self.mirror {
             mirror.set_buffer(index, stride.is_some());
         }
-        if was {
+        if was && !pass_looking(self, index) {
             self.changed.insert(index);
         }
     }
@@ -4629,6 +4671,23 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_look_quiets_only_its_own_slot_and_ends_with_it() {
+        assert!(!looking_at((1, 5)));
+        look_at((1, 5), || {
+            assert!(looking_at((1, 5)));
+            assert!(!looking_at((1, 6)), "another slot of the heap");
+            assert!(!looking_at((2, 5)), "the same slot of another heap");
+            look_at((1, 6), || assert!(looking_at((1, 6)) && !looking_at((1, 5))));
+            assert!(looking_at((1, 5)), "restored after a look inside");
+        });
+        assert!(!looking_at((1, 5)));
+        let other = std::thread::spawn(|| looking_at((1, 5)));
+        look_at((1, 5), || assert!(!other.join().unwrap(), "another thread's makings name the slot"));
+        assert!(std::panic::catch_unwind(|| look_at((3, 3), || panic!("a look that panics"))).is_err());
+        assert!(!looking_at((3, 3)), "restored after a panic");
+    }
 
     #[test]
     fn one_texture_description_checks_format_mips_and_slices() {
