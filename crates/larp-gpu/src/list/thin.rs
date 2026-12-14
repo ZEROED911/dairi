@@ -1286,16 +1286,26 @@ fn threads() -> usize {
     crate::thread_budget().translate_workers.clamp(1, MOST_THREADS)
 }
 
+/// Logical processors from which the translators run above normal by
+/// default: with fewer, seven above-normal translators beside the title's
+/// recording threads (8C/16T) left the BELOW_NORMAL streaming workers no
+/// time during driving bursts, and the world streamed in late.
+const BOOST_FROM_LOGICAL: usize = 20;
+
 /// Parses translator thread priority (`LARP_DEFER_LISTS_PRIORITY`, or the
-/// older `DEFER_PRIORITY` / `THIN_PRIORITY`, `=above_normal|normal`).
-/// Defaults to `above_normal` (`true`): the list translation is on the
-/// frame's critical path, and at `normal` the BELOW_NORMAL streaming and
-/// pipeline workers' bursts still took cores from it (`thin_wait_ms`
-/// spikes of 62-795 ms in the field). `normal`, `0`, `off`, `false` or
-/// `no` keeps the translators at normal priority.
-fn defer_priority_boost(override_raw: Option<&str>) -> bool {
+/// older `DEFER_PRIORITY` / `THIN_PRIORITY`, `=above_normal|normal`) on a
+/// CPU of `logical` logical processors. An explicit value wins: an
+/// above-normal spelling (`above_normal`, `high`, `1`, `on`, ...) boosts,
+/// `normal`, `0`, `off`, `false` or `no` does not. Otherwise the
+/// translators run above normal only with [`BOOST_FROM_LOGICAL`] or more,
+/// where cores are left for the streaming workers.
+fn defer_priority_boost(override_raw: Option<&str>, logical: usize) -> bool {
     let value = override_raw.map(|v| crate::env_value_unquoted(v).to_ascii_lowercase());
-    !matches!(value.as_deref(), Some("normal" | "0" | "off" | "false" | "no"))
+    match value.as_deref() {
+        Some("above_normal" | "above-normal" | "high" | "1" | "on" | "true" | "yes") => true,
+        Some("normal" | "0" | "off" | "false" | "no") => false,
+        _ => logical >= BOOST_FROM_LOGICAL,
+    }
 }
 
 fn start() {
@@ -1304,7 +1314,7 @@ fn start() {
         .or_else(|_| crate::env_var("DEFER_PRIORITY"))
         .or_else(|_| crate::env_var("THIN_PRIORITY"))
         .ok();
-    let boost_prio = defer_priority_boost(prio_raw.as_deref());
+    let boost_prio = defer_priority_boost(prio_raw.as_deref(), crate::cpu_topology().logical_threads);
     let fast_cores = matches!(
         crate::env_var("THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
@@ -2549,22 +2559,29 @@ mod upload_tests {
         assert_eq!(threads_for(12, Some("999")), MOST_THREADS);
         assert_eq!(threads_for(12, Some("0")), 5);
 
-        assert!(defer_priority_boost(Some("above_normal")));
-        assert!(defer_priority_boost(Some("ABOVE_NORMAL")));
-        assert!(defer_priority_boost(Some("1")));
+        assert!(defer_priority_boost(Some("above_normal"), 16));
+        assert!(defer_priority_boost(Some("ABOVE_NORMAL"), 16));
+        assert!(defer_priority_boost(Some("1"), 16));
     }
 
     #[test]
-    fn translator_threads_run_above_normal_unless_set_to_normal() {
+    fn translator_threads_run_normal_unless_cores_are_spare_or_asked() {
         use super::defer_priority_boost;
-        // Unset: above normal, ahead of the BELOW_NORMAL streaming workers.
-        assert!(defer_priority_boost(None));
-        for raw in ["above_normal", "above-normal", "high", "1", "on", "\"above_normal\"", "", "bogus"] {
-            assert!(defer_priority_boost(Some(raw)), "{raw}");
+        // Unset: normal on 6C/12T and 8C/16T, so the streaming workers get time;
+        // above normal from 20 logical processors.
+        for logical in [8, 12, 16, 19] {
+            assert!(!defer_priority_boost(None, logical), "{logical}");
+            assert!(!defer_priority_boost(Some("bogus"), logical), "{logical}");
         }
-        // LARP_DEFER_LISTS_PRIORITY=normal (quoted or not) keeps them at normal.
+        for logical in [20, 24, 32] {
+            assert!(defer_priority_boost(None, logical), "{logical}");
+        }
+        // LARP_DEFER_LISTS_PRIORITY wins either way (quoted or not).
+        for raw in ["above_normal", "above-normal", "high", "1", "on", "\"above_normal\""] {
+            assert!(defer_priority_boost(Some(raw), 16), "{raw}");
+        }
         for raw in ["normal", "NORMAL", " normal ", "\"normal\"", "'normal'", "0", "off", "false", "no"] {
-            assert!(!defer_priority_boost(Some(raw)), "{raw}");
+            assert!(!defer_priority_boost(Some(raw), 32), "{raw}");
         }
     }
 

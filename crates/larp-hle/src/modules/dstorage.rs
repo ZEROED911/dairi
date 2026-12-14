@@ -501,6 +501,8 @@ unsafe impl Send for Lane {}
 /// A read a worker runs.
 struct Job {
     lane: u64,
+    /// Its queue's priority class: 0 low, 1 normal, 2 high, 3 real-time.
+    class: usize,
     seq: u64,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
@@ -722,6 +724,12 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// Whether reads of priority class `class` are urgent: high (2) and
+/// real-time (3) queues.
+fn urgent_class(class: usize) -> bool {
+    class >= 2
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     // Isolate bulk decompression onto E-cores / secondary L3 domain and
@@ -735,6 +743,11 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        // A read of a high or real-time queue (the title's world and
+        // vehicle streaming at speed) runs at NORMAL priority, so busy
+        // render and translator threads cannot starve it; the rest stay
+        // BELOW_NORMAL.
+        crate::modules::placement::set_background_urgent(urgent_class(job.class));
         stats::started(job.queued);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let result = execute(&job.request, job.into.as_ref());
@@ -877,6 +890,7 @@ impl Lanes {
         lane.clock += size;
         Some(Job {
             lane: id,
+            class,
             seq,
             request,
             into,
@@ -2031,6 +2045,15 @@ mod queue_tests {
         assert_eq!(full, [0xA5; 4]);
         zero_rest(&mut full, 9);
         assert_eq!(full, [0xA5; 4]);
+    }
+
+    #[test]
+    fn only_high_and_real_time_queues_raise_a_worker_to_normal() {
+        // Priority -1..=2 maps to class 0..=3 (low, normal, high, real-time).
+        assert!(!urgent_class(0));
+        assert!(!urgent_class(1));
+        assert!(urgent_class(2));
+        assert!(urgent_class(3));
     }
 
     #[test]

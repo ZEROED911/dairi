@@ -590,6 +590,39 @@ pub(crate) fn configure_background_worker(isolate: bool) {
     }
 }
 
+/// The thread priority of an isolated background worker: BELOW_NORMAL,
+/// or NORMAL while it serves `urgent` work (a DirectStorage read of a
+/// high or real-time priority queue).
+fn background_priority(urgent: bool) -> i32 {
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+    const THREAD_PRIORITY_NORMAL: i32 = 0;
+    if urgent { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL }
+}
+
+/// Raises the current isolated background worker to NORMAL for `urgent`
+/// work, or lowers it back to BELOW_NORMAL ([`configure_background_worker`]),
+/// only when that changes and background priorities are on
+/// (`DAIRI_BG_PRIORITY`). Returns whether a change was asked of the system.
+pub(crate) fn set_background_urgent(urgent: bool) -> bool {
+    thread_local! { static URGENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    if !bg_priority_enabled() || URGENT.get() == urgent {
+        return false;
+    }
+    URGENT.set(urgent);
+    let set_prio = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let _ = set_prio(current_thread(), background_priority(urgent));
+    true
+}
+
+#[cfg(test)]
+mod urgent_tests {
+    #[test]
+    fn urgent_background_work_runs_at_normal_and_the_rest_below() {
+        assert_eq!(super::background_priority(true), 0);
+        assert_eq!(super::background_priority(false), -1);
+    }
+}
+
 /// Binds (`ecores_only = true`) or unbinds (`false`) the current background worker
 /// thread onto non-frame E-cores so background decompression/compiles never preempt
 /// P-core title/render threads on hybrid CPUs (e.g. i5-14600KF 6P+8E).
