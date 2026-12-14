@@ -1299,6 +1299,41 @@ fn read_claimed(late: &Late, by_drain: bool) {
 const READERS_QUEUE_MOST: usize = 4096;
 
 #[test]
+fn the_drain_helps_from_the_newest_end_and_waits_for_busy_reads_last() {
+    use std::cell::RefCell;
+    // 0 and 3 are being read by texture threads; 1, 2 and 4 wait.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum S {
+        Waiting,
+        Reading,
+        Read,
+    }
+    let states = RefCell::new(vec![S::Reading, S::Waiting, S::Waiting, S::Reading, S::Waiting]);
+    let order = RefCell::new(Vec::new());
+    let unread: Vec<usize> = (0..5).collect();
+    let read = |&i: &usize| {
+        let mut s = states.borrow_mut();
+        match s[i] {
+            S::Waiting => {
+                s[i] = S::Read;
+                order.borrow_mut().push(i);
+                true
+            }
+            // The drain waits for the thread's read: done, not read here.
+            S::Reading => {
+                s[i] = S::Read;
+                false
+            }
+            S::Read => false,
+        }
+    };
+    let busy = |&i: &usize| states.borrow()[i] == S::Reading;
+    assert_eq!(help_unread(&unread, busy, read), 3);
+    assert_eq!(*order.borrow(), vec![4, 2, 1], "newest first, never a busy one first");
+    assert!(states.borrow().iter().all(|s| *s == S::Read));
+}
+
+#[test]
 fn the_filled_watch_looks_every_eight_frames() {
     assert!(watch_due(8, 0));
     assert!(!watch_due(7, 0));
@@ -1891,6 +1926,28 @@ fn filled_read(late: &Late, before: u32) {
     crate::descriptor::stage::left(late.address, late.address + 1);
     FILLED[1].fetch_add(slots.len() as u64, Relaxed);
     with_queue(|q| q.remakes.extend(slots));
+}
+
+/// The drain's turn at uploads the texture threads have not finished
+/// (`unread`, oldest first): first those no thread is reading, newest
+/// first, then the rest in order, waiting for those still being read
+/// (`read`: [`read_late`] by the drain, true when it read). The threads
+/// take the oldest first. A drain also going oldest first met a thread
+/// at nearly every texture and waited for its read, then the next. Taking
+/// from the other end, the two meet once. Returns the reads done here.
+fn help_unread<T>(unread: &[T], busy: impl Fn(&T) -> bool, mut read: impl FnMut(&T) -> bool) -> u64 {
+    let mut here = 0;
+    for late in unread.iter().rev() {
+        if !busy(late) && read(late) {
+            here += 1;
+        }
+    }
+    for late in unread {
+        if read(late) {
+            here += 1;
+        }
+    }
+    here
 }
 
 /// Whether a look at the lacking textures is due at `frame`, the last at
@@ -4533,11 +4590,9 @@ pub(crate) fn take() -> Option<Drained> {
         match taken {
             Ok(taken) => break taken?,
             Err(unread) => {
-                for late in &unread {
-                    if read_late(late, true) {
-                        DRAIN_READS.fetch_add(1, Relaxed);
-                    }
-                }
+                let busy = |late: &Arc<Late>| matches!(*late.state(), Bytes::Reading);
+                let read = help_unread(&unread, busy, |late| read_late(late, true));
+                DRAIN_READS.fetch_add(read, Relaxed);
             }
         }
     };
