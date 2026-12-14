@@ -568,24 +568,16 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
 /// sources. A worker's read is I/O; its decode is a core's worth of work
 /// for as long as it lasts.
 ///
-/// With dedicated E-cores (`ecores >= 4`) the workers live there and every
-/// one may decode; with an explicit `LARP_DSTORAGE_WORKERS` each may too.
-/// Otherwise half the logical processors, 2 to 8: a quarter (4 on an
-/// 8C/16T CPU, for a store of some 35,000 entries) starved vehicle meshes
-/// and road chunks while driving fast, and 8 still never puts 12 decodes
-/// beside the title's render and the list translators. The workers run at
-/// BELOW_NORMAL priority ([`work`]), so the render threads come first.
-/// `DAIRI_EXP_DSTORAGE_SLOTS=<1..=16>` (`overridden`) sets the count for
-/// A/B runs. Never more than the workers.
-fn decode_slots(workers: usize, parallelism: usize, ecores: usize, explicit: bool, overridden: Option<usize>) -> usize {
+/// By default every started worker may decode: the workers run at
+/// BELOW_NORMAL priority (or on E-cores, [`work`]), so they cannot preempt
+/// the title's render threads or the list translators, and a cap below the
+/// workers only made decodes queue for a slot (1,300 waits, 733 ms over an
+/// 8-minute drive with 8 slots on an 8C/16T CPU) while vehicle and world
+/// streaming waited behind them. `DAIRI_EXP_DSTORAGE_SLOTS=<1..=16>`
+/// (`overridden`) caps the count for A/B runs; never more than the workers.
+fn decode_slots(workers: usize, overridden: Option<usize>) -> usize {
     let workers = workers.max(1);
-    if let Some(n) = overridden {
-        n.min(workers)
-    } else if explicit || ecores >= 4 {
-        workers
-    } else {
-        (parallelism / 2).clamp(2, 8).min(workers)
-    }
+    overridden.map_or(workers, |n| n.min(workers))
 }
 
 /// `DAIRI_EXP_DSTORAGE_SLOTS`'s value: a count of 1 to 16, else none.
@@ -691,7 +683,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         if asked.is_some() && overridden.is_none() {
             tracing::warn!(value = ?asked, "dstorage: DAIRI_EXP_DSTORAGE_SLOTS is not a count of 1 to 16; ignored");
         }
-        let slots = decode_slots(started, parallelism, ecores, explicit.is_some(), overridden);
+        let slots = decode_slots(started, overridden);
         let _ = DECODE.set(Slots::new(slots));
         if overridden.is_some() {
             tracing::info!(workers = started, decode_slots = slots, "dstorage: decode slots set by DAIRI_EXP_DSTORAGE_SLOTS");
@@ -2041,21 +2033,20 @@ mod queue_tests {
     }
 
     #[test]
-    fn decodes_are_half_the_logical_processors_from_two_to_eight() {
-        // 4C/8T: two workers, two decodes (unchanged).
-        assert_eq!(decode_slots(2, 8, 0, false, None), 2);
-        // 8C/16T with 32 GB: 12 workers read, 8 decode (was 4).
-        assert_eq!(decode_slots(12, 16, 0, false, None), 8);
-        // 6C/12T: 6 decode.
-        assert_eq!(decode_slots(8, 12, 0, false, None), 6);
-        // 16C/32T: still 8 beside the title.
-        assert_eq!(decode_slots(16, 32, 0, false, None), 8);
-        // A single-core box still decodes, never past its workers.
-        assert_eq!(decode_slots(1, 1, 0, false, None), 1);
-        assert_eq!(decode_slots(0, 2, 0, false, None), 1);
-        // Workers on dedicated E-cores, or set by hand: all of them.
-        assert_eq!(decode_slots(8, 24, 8, false, None), 8);
-        assert_eq!(decode_slots(12, 16, 0, true, None), 12);
+    fn by_default_every_started_worker_decodes_at_once() {
+        // 8C/16T with 32 GB: 12 workers read and all 12 decode (no slot waits).
+        assert_eq!(decode_slots(12, None), 12);
+        for workers in [1, 2, 6, 8, 16, 64] {
+            assert_eq!(decode_slots(workers, None), workers);
+        }
+        // No worker started: the gate still lets one decode through.
+        assert_eq!(decode_slots(0, None), 1);
+        // The gate built from it never makes a worker wait.
+        let gate = Slots::new(decode_slots(12, None));
+        let held: Vec<_> = (0..12).map(|_| gate.take()).collect();
+        assert_eq!(*gate.free.lock().unwrap(), 0);
+        drop(held);
+        assert_eq!(*gate.free.lock().unwrap(), 12);
     }
 
     #[test]
@@ -2067,11 +2058,11 @@ mod queue_tests {
         for bad in ["0", "17", "-1", "eight", ""] {
             assert_eq!(slots_override(Some(bad)), None, "{bad}");
         }
-        // The count asked for, over any default, within the workers.
-        assert_eq!(decode_slots(12, 16, 0, false, Some(4)), 4);
-        assert_eq!(decode_slots(12, 16, 0, false, Some(12)), 12);
-        assert_eq!(decode_slots(12, 16, 8, true, Some(4)), 4);
-        assert_eq!(decode_slots(12, 16, 0, false, Some(16)), 12);
+        // The count asked for caps the default, within the workers.
+        assert_eq!(decode_slots(12, Some(4)), 4);
+        assert_eq!(decode_slots(12, Some(8)), 8);
+        assert_eq!(decode_slots(12, Some(12)), 12);
+        assert_eq!(decode_slots(12, Some(16)), 12);
     }
 
     #[test]
