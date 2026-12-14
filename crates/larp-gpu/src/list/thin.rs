@@ -528,13 +528,51 @@ fn give_back(streams: Vec<Vec<u64>>) {
 /// across recording threads and translator workers while giving blocking
 /// submissions a dedicated urgent queue drained first by every worker and thief.
 const READY_SHARDS: usize = 4;
+/// Shards made: [`READY_SHARDS`] are used unless `DAIRI_EXP_THIN_SHARDS8`.
+const READY_SHARDS_MAX: usize = 8;
 
 #[repr(align(64))]
-struct ReadyShard(Mutex<VecDeque<Arc<Recording>>>);
+struct ReadyShard {
+    q: Mutex<VecDeque<Arc<Recording>>>,
+    /// The queue's length, kept under its lock where [`ReadyMode::track_len`]:
+    /// read without the lock to pass an empty shard.
+    len: std::sync::atomic::AtomicUsize,
+}
+
+/// The ready queues' experiments, read once; none by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadyMode {
+    /// `DAIRI_EXP_THIN_SHARDS8=1`: 8 shards instead of 4, empty shards passed
+    /// by their atomic length, and Acquire/Release on the queued count with
+    /// SeqCst fences where a worker parks and a push wakes it (in place of
+    /// SeqCst on every count change).
+    shards8: bool,
+}
+
+impl ReadyMode {
+    const DEFAULT: ReadyMode = ReadyMode { shards8: false };
+
+    fn from_env() -> ReadyMode {
+        let mode = ReadyMode { shards8: crate::exp_flag("THIN_SHARDS8") };
+        if mode != ReadyMode::DEFAULT {
+            tracing::info!(?mode, shards = mode.shards(), "thin lists: ready queue experiments on");
+        }
+        mode
+    }
+
+    fn shards(self) -> usize {
+        if self.shards8 { READY_SHARDS_MAX } else { READY_SHARDS }
+    }
+
+    fn track_len(self) -> bool {
+        self.shards8
+    }
+}
 
 struct ReadyQueues {
     urgent: Mutex<VecDeque<Arc<Recording>>>,
-    shards: [ReadyShard; READY_SHARDS],
+    shards: [ReadyShard; READY_SHARDS_MAX],
+    mode: OnceLock<ReadyMode>,
     next_shard: std::sync::atomic::AtomicUsize,
     queued_count: std::sync::atomic::AtomicUsize,
     active_waiters: std::sync::atomic::AtomicUsize,
@@ -547,13 +585,46 @@ impl ReadyQueues {
     const fn new() -> Self {
         ReadyQueues {
             urgent: Mutex::new(VecDeque::new()),
-            shards: [const { ReadyShard(Mutex::new(VecDeque::new())) }; READY_SHARDS],
+            shards: [const { ReadyShard { q: Mutex::new(VecDeque::new()), len: std::sync::atomic::AtomicUsize::new(0) } };
+                READY_SHARDS_MAX],
+            mode: OnceLock::new(),
             next_shard: std::sync::atomic::AtomicUsize::new(0),
             queued_count: std::sync::atomic::AtomicUsize::new(0),
             active_waiters: std::sync::atomic::AtomicUsize::new(0),
             sleeping: std::sync::atomic::AtomicUsize::new(0),
             wake_lock: Mutex::new(()),
             work: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn mode(&self) -> ReadyMode {
+        *self.mode.get_or_init(ReadyMode::from_env)
+    }
+
+    /// The shards in use.
+    #[inline]
+    fn shard_count(&self) -> usize {
+        self.mode().shards()
+    }
+
+    /// One recording taken off a queue.
+    #[inline]
+    fn taken(&self, mode: ReadyMode) {
+        self.queued_count.fetch_sub(1, if mode.shards8 { AcqRel } else { SeqCst });
+    }
+
+    /// Whether a worker may be parked, after this thread's change to the
+    /// queued count (a push's, or a promotion's).
+    #[inline]
+    fn any_sleeping(&self, mode: ReadyMode) -> bool {
+        if mode.shards8 {
+            // Pairs with the fence in `wait_for_work`: of a push and a
+            // worker going to sleep, one sees the other's change.
+            std::sync::atomic::fence(SeqCst);
+            self.sleeping.load(Relaxed) > 0
+        } else {
+            self.sleeping.load(SeqCst) > 0
         }
     }
 
@@ -568,28 +639,50 @@ impl ReadyQueues {
     }
 
     fn push(&self, rec: Arc<Recording>) {
-        let idx = self.next_shard.fetch_add(1, Relaxed) & (READY_SHARDS - 1);
-        held(&self.shards[idx].0).push_back(rec);
-        self.queued_count.fetch_add(1, SeqCst);
-        if self.sleeping.load(SeqCst) > 0 {
+        let mode = self.mode();
+        let shard = &self.shards[self.next_shard.fetch_add(1, Relaxed) & (mode.shards() - 1)];
+        {
+            let mut q = held(&shard.q);
+            q.push_back(rec);
+            if mode.track_len() {
+                shard.len.fetch_add(1, Release);
+            }
+        }
+        self.queued_count.fetch_add(1, if mode.shards8 { Release } else { SeqCst });
+        if self.any_sleeping(mode) {
             let _guard = held(&self.wake_lock);
             self.work.notify_one();
         }
     }
 
     fn pop_or_steal(&self, preferred_shard: usize) -> Option<Arc<Recording>> {
+        let mode = self.mode();
         if self.queued_count.load(Acquire) == 0 {
             return None;
         }
         if let Some(rec) = held(&self.urgent).pop_front() {
-            self.queued_count.fetch_sub(1, SeqCst);
+            self.taken(mode);
             return Some(rec);
         }
-        let base = preferred_shard & (READY_SHARDS - 1);
-        for offset in 0..READY_SHARDS {
-            let idx = (base + offset) & (READY_SHARDS - 1);
-            if let Some(rec) = held(&self.shards[idx].0).pop_front() {
-                self.queued_count.fetch_sub(1, SeqCst);
+        let n = mode.shards();
+        let base = preferred_shard & (n - 1);
+        for offset in 0..n {
+            let shard = &self.shards[(base + offset) & (n - 1)];
+            // A push counts its shard's length before the queued count, so
+            // a recording the count above holds shows in its shard's length.
+            if mode.track_len() && shard.len.load(Acquire) == 0 {
+                continue;
+            }
+            let popped = {
+                let mut q = held(&shard.q);
+                let popped = q.pop_front();
+                if popped.is_some() && mode.track_len() {
+                    shard.len.fetch_sub(1, Relaxed);
+                }
+                popped
+            };
+            if let Some(rec) = popped {
+                self.taken(mode);
                 return Some(rec);
             }
         }
@@ -601,15 +694,25 @@ impl ReadyQueues {
             if let Some(rec) = self.pop_or_steal(preferred_shard) {
                 return rec;
             }
+            let mode = self.mode();
             let guard = held(&self.wake_lock);
-            self.sleeping.fetch_add(1, SeqCst);
-            if self.queued_count.load(SeqCst) > 0 {
-                self.sleeping.fetch_sub(1, SeqCst);
+            let queued = if mode.shards8 {
+                self.sleeping.fetch_add(1, Relaxed);
+                // Pairs with the fence in `any_sleeping`.
+                std::sync::atomic::fence(SeqCst);
+                self.queued_count.load(Relaxed)
+            } else {
+                self.sleeping.fetch_add(1, SeqCst);
+                self.queued_count.load(SeqCst)
+            };
+            let order = if mode.shards8 { Relaxed } else { SeqCst };
+            if queued > 0 {
+                self.sleeping.fetch_sub(1, order);
                 drop(guard);
                 continue;
             }
             let _guard = self.work.wait(guard).unwrap_or_else(|e| e.into_inner());
-            self.sleeping.fetch_sub(1, SeqCst);
+            self.sleeping.fetch_sub(1, order);
         }
     }
 
@@ -618,11 +721,12 @@ impl ReadyQueues {
     /// submissions ahead of next-frame lists.
     fn promote_batch(&self, pending: &[Arc<Recording>], scratch: &mut Vec<Arc<Recording>>) {
         scratch.clear();
+        let mode = self.mode();
         if self.queued_count.load(Acquire) == 0 {
             return;
         }
-        for shard in &self.shards {
-            let mut q = held(&shard.0);
+        for shard in &self.shards[..mode.shards()] {
+            let mut q = held(&shard.q);
             if q.is_empty() {
                 continue;
             }
@@ -631,6 +735,9 @@ impl ReadyQueues {
                     && let Some(pos) = q.iter().position(|r| Arc::ptr_eq(r, rec))
                     && let Some(r) = q.remove(pos)
                 {
+                    if mode.track_len() {
+                        shard.len.fetch_sub(1, Relaxed);
+                    }
                     scratch.push(r);
                 }
             }
@@ -641,7 +748,7 @@ impl ReadyQueues {
                 urgent.push_front(r.clone());
             }
             drop(urgent);
-            if self.sleeping.load(SeqCst) > 0 {
+            if self.any_sleeping(mode) {
                 let _guard = held(&self.wake_lock);
                 self.work.notify_all();
             }
@@ -1332,7 +1439,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
             if !REWRITING.get() {
                 let mut helped = false;
-                for _ in 0..READY_SHARDS {
+                for _ in 0..READY_QUEUES.shard_count() {
                     let Some(other) = READY_QUEUES.pop_or_steal(steal_cursor) else {
                         break;
                     };
@@ -2630,10 +2737,79 @@ mod upload_tests {
 
     #[test]
     fn multi_queue_stealing_drains_urgent_first_and_requeues_remaining_chunks() {
+        stealing_round(super::ReadyMode::DEFAULT);
+    }
+
+    #[test]
+    fn eight_shard_experiment_keeps_urgent_first_and_requeues_remaining_chunks() {
+        stealing_round(super::ReadyMode { shards8: true });
+    }
+
+    #[test]
+    fn ready_modes_default_to_four_shards_and_eight_only_by_experiment() {
+        let default = super::ReadyMode::DEFAULT;
+        assert_eq!((default.shards(), default.track_len()), (4, false));
+        let eight = super::ReadyMode { shards8: true };
+        assert_eq!((eight.shards(), eight.track_len()), (8, true));
+        // Unset (as in this test run): the default.
+        if std::env::var_os("DAIRI_EXP_THIN_SHARDS8").is_none() {
+            assert_eq!(super::ReadyMode::from_env(), default);
+        }
+    }
+
+    /// Producers push while workers park and wake (`wait_for_work`): every
+    /// recording is taken once and no wake-up is lost, in either mode.
+    fn producers_and_parked_workers(mode: super::ReadyMode) {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        const EACH: usize = 200;
+        const THREADS: usize = 4;
+        let queues = Arc::new(super::ReadyQueues::new());
+        queues.mode.set(mode).expect("a fresh queue's mode");
+        let (done, finished) = mpsc::channel();
+        for w in 0..THREADS {
+            let (queues, done) = (Arc::clone(&queues), done.clone());
+            std::thread::spawn(move || {
+                for _ in 0..EACH {
+                    drop(queues.wait_for_work(w));
+                }
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..THREADS {
+            let queues = Arc::clone(&queues);
+            std::thread::spawn(move || {
+                for i in 0..EACH {
+                    queues.push(Arc::new(super::Recording::new(0)));
+                    if i % 16 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+        }
+        for _ in 0..THREADS {
+            finished.recv_timeout(Duration::from_secs(20)).expect("a worker never woke for a pushed recording");
+        }
+        assert_eq!(queues.backlog(), 0);
+        assert!(queues.shards.iter().all(|s| super::held(&s.q).is_empty()));
+        if mode.track_len() {
+            assert!(queues.shards.iter().all(|s| s.len.load(std::sync::atomic::Ordering::Acquire) == 0));
+        }
+    }
+
+    #[test]
+    fn parked_workers_never_miss_a_push_in_either_mode() {
+        producers_and_parked_workers(super::ReadyMode::DEFAULT);
+        producers_and_parked_workers(super::ReadyMode { shards8: true });
+    }
+
+    fn stealing_round(mode: super::ReadyMode) {
         use std::sync::atomic::Ordering;
         use std::sync::{Arc, Mutex};
 
         let queues = super::ReadyQueues::new();
+        queues.mode.set(mode).expect("a fresh queue's mode");
         let make_rec = |chunks: &[u64]| {
             let rec = Arc::new(super::Recording::new(0));
             {
