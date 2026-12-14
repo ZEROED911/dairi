@@ -90,8 +90,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -933,21 +932,16 @@ impl FreedSlots {
     }
 }
 
-/// Generation and condvar family woken by [`free_map`] after releasing the
-/// title's pager lock (`larpcity/larp#3746`).
+/// Generations moved on by [`free_map`] after releasing the title's pager
+/// lock (`larpcity/larp#3746`): a refused kind's streak starts again once
+/// memory of its kind is freed, and a refused call's yields end early.
 struct FreeSignal<const N: usize> {
     generations: [AtomicU64; N],
-    waiters: [AtomicUsize; N],
-    wait: (Mutex<u64>, Condvar),
 }
 
 impl<const N: usize> FreeSignal<N> {
     const fn new() -> Self {
-        Self {
-            generations: [const { AtomicU64::new(0) }; N],
-            waiters: [const { AtomicUsize::new(0) }; N],
-            wait: (Mutex::new(0), Condvar::new()),
-        }
+        Self { generations: [const { AtomicU64::new(0) }; N] }
     }
 
     fn epoch(&self, idx: usize) -> u64 {
@@ -955,42 +949,8 @@ impl<const N: usize> FreeSignal<N> {
     }
 
     fn notify_up_to(&self, count: usize) {
-        let limit = count.min(N);
-        if limit == 0 {
-            return;
-        }
-        let mut last = 0u64;
-        for g in &self.generations[..limit] {
-            last = g.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-        }
-        if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
-            let mut guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = last;
-            self.wait.1.notify_all();
-        }
-    }
-
-    fn wait_timeout_with_hook(
-        &self,
-        idx: usize,
-        epoch: u64,
-        backoff: Duration,
-        on_enter_wait: impl FnOnce(),
-    ) {
-        let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        let waiter = WaiterGuard::enter(&self.waiters[idx]);
-        if self.generations[idx].load(Ordering::SeqCst) == epoch {
-            on_enter_wait();
-            let (guard, _) = self
-                .wait
-                .1
-                .wait_timeout_while(guard, backoff, |_| self.generations[idx].load(Ordering::Acquire) == epoch)
-                .unwrap_or_else(|e| e.into_inner());
-            drop(waiter);
-            drop(guard);
-        } else {
-            drop(waiter);
-            drop(guard);
+        for g in &self.generations[..count.min(N)] {
+            g.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -1037,22 +997,12 @@ impl RefusalKind {
             Self::GpuSlots(n) => GPU_SLOT_FREE.epoch(Self::slot_index(n)),
         }
     }
-
-    fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
-        match self {
-            Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
-            Self::CpuSlots(n) => {
-                CPU_SLOT_FREE.wait_timeout_with_hook(Self::slot_index(n), epoch, backoff, on_enter_wait)
-            }
-            Self::GpuSlots(n) => {
-                GPU_SLOT_FREE.wait_timeout_with_hook(Self::slot_index(n), epoch, backoff, on_enter_wait)
-            }
-        }
-    }
 }
 
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
-const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+/// Past a streak, the most `yield_now`s one refused call gives
+/// ([`backoff_refusal`]).
+const REFUSAL_YIELDS: u32 = 8;
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1088,31 +1038,11 @@ fn reset_refusal_spin() {
     }
 }
 
-struct WaiterGuard<'a>(&'a AtomicUsize);
-
-impl<'a> WaiterGuard<'a> {
-    fn enter(waiters: &'a AtomicUsize) -> Self {
-        waiters.fetch_add(1, Ordering::SeqCst);
-        Self(waiters)
-    }
-}
-
-impl Drop for WaiterGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
-/// the pool budget or arena room is exhausted. Must be called AFTER dropping
-/// [`Locked`] and [`state()`].
-fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) {
-    if backoff.is_zero() {
-        return;
-    }
-    let epoch = kind.epoch();
+/// Whether this thread's refusals of `kind` are past a streak (more than
+/// [`REFUSAL_SPIN_THRESHOLD`] since memory of its kind was last freed).
+fn past_streak(kind: RefusalKind, epoch: u64) -> bool {
     let idx = kind.spin_index();
-    let should_wait = REFUSAL_SPIN.with(|cell| {
+    let past = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[idx];
         if spin.streak == 0 || spin.epoch != epoch {
@@ -1125,18 +1055,28 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         }
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
-        return;
+    past
+}
+
+/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
+/// the pool budget or arena room is exhausted. Must be called AFTER dropping
+/// [`Locked`] and [`state()`]. Past a streak the title's thread yields its
+/// time slice at most [`REFUSAL_YIELDS`] times, ending early once memory of
+/// the kind is freed; it never parks on a timeout. Parking the title's
+/// streaming thread a millisecond per retry froze the title for seconds at
+/// high driving speed (`larpcity/larp#6659`). Returns the yields given.
+fn backoff_refusal(kind: RefusalKind) -> u32 {
+    let epoch = kind.epoch();
+    if !past_streak(kind, epoch) {
+        return 0;
     }
-    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
-}
-
-fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
-    backoff_refusal_with_hook(kind, backoff, || {});
-}
-
-fn backoff_refusal(kind: RefusalKind) {
-    backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    for given in 0..REFUSAL_YIELDS {
+        if kind.epoch() != epoch {
+            return given;
+        }
+        std::thread::yield_now();
+    }
+    REFUSAL_YIELDS
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -1164,7 +1104,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             true
         }
         Err(kind) => {
-            backoff_refusal(kind);
+            let _ = backoff_refusal(kind);
             false
         }
     }
@@ -1631,6 +1571,7 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn the_arena_keep_scales_down_on_sixteen_gb_pcs() {
@@ -1984,83 +1925,6 @@ mod tests {
         }
     }
 
-    const WAIT_READY_TIMEOUT: Duration = Duration::from_secs(5);
-
-    impl RefusalKind {
-        fn waiters(self) -> &'static AtomicUsize {
-            match self {
-                Self::Budget => &BUDGET_FREE.waiters[0],
-                Self::CpuSlots(n) => &CPU_SLOT_FREE.waiters[Self::slot_index(n)],
-                Self::GpuSlots(n) => &GPU_SLOT_FREE.waiters[Self::slot_index(n)],
-            }
-        }
-
-        fn wait_lock(self) -> &'static Mutex<u64> {
-            match self {
-                Self::Budget => &BUDGET_FREE.wait.0,
-                Self::CpuSlots(_) => &CPU_SLOT_FREE.wait.0,
-                Self::GpuSlots(_) => &GPU_SLOT_FREE.wait.0,
-            }
-        }
-    }
-
-    struct ParkedWaiter {
-        kind: RefusalKind,
-        handle: Option<std::thread::JoinHandle<Duration>>,
-    }
-
-    impl ParkedWaiter {
-        fn join(mut self) -> Duration {
-            self.handle.take().expect("waiter already joined").join().expect("waiter thread should join")
-        }
-    }
-
-    impl Drop for ParkedWaiter {
-        fn drop(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                match self.kind {
-                    RefusalKind::Budget => BUDGET_FREE.notify_up_to(1),
-                    RefusalKind::CpuSlots(_) => CPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS),
-                    RefusalKind::GpuSlots(_) => GPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS),
-                }
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn spawn_parked_waiter(kind: RefusalKind, backoff: Duration) -> ParkedWaiter {
-        let waiters_before = kind.waiters().load(Ordering::SeqCst);
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        let handle = std::thread::spawn(move || {
-            reset_refusal_spin();
-            for _ in 0..REFUSAL_SPIN_THRESHOLD {
-                backoff_refusal_with(kind, backoff);
-            }
-            let wait_start = std::time::Instant::now();
-            backoff_refusal_with_hook(kind, backoff, move || {
-                let _ = ready_tx.send(());
-            });
-            wait_start.elapsed()
-        });
-        let waiter = ParkedWaiter { kind, handle: Some(handle) };
-        ready_rx
-            .recv_timeout(WAIT_READY_TIMEOUT)
-            .expect("waiter should reach condvar wait boundary before timeout");
-        let _guard = kind.wait_lock().lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(
-            kind.waiters().load(Ordering::SeqCst),
-            waiters_before + 1,
-            "waiter exited condvar wait before the test thread acquired the wait-boundary lock"
-        );
-        waiter
-    }
-
-    fn assert_all_waiters_zero() {
-        assert_eq!(BUDGET_FREE.waiters[0].load(Ordering::SeqCst), 0);
-        assert!(CPU_SLOT_FREE.waiters.iter().all(|w| w.load(Ordering::SeqCst) == 0));
-        assert!(GPU_SLOT_FREE.waiters.iter().all(|w| w.load(Ordering::SeqCst) == 0));
-    }
-
     fn single_virtual_map(size: u64) -> [u8; 40] {
         let mut map = [0u8; 40];
         map[0] = 1;
@@ -2091,48 +1955,33 @@ mod tests {
     }
 
     #[test]
-    fn refusal_backoff_skips_short_bursts_and_times_out() {
+    fn refusal_streaks_yield_and_never_park_the_title_thread() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         reset_refusal_spin();
-
+        // Short bursts go straight back.
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            assert_eq!(backoff_refusal(RefusalKind::Budget), 0);
+        }
+        // Past the streak: a few yields per refusal, never a millisecond's
+        // park (200 refusals parked at least 200 ms before).
         let t0 = std::time::Instant::now();
-        for _ in 0..REFUSAL_SPIN_THRESHOLD {
-            backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(200));
+        for _ in 0..200 {
+            assert_eq!(backoff_refusal(RefusalKind::Budget), REFUSAL_YIELDS);
         }
-        assert!(t0.elapsed() < Duration::from_millis(50), "short bursts must not sleep");
-
+        let took = t0.elapsed();
+        assert!(took < Duration::from_millis(100), "200 refusals past the streak took {took:?}");
+        // `reset_refusal_spin` (a hand-out) restores the burst budget.
         reset_refusal_spin();
-        let t1 = std::time::Instant::now();
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
-            backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(200));
+            assert_eq!(backoff_refusal(RefusalKind::Budget), 0);
         }
-        assert!(t1.elapsed() < Duration::from_millis(50), "reset_refusal_spin must restore burst budget");
-
+        assert_eq!(backoff_refusal(RefusalKind::Budget), REFUSAL_YIELDS);
+        // A free of the kind starts its streak again.
         notify_freed(true, FreedSlots::default());
-        let t2 = std::time::Instant::now();
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
-            backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(200));
+            assert_eq!(backoff_refusal(RefusalKind::Budget), 0);
         }
-        assert!(t2.elapsed() < Duration::from_millis(50), "notify_freed(true, _) must restore budget burst");
-
-        let wait_start = std::time::Instant::now();
-        backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(60));
-        let waited = wait_start.elapsed();
-        assert!(waited >= Duration::from_millis(35), "timeout path must park until backoff expires (waited {waited:?})");
-        assert_all_waiters_zero();
-    }
-
-    #[test]
-    fn refusal_backoff_wakes_promptly_at_wait_boundary() {
-        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_all_waiters_zero();
-
-        let waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(5));
-        notify_freed(true, FreedSlots::default());
-
-        let waited = waiter.join();
-        assert!(waited < Duration::from_secs(1), "notify_freed should wake parked waiter promptly (waited {waited:?})");
-        assert_all_waiters_zero();
+        reset_refusal_spin();
     }
 
     #[test]
@@ -2159,8 +2008,10 @@ mod tests {
         let cpu_epoch_before = CPU_SLOT_FREE.epoch(0);
         let gpu_epoch_before = GPU_SLOT_FREE.epoch(0);
 
-        let cpu_slot_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(5));
-        let budget_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_millis(250));
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            backoff_refusal(RefusalKind::CpuSlots(1));
+            backoff_refusal(RefusalKind::Budget);
+        }
 
         unsafe { free_map(map_a.as_mut_ptr()) };
 
@@ -2169,22 +2020,19 @@ mod tests {
         assert_eq!(GPU_SLOT_FREE.epoch(0), gpu_epoch_before, "CPU slot-only free must not advance GPU_SLOT_FREE");
         assert_eq!(CPU_SLOT_FREE.epoch(0), cpu_epoch_before + 1, "CPU slot-only free must advance CPU_SLOT_FREE");
 
-        let cpu_waited = cpu_slot_waiter.join();
-        assert!(cpu_waited < Duration::from_secs(1));
-        let budget_waited = budget_waiter.join();
-        assert!(budget_waited >= Duration::from_millis(120));
+        // The CPU slot streak starts again; the budget's stays throttled.
+        assert_eq!(backoff_refusal(RefusalKind::CpuSlots(1)), 0);
+        assert_eq!(backoff_refusal(RefusalKind::Budget), REFUSAL_YIELDS);
 
-        let empty_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(5));
         unsafe { free_map(map_b.as_mut_ptr()) };
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before + 1);
-        let empty_waited = empty_waiter.join();
-        assert!(empty_waited < Duration::from_secs(1));
+        // The page emptied: the budget's streak starts again.
+        assert_eq!(backoff_refusal(RefusalKind::Budget), 0);
 
         assert!(unsafe { alloc_map(map_big.as_mut_ptr()) });
         unsafe { free_map(map_big.as_mut_ptr()) };
         assert_eq!(TEST_USED.load(Relaxed), 0);
-        assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
     }
 
@@ -2212,11 +2060,14 @@ mod tests {
         let budget_epoch_before = BUDGET_FREE.epoch(0);
         let gpu1_epoch_before = GPU_SLOT_FREE.epoch(0);
 
-        let gpu_slot_wake = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_secs(5));
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            backoff_refusal(RefusalKind::GpuSlots(1));
+        }
         unsafe { free_map(gpu_pinned_b.as_mut_ptr()) };
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before);
         assert_eq!(GPU_SLOT_FREE.epoch(0), gpu1_epoch_before + 1);
-        assert!(gpu_slot_wake.join() < Duration::from_secs(1));
+        // The GPU slot streak starts again after the slot's free.
+        assert_eq!(backoff_refusal(RefusalKind::GpuSlots(1)), 0);
         assert!(unsafe { alloc_map(mixed.as_mut_ptr()) });
         unsafe {
             free_map(mixed.as_mut_ptr());
@@ -2224,7 +2075,6 @@ mod tests {
             free_map(cpu_pinned.as_mut_ptr());
         }
         assert_eq!(TEST_USED.load(Relaxed), 0);
-        assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
     }
 }
