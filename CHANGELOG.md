@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.6.0
+
+### Texture & World Streaming
+- **Mip Uploads Unpaced by Default (`mips.rs`):** Every drain now sends all queued mip uploads and texture exchanges at once, as up to 1.4.0. A field session (475 s) showed 233,462 ops pushed to later frames, while a drain's copies cost 0.1–0.2 ms a frame. Pacing to a per-frame budget remains available with `DAIRI_EXP_MIPS_PACE=1`. When on, uploads of 4 MiB or less (base and road levels) go ahead of large top levels, with each texture's and handle's order kept, and frames over 33 ms get a 128–256 MiB budget.
+- **BCn Upload Size Fix (`mips.rs`):** Upload bytes for BC1–BC7 footprints were counted from pixel rows instead of 4×4 block rows, which made every block-compressed level count at four times its size. They are now counted from block rows.
+- **Kept-Mip Grace Cut to 3 Frames (`mips.rs`):** A texture just kept is spared by the kept ceiling for 3 frames, down from 30 (about 1.6 s at 18 fps). Textures behind the camera no longer hold the ceiling while those ahead of it wait.
+- **DirectStorage Decodes Uncapped (`dstorage.rs`):** Every started streaming worker may decode at once, instead of a quarter of the logical processors. The workers run at BELOW_NORMAL priority (or on E-cores), so render and translator threads still come first. The field session recorded 1,300 waits for a decode slot (733 ms) with 8 slots. `DAIRI_EXP_DSTORAGE_SLOTS=<1..16>` caps the count for A/B runs.
+- **Upload Arena Wait 2 s → 50 ms (`texevents.rs`):** A texture cut that finds no free upload arena waits at most 50 ms for one being made in the background, then makes its own. 4 spare arenas (32 MiB each) are kept when idle, up to 8 under a burst.
+- **No Refusal Parking on the Title's Thread (`pager.rs`):** Refused pool allocations no longer park the title's streaming thread on a timed wait. Past a streak of 16 they yield up to 8 times, ending early when memory is freed. Past 64 refusals in a row with nothing freed, each refusal also sleeps 1 ms, so a stuck loop cannot keep a core busy and starve simulation threads.
+- **Heap-Feed Regression Fixed (`watch.rs`, `heapfeed.rs`):** Kernel writes forwarded to the fed heap in 1.5.0 are now sent in 256 KiB pieces. Sending them whole raised the worst `heapfeed_ms` from 6.9 ms (1.3.0) to 10.8 ms (1.5.0).
+
+### CPU & Submission
+- **List Translators Above Normal (`list/thin.rs`):** The `larp-list-*` translator threads now start at above-normal priority, so streaming and pipeline bursts no longer delay the frame's list translation (field `thin_wait_ms` spikes of 62–795 ms). `LARP_DEFER_LISTS_PRIORITY=normal` restores normal priority.
+- **Three Experiments On by Default:** The CPU-bound send bypass (`DAIRI_EXP_SENDPREP_CPU_BOUND`) sends calls whole while the last second was CPU-bound. 8 ready-queue shards (`DAIRI_EXP_THIN_SHARDS8`) and the lock-free fast promotion (`DAIRI_EXP_THIN_FAST_PROMOTE`) are also on. Set any of them to `0` to turn it off.
+- **Driver Cache Scan Stops Early (`drivercache.rs`):** The NVIDIA DXCache working-set trimmer ends after two looks in a row find no mapped cache views, instead of walking the address space five times during play (3.5 s per look in the field). Shader cache files, keys and formats are unchanged.
+
+### Frame Generation & Overlay
+- **Frame Generation Paused in the F10 Menu (`dlssfg.rs`, `xefg.rs`):** DLSS-G, FSR-FG and XeSS-FG step aside while the F10 settings menu is open, and resume with a history reset.
+- **DLSS-G Reset After Long Hitches (`dlssfg.rs`):** A frame interval over 90 ms resets DLSS-G's history, so frames generated after a hitch do not blend across it.
+- **F9 HUD in the UI Layer (`dlssfg.rs`):** With UI recomposition active, the F9 HUD is composed into the `UIColorAndAlpha` layer, so frame generation does not smear it.
+- **F9 HUD Rows:** `ThinWait` and `HeapFeed` rows, and the GPU wait line labelled `Prep/GWt` accurately.
+
+### Diagnostics & A/B Testing
+- **Session Summary (`host.rs`):** One `SESSION SUMMARY` line at exit with seconds, frames, FPS average/median/10th percentile, per-frame prep, thin wait, heap feed and GPU wait, average draws, severe hitches, `mips_paced`, `dstorage_waits`, `dstorage_wait_ms`, and every `DAIRI_EXP_*` variable set (`exp_flags=[...]`, explicit offs included).
+- **Quoted Values Accepted:** `KEY="1"` and `KEY='1'` in the launcher's Custom Env, and quoted `DAIRI_EXP_*` values read by the game, now mean the same as `KEY=1`. Before, a quoted value turned an experiment off.
+- **Launcher Logs Experiments:** `DAIRI_EXP_*` variables from the launcher's environment and Custom Env pass to the game unchanged. The ones in effect are written to `launcher.log` at launch (`Experiment overrides active: ...`).
+
 ## 1.5.0
 
 ### Correctness, Crash & GPU-Safety Fixes
