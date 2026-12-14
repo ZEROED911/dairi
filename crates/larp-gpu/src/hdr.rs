@@ -108,7 +108,12 @@ pub(crate) fn pq_word([r, g, b]: [u8; 3], white: f32) -> u32 {
     cr | cg << 10 | cb << 20 | 3 << 30
 }
 
-/// The display to go by: the first output (of any card) in HDR, else the first.
+/// The display to go by: the output showing the picture's window (or, before
+/// there is one, the primary display, where a new window opens); else the
+/// first output (of any card) in HDR, else the first. The first output in
+/// HDR alone took an HDR display beside the one the game is on: HDR10 and
+/// that display's luminance were sent to a display in SDR, or the range of
+/// another HDR display was used.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     let mut all = Vec::new();
     // SAFETY: DXGI calls on interfaces we own.
@@ -122,12 +127,22 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
             }
         }
     }
-    let picked = pick_output(&all, |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
+    let monitor = crate::host::picture_monitor();
+    let picked = pick_output(
+        &all,
+        |d| monitor.is_some_and(|m| d.Monitor.0 as usize == m),
+        |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    )?;
     Some(all[picked])
 }
 
-fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
-    all.iter().position(hdr).or((!all.is_empty()).then_some(0))
+/// The output to go by: the first `shows` the picture, else the first in
+/// `hdr`, else the first.
+fn pick_output<T>(all: &[T], shows: impl Fn(&T) -> bool, hdr: impl Fn(&T) -> bool) -> Option<usize> {
+    all.iter()
+        .position(shows)
+        .or_else(|| all.iter().position(hdr))
+        .or((!all.is_empty()).then_some(0))
 }
 
 fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
@@ -272,10 +287,16 @@ mod tests {
     }
 
     #[test]
-    fn an_hdr_display_is_picked_before_the_first() {
-        assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
-        assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
-        assert_eq!(pick_output::<bool>(&[], |&h| h), None);
+    fn the_display_under_the_picture_then_an_hdr_one_then_the_first() {
+        let none = |_: &bool| false;
+        assert_eq!(pick_output(&[false, true, true], none, |&h| h), Some(1));
+        assert_eq!(pick_output(&[false, false], none, |&h| h), Some(0));
+        assert_eq!(pick_output::<bool>(&[], none, |&h| h), None);
+        // (monitor, in HDR): the display the window is on wins, HDR or not.
+        let outputs = [(1, true), (2, false), (3, true)];
+        assert_eq!(pick_output(&outputs, |o| o.0 == 2, |o| o.1), Some(1), "an SDR display under the window");
+        assert_eq!(pick_output(&outputs, |o| o.0 == 3, |o| o.1), Some(2), "the second HDR display");
+        assert_eq!(pick_output(&outputs, |o| o.0 == 9, |o| o.1), Some(0), "no output shows it: the first in HDR");
     }
 
     #[test]

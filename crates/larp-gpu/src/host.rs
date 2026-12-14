@@ -15821,6 +15821,28 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The display the picture is on, as its monitor handle: the one holding
+/// most of the picture's window, or a visible window of the title's before
+/// the swap chain has one; with neither, the primary display, where a new
+/// window opens (`crate::hdr` picks its output by it).
+pub(crate) fn picture_monitor() -> Option<usize> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow,
+    };
+    let shown = SHOWN_IN.load(Ordering::Acquire);
+    let window = if shown != 0 { Some(HWND(shown as *mut std::ffi::c_void)) } else { title_window() };
+    // SAFETY: plain queries; a window that went meanwhile gives the nearest
+    // display.
+    let monitor = unsafe {
+        match window {
+            Some(hwnd) => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+        }
+    };
+    (!monitor.is_invalid()).then_some(monitor.0 as usize)
+}
+
 /// The DPI of the monitor the picture's window is on, and the height of the
 /// window's client area in that monitor's pixels: for the size of what the
 /// layer draws over the picture (`crate::overlay`). Asked as a thread that
