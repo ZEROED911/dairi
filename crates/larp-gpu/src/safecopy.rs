@@ -119,15 +119,18 @@ std::arch::global_asm!(
     "dec rcx",
     "jnz 1b",
     "5:",
-    "vzeroupper",
-    "2:",
+    // The last 0-31 bytes: one 32-byte move ending at the range's end,
+    // overlapping bytes already copied (the routine is called for more
+    // than 64 bytes, so the loops above copied 64 at least and the move
+    // starts inside the range), in place of two `rep` moves whose start-up
+    // cost is most of the time at these sizes.
     "mov rcx, r8",
     "and rcx, 31",
-    "shr rcx, 3",
-    "rep movsq",
-    "mov rcx, r8",
-    "and rcx, 7",
-    "rep movsb",
+    "jz 6f",
+    "vmovdqu ymm0, ymmword ptr [rsi + rcx - 32]",
+    "vmovdqu ymmword ptr [rdi + rcx - 32], ymm0",
+    "6:",
+    "vzeroupper",
     ".globl larp_read_in_place_avx2_end",
     "larp_read_in_place_avx2_end:",
     "xor eax, eax",
@@ -142,6 +145,77 @@ std::arch::global_asm!(
     "pop rdi",
     "ret",
     ".seh_endproc",
+    // 0 to 64 bytes (most reads: a structure of the title's, a table's
+    // constants): at most four loads that may overlap, all inside the
+    // range, then the stores. A leaf: no stack, no non-volatile register,
+    // so no unwind data is needed; a fault in it goes to its failure return
+    // as the others' do.
+    ".p2align 4",
+    ".globl larp_read_small",
+    ".def larp_read_small; .scl 2; .type 32; .endef",
+    "larp_read_small:",
+    ".globl larp_read_small_at",
+    "larp_read_small_at:",
+    "cmp r8, 16",
+    "jb 10f",
+    "cmp r8, 32",
+    "ja 20f",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + r8 - 16]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + r8 - 16], xmm1",
+    "xor eax, eax",
+    "ret",
+    "20:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + r8 - 32]",
+    "movdqu xmm3, xmmword ptr [rdx + r8 - 16]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + r8 - 32], xmm2",
+    "movdqu xmmword ptr [rcx + r8 - 16], xmm3",
+    "xor eax, eax",
+    "ret",
+    "10:",
+    "cmp r8, 8",
+    "jb 11f",
+    "mov rax, qword ptr [rdx]",
+    "mov r9, qword ptr [rdx + r8 - 8]",
+    "mov qword ptr [rcx], rax",
+    "mov qword ptr [rcx + r8 - 8], r9",
+    "xor eax, eax",
+    "ret",
+    "11:",
+    "cmp r8, 4",
+    "jb 12f",
+    "mov eax, dword ptr [rdx]",
+    "mov r9d, dword ptr [rdx + r8 - 4]",
+    "mov dword ptr [rcx], eax",
+    "mov dword ptr [rcx + r8 - 4], r9d",
+    "xor eax, eax",
+    "ret",
+    "12:",
+    "test r8, r8",
+    "jz 13f",
+    // 1 to 3 bytes: the first, the middle and the last.
+    "mov r10, r8",
+    "shr r10, 1",
+    "movzx eax, byte ptr [rdx]",
+    "movzx r9d, byte ptr [rdx + r8 - 1]",
+    "movzx r11d, byte ptr [rdx + r10]",
+    "mov byte ptr [rcx], al",
+    "mov byte ptr [rcx + r10], r11b",
+    "mov byte ptr [rcx + r8 - 1], r9b",
+    "13:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_small_end",
+    "larp_read_small_end:",
+    ".globl larp_read_small_fault",
+    "larp_read_small_fault:",
+    "mov eax, 1",
+    "ret",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -150,6 +224,8 @@ unsafe extern "C" {
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// [`larp_read_in_place`] for `len` of 64 at most.
+    fn larp_read_small(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The copy instruction range `[at, end)`, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_end: u8;
@@ -157,7 +233,15 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_at: u8;
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
+    static larp_read_small_at: u8;
+    static larp_read_small_end: u8;
+    static larp_read_small_fault: u8;
 }
+
+/// The longest copy `larp_read_small` makes: up to it, overlapping moves of
+/// 16 bytes or less beat a `rep` move's start-up and the 32-byte loop.
+#[cfg(target_arch = "x86_64")]
+const SMALL: usize = 64;
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -172,8 +256,12 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
             has
         }
     };
-    // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
-    if avx2 && len >= 64 {
+    // SAFETY: the caller guarantees `dst` is writable for `len` bytes and
+    // the vectored handler is installed: a fault reading `src` in any of the
+    // three routines goes to its failure return.
+    if len <= SMALL {
+        unsafe { larp_read_small(dst, src, len) }
+    } else if avx2 {
         unsafe { larp_read_in_place_avx2(dst, src, len) }
     } else {
         unsafe { larp_read_in_place(dst, src, len) }
@@ -207,6 +295,12 @@ fn install() {
             }
             if rip >= avx2_at && rip < avx2_end {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let small_at = std::ptr::addr_of!(larp_read_small_at) as usize;
+            let small_end = std::ptr::addr_of!(larp_read_small_end) as usize;
+            if rip >= small_at && rip < small_end {
+                context.Rip = std::ptr::addr_of!(larp_read_small_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH
@@ -470,5 +564,196 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    // The AVX2 copy as it was before this release, its last 0-31 bytes
+    // moved by `rep` moves: the timing's baseline.
+    std::arch::global_asm!(
+        ".section .text,\"xr\"",
+        ".p2align 4",
+        ".globl larp_read_in_place_avx2_rep_tail",
+        ".def larp_read_in_place_avx2_rep_tail; .scl 2; .type 32; .endef",
+        ".seh_proc larp_read_in_place_avx2_rep_tail",
+        "larp_read_in_place_avx2_rep_tail:",
+        "push rdi",
+        ".seh_pushreg rdi",
+        "push rsi",
+        ".seh_pushreg rsi",
+        ".seh_endprologue",
+        "mov rdi, rcx",
+        "mov rsi, rdx",
+        "mov rcx, r8",
+        "shr rcx, 7",
+        "jz 3f",
+        "4:",
+        "vmovdqu ymm0, ymmword ptr [rsi]",
+        "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+        "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+        "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+        "vmovdqu ymmword ptr [rdi], ymm0",
+        "vmovdqu ymmword ptr [rdi + 32], ymm1",
+        "vmovdqu ymmword ptr [rdi + 64], ymm2",
+        "vmovdqu ymmword ptr [rdi + 96], ymm3",
+        "add rsi, 128",
+        "add rdi, 128",
+        "dec rcx",
+        "jnz 4b",
+        "3:",
+        "mov rcx, r8",
+        "and rcx, 127",
+        "shr rcx, 5",
+        "jz 5f",
+        "1:",
+        "vmovdqu ymm0, ymmword ptr [rsi]",
+        "vmovdqu ymmword ptr [rdi], ymm0",
+        "add rsi, 32",
+        "add rdi, 32",
+        "dec rcx",
+        "jnz 1b",
+        "5:",
+        "vzeroupper",
+        "mov rcx, r8",
+        "and rcx, 31",
+        "shr rcx, 3",
+        "rep movsq",
+        "mov rcx, r8",
+        "and rcx, 7",
+        "rep movsb",
+        "xor eax, eax",
+        "pop rsi",
+        "pop rdi",
+        "ret",
+        ".seh_endproc",
+    );
+
+    unsafe extern "C" {
+        fn larp_read_in_place_avx2_rep_tail(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    }
+
+    /// Bytes that differ at every offset.
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i.wrapping_mul(131) ^ (i >> 8)) as u8).collect()
+    }
+
+    #[test]
+    fn every_length_and_alignment_copies_exactly_its_bytes() {
+        let src = pattern(4096);
+        for len in (0..=300).chain([511, 512, 513, 1000, 1023, 1024, 1025, 2047, 4000]) {
+            for skew in [0usize, 1, 3, 7, 15, 31] {
+                if skew + len > src.len() {
+                    continue;
+                }
+                let mut dst = vec![0xa5u8; len + 64];
+                assert!(copy_known(src[skew..].as_ptr(), dst[32..].as_mut_ptr(), len));
+                assert_eq!(&dst[32..32 + len], &src[skew..skew + len], "len {len} skew {skew}");
+                // Nothing written before or after the destination.
+                assert!(dst[..32].iter().all(|&b| b == 0xa5), "len {len} skew {skew}: written before");
+                assert!(dst[32 + len..].iter().all(|&b| b == 0xa5), "len {len} skew {skew}: written after");
+            }
+        }
+    }
+
+    /// A page of readable memory followed by one that is not.
+    struct Edge {
+        base: *mut u8,
+    }
+
+    impl Edge {
+        const PAGE: usize = 4096;
+
+        fn new() -> Self {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+            };
+            // SAFETY: a fresh reservation of two pages of ours; the second is
+            // then made unreadable.
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), 2 * Self::PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+                assert!(!base.is_null());
+                std::ptr::write_bytes(base, 0x5a, Self::PAGE);
+                let mut old = 0;
+                assert_ne!(VirtualProtect(base.add(Self::PAGE).cast(), Self::PAGE, PAGE_NOACCESS, &mut old), 0);
+                Self { base }
+            }
+        }
+
+        /// `back` bytes before the unreadable page.
+        fn before_end(&self, back: usize) -> *const u8 {
+            // SAFETY: within the first page of the reservation.
+            unsafe { self.base.add(Self::PAGE - back) }
+        }
+    }
+
+    impl Drop for Edge {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the reservation made in `new`.
+            unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn a_range_running_into_an_unreadable_page_fails_in_every_routine() {
+        let edge = Edge::new();
+        let mut dst = vec![0u8; 8192];
+        // Each routine (small, scalar or AVX2 by length) meets the
+        // unreadable page at its first, middle or last move.
+        for len in [1usize, 2, 3, 4, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1000, 5000] {
+            for inside in [0usize, 1, len / 2, len.saturating_sub(1)] {
+                if inside >= len || inside > Edge::PAGE {
+                    continue;
+                }
+                assert!(
+                    !copy_known(edge.before_end(inside), dst.as_mut_ptr(), len),
+                    "len {len} with {inside} readable bytes"
+                );
+            }
+            // The same lengths ending at the page's end read whole.
+            assert!(copy_known(edge.before_end(len.min(Edge::PAGE)), dst.as_mut_ptr(), len.min(Edge::PAGE)));
+            assert!(dst[..len.min(Edge::PAGE)].iter().all(|&b| b == 0x5a), "len {len}");
+        }
+    }
+
+    /// `cargo test --release -p larp-gpu --lib safecopy -- --ignored --nocapture`:
+    /// nanoseconds a copy by length, the routines before this release
+    /// (`rep` moves below 64 bytes, `rep` moves for the AVX2 copy's tail)
+    /// against now.
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn timing_of_small_and_tail_copies() {
+        let src = pattern(4096);
+        let mut dst = vec![0u8; 4096];
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let before = |d: *mut u8, s: *const u8, n: usize| {
+            // SAFETY: both buffers hold 4096 bytes; the handler is installed.
+            unsafe {
+                if avx2 && n >= 64 {
+                    larp_read_in_place_avx2_rep_tail(d, s, n)
+                } else {
+                    larp_read_in_place(d, s, n)
+                }
+            }
+        };
+        install();
+        for len in [8usize, 16, 24, 40, 48, 64, 72, 100, 200, 500, 1000, 1024] {
+            let rounds = 2_000_000u32;
+            let time = |f: &dyn Fn(*mut u8, *const u8, usize) -> u32, dst: &mut [u8]| {
+                let started = std::time::Instant::now();
+                for i in 0..rounds {
+                    let skew = (i & 7) as usize;
+                    std::hint::black_box(f(dst.as_mut_ptr(), src[skew..].as_ptr(), std::hint::black_box(len)));
+                }
+                started.elapsed().as_nanos() as f64 / f64::from(rounds)
+            };
+            // SAFETY: as above.
+            let now = |d: *mut u8, s: *const u8, n: usize| unsafe { read_in_place(d, s, n) };
+            let (a, b) = (time(&before, &mut dst), time(&now, &mut dst));
+            println!("{len:5} bytes: before {a:6.2} ns, now {b:6.2} ns ({:+.0}%)", (b / a - 1.0) * 100.0);
+        }
     }
 }
