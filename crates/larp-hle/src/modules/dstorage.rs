@@ -570,16 +570,27 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
 ///
 /// With dedicated E-cores (`ecores >= 4`) the workers live there and every
 /// one may decode; with an explicit `LARP_DSTORAGE_WORKERS` each may too.
-/// Otherwise a quarter of the logical processors, at least one: on a
-/// 16- or 32-thread CPU a burst of streamed reads while driving no longer
-/// puts 12 decodes beside the title's render and the list translators.
-fn decode_slots(workers: usize, parallelism: usize, ecores: usize, explicit: bool) -> usize {
+/// Otherwise half the logical processors, 2 to 8: a quarter (4 on an
+/// 8C/16T CPU, for a store of some 35,000 entries) starved vehicle meshes
+/// and road chunks while driving fast, and 8 still never puts 12 decodes
+/// beside the title's render and the list translators. The workers run at
+/// BELOW_NORMAL priority ([`work`]), so the render threads come first.
+/// `DAIRI_EXP_DSTORAGE_SLOTS=<1..=16>` (`overridden`) sets the count for
+/// A/B runs. Never more than the workers.
+fn decode_slots(workers: usize, parallelism: usize, ecores: usize, explicit: bool, overridden: Option<usize>) -> usize {
     let workers = workers.max(1);
-    if explicit || ecores >= 4 {
+    if let Some(n) = overridden {
+        n.min(workers)
+    } else if explicit || ecores >= 4 {
         workers
     } else {
-        (parallelism / 4).max(1).min(workers)
+        (parallelism / 2).clamp(2, 8).min(workers)
     }
+}
+
+/// `DAIRI_EXP_DSTORAGE_SLOTS`'s value: a count of 1 to 16, else none.
+fn slots_override(value: Option<&str>) -> Option<usize> {
+    value?.trim().parse::<usize>().ok().filter(|n| (1..=16).contains(n))
 }
 
 /// A counting gate over the decodes ([`decode_slots`]).
@@ -670,9 +681,18 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        let slots = decode_slots(started, parallelism, ecores, explicit.is_some());
+        let asked = std::env::var("DAIRI_EXP_DSTORAGE_SLOTS").ok();
+        let overridden = slots_override(asked.as_deref());
+        if asked.is_some() && overridden.is_none() {
+            tracing::warn!(value = ?asked, "dstorage: DAIRI_EXP_DSTORAGE_SLOTS is not a count of 1 to 16; ignored");
+        }
+        let slots = decode_slots(started, parallelism, ecores, explicit.is_some(), overridden);
         let _ = DECODE.set(Slots::new(slots));
-        tracing::debug!(workers = started, decode_slots = slots, "dstorage: workers");
+        if overridden.is_some() {
+            tracing::info!(workers = started, decode_slots = slots, "dstorage: decode slots set by DAIRI_EXP_DSTORAGE_SLOTS");
+        } else {
+            tracing::debug!(workers = started, decode_slots = slots, "dstorage: workers");
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -2016,19 +2036,37 @@ mod queue_tests {
     }
 
     #[test]
-    fn decodes_are_capped_to_a_quarter_of_the_logical_processors() {
+    fn decodes_are_half_the_logical_processors_from_two_to_eight() {
         // 4C/8T: two workers, two decodes (unchanged).
-        assert_eq!(decode_slots(2, 8, 0, false), 2);
-        // 8C/16T with 32 GB: 12 workers read, 4 decode.
-        assert_eq!(decode_slots(12, 16, 0, false), 4);
-        // 16C/32T: 8 decode beside the title.
-        assert_eq!(decode_slots(16, 32, 0, false), 8);
-        // A single-core box still decodes.
-        assert_eq!(decode_slots(1, 1, 0, false), 1);
-        assert_eq!(decode_slots(0, 2, 0, false), 1);
+        assert_eq!(decode_slots(2, 8, 0, false, None), 2);
+        // 8C/16T with 32 GB: 12 workers read, 8 decode (was 4).
+        assert_eq!(decode_slots(12, 16, 0, false, None), 8);
+        // 6C/12T: 6 decode.
+        assert_eq!(decode_slots(8, 12, 0, false, None), 6);
+        // 16C/32T: still 8 beside the title.
+        assert_eq!(decode_slots(16, 32, 0, false, None), 8);
+        // A single-core box still decodes, never past its workers.
+        assert_eq!(decode_slots(1, 1, 0, false, None), 1);
+        assert_eq!(decode_slots(0, 2, 0, false, None), 1);
         // Workers on dedicated E-cores, or set by hand: all of them.
-        assert_eq!(decode_slots(8, 24, 8, false), 8);
-        assert_eq!(decode_slots(12, 16, 0, true), 12);
+        assert_eq!(decode_slots(8, 24, 8, false, None), 8);
+        assert_eq!(decode_slots(12, 16, 0, true, None), 12);
+    }
+
+    #[test]
+    fn the_dstorage_slots_experiment_sets_the_count_for_ab_runs() {
+        assert_eq!(slots_override(None), None);
+        for (value, n) in [("4", 4), (" 8 ", 8), ("12", 12), ("1", 1), ("16", 16)] {
+            assert_eq!(slots_override(Some(value)), Some(n), "{value}");
+        }
+        for bad in ["0", "17", "-1", "eight", ""] {
+            assert_eq!(slots_override(Some(bad)), None, "{bad}");
+        }
+        // The count asked for, over any default, within the workers.
+        assert_eq!(decode_slots(12, 16, 0, false, Some(4)), 4);
+        assert_eq!(decode_slots(12, 16, 0, false, Some(12)), 12);
+        assert_eq!(decode_slots(12, 16, 8, true, Some(4)), 4);
+        assert_eq!(decode_slots(12, 16, 0, false, Some(16)), 12);
     }
 
     #[test]
