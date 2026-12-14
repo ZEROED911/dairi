@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.8.0
+
+A correctness release for descriptors the layer made wrong or left null,
+plus frame-time lows in the session summary. No field run is in these
+notes yet: the new counters and lows are there so the next A/B run can
+show what changed.
+
+### Descriptors
+- **A refused byte-offset view never keeps the old descriptor.** When the
+  driver refused a byte-offset buffer SRV, the slot kept whatever view was
+  there before (another buffer, or a released one). It now gets the
+  element-based view when the range ends at or below 0xFFFFFFC0, else a
+  null view that reads zeros.
+- **Typed UAVs off their buffer's element grid are made.** They were left
+  null, and the title's writes through them were lost. They are now made on
+  the copy's 64 KiB alias lines, as shader-resource views already were. A
+  view that no line puts on an element is still left null.
+- **Texture views that count past their texture are cut to it.** A view
+  whose mip or array count reaches past the texture was left null. It now
+  keeps what the texture has from its first mip or slice. A view that
+  starts past the end, or counts nothing, is still left null. Cube views
+  need six faces, and cube arrays get the whole cubes that are left.
+  Multisampled arrays are checked too. Render-target views stay strict.
+
+### Diagnostics
+- **`fps_low1` and `fps_low01` in `SESSION SUMMARY`.** These are the frame
+  rates of the slowest 1% and 0.1% of frames after start-up, from per-frame
+  times in 0.1 ms buckets. The per-second rates average a hitch away: a
+  130 ms frame in a second of 20 frames still reads 18 fps.
+- **New `SESSION SUMMARY` counters:**
+  - `byteview_by_element` and `byteview_null`: refused byte-offset views
+    and the fallback each got;
+  - `uav_on_grid`: typed UAVs made on an alias line;
+  - `views_clamped`: texture views cut to their texture.
+
 ## 1.7.0
 
 The v1.6.0 field run (901 s): 18.2 fps average, prep 19.5 ms, 26 severe
