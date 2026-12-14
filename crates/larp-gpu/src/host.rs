@@ -1855,6 +1855,8 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("detile_no_scratch", crate::detile_gpu::totals()[2]),
         ("residency_waits", crate::residency::waits()[0]),
         ("residency_cpu_waits", crate::residency::waits()[1]),
+        ("byteview_by_element", crate::byteviews::refused_totals()[0]),
+        ("byteview_null", crate::byteviews::refused_totals()[1]),
     ]
 }
 
@@ -18167,7 +18169,9 @@ mod mips_retire_batch_tests {
                 "cpu_detiles",
                 "detile_no_scratch",
                 "residency_waits",
-                "residency_cpu_waits"
+                "residency_cpu_waits",
+                "byteview_by_element",
+                "byteview_null"
             ]
         );
         let s = super::SessionStats::new();

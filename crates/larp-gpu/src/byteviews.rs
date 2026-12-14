@@ -218,26 +218,95 @@ pub(crate) fn srv(
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
     if made.is_ok() {
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
+        return;
     }
-    if made.is_err() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                error = %windows::core::Error::from(made),
-                format = desc.Format.0,
-                offset = format_args!("{:#x}", by_bytes.offset),
-                size = format_args!("{:#x}", by_bytes.size),
-                stride = by_bytes.stride,
-                flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
-            );
-        });
+    // A refused view must not leave the slot as it was: it would still hold
+    // the view of whatever was there before (another buffer's, or one
+    // released since), which the title's shaders would then read. By element
+    // where Microsoft's runtime takes that, else a null view.
+    let fallback = refused_fallback(by_bytes.offset, by_bytes.size);
+    REFUSED[usize::from(fallback == Refused::Null)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            error = %windows::core::Error::from(made),
+            format = desc.Format.0,
+            offset = format_args!("{:#x}", by_bytes.offset),
+            size = format_args!("{:#x}", by_bytes.size),
+            stride = by_bytes.stride,
+            flags = by_bytes.flags.0,
+            ?fallback,
+            "buffer view by byte offset: refused; made by element instead, or null past the runtime's 4 GiB (said once, counted)"
+        );
+    });
+    match fallback {
+        Refused::ByElement => {
+            // SAFETY: a live buffer and a slot of a heap of ours; the view
+            // ends below the 4 GiB the runtime takes by element.
+            unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
+            crate::shows::wrote(at, Some(buffer), "as a buffer view (by element, its byte offset refused)");
+        }
+        Refused::Null => {
+            let mut null = *desc;
+            null.Anonymous.Buffer.FirstElement = 0;
+            // SAFETY: a slot of a heap of ours; a null resource with a
+            // buffer view's description is a null view (every read zero).
+            unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), at) };
+            crate::shows::wrote(at, None, "as a null buffer view (its byte offset refused)");
+        }
+    }
+}
+
+/// The furthest end Microsoft's runtime takes for a buffer view made by
+/// element (measured, see the module's note: a view ending at 0xFFFFFFC0
+/// is taken, one ending at 0xFFFFFFF0 removes the device).
+const BY_ELEMENT_END_MOST: u64 = 0xFFFF_FFC0;
+
+/// What a buffer view refused by byte offset is made as instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    /// By element, as on a device without byte-offset views.
+    ByElement,
+    /// A null view: by element it would end past what the runtime takes.
+    Null,
+}
+
+/// Buffer views refused by byte offset since the start: made by element
+/// (0), made null (1).
+static REFUSED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`REFUSED`], for the session summary.
+pub(crate) fn refused_totals() -> [u64; 2] {
+    REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// How a view of `size` bytes at byte `offset`, refused by byte offset, is
+/// made instead.
+fn refused_fallback(offset: u64, size: u64) -> Refused {
+    match offset.checked_add(size) {
+        Some(end) if end <= BY_ELEMENT_END_MOST => Refused::ByElement,
+        _ => Refused::Null,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{byte_offset_alignment, byte_offset_view_bounds};
+    use super::{Refused, byte_offset_alignment, byte_offset_view_bounds, refused_fallback};
+
+    #[test]
+    fn a_refused_byte_offset_view_never_leaves_its_slot_as_it_was() {
+        // Inside the runtime's 4 GiB by element: made by element.
+        assert_eq!(refused_fallback(0, 0), Refused::ByElement);
+        assert_eq!(refused_fallback(0x1000, 0x100), Refused::ByElement);
+        assert_eq!(refused_fallback(0xFFFF_FF00, 0xC0), Refused::ByElement);
+        // Ending one dword past it (the measured removal), far past it, or
+        // an end that overflows: a null view, never the old one.
+        assert_eq!(refused_fallback(0xFFFF_FF00, 0xC4), Refused::Null);
+        assert_eq!(refused_fallback(0xFFFF_FFF0, 0), Refused::Null);
+        assert_eq!(refused_fallback(5 << 30, 64), Refused::Null);
+        assert_eq!(refused_fallback(u64::MAX, 1), Refused::Null);
+        assert_eq!(refused_fallback(1, u64::MAX), Refused::Null);
+    }
 
     #[test]
     fn byte_offset_alignment_and_bounds_support_unaligned_8_and_12_byte_views() {
