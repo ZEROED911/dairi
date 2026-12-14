@@ -111,8 +111,8 @@ static JOURNALS: [RwLock<crate::shadow::cold_skip::Written>; JOURNAL_SHARDS] =
     [const { RwLock::new(crate::shadow::cold_skip::Written::new()) }; JOURNAL_SHARDS];
 /// With `LARP_DIRTY_4K`: `(last_ask, prev_ask, mask_4k)` per 64 KiB page for
 /// writes reported by `GetWriteWatch`, sharded identically to [`JOURNALS`].
-static SUB_JOURNALS: [RwLock<BTreeMap<usize, (u64, u64, u16)>>; JOURNAL_SHARDS] =
-    [const { RwLock::new(BTreeMap::new()) }; JOURNAL_SHARDS];
+static SUB_JOURNALS: [RwLock<crate::shadow::cold_skip::Striped<(u64, u64, u16)>>; JOURNAL_SHARDS] =
+    [const { RwLock::new(crate::shadow::cold_skip::Striped::new()) }; JOURNAL_SHARDS];
 /// In-flight guarded write notes between `guard()` releasing `GUARDS` and
 /// `journal_record_and_read_marked()` updating `JOURNALS`, per journal shard.
 static PENDING_JOURNAL_NOTES: [AtomicUsize; JOURNAL_SHARDS] =
@@ -139,8 +139,8 @@ pub(crate) fn subpages(start: usize, end: usize) -> Vec<(usize, u64, u64, u16)> 
             .read()
             .unwrap_or_else(|e| e.into_inner());
         return sub
-            .range(first..last)
-            .map(|(&p, &(a, b, m))| (p, a, b, m))
+            .range(first, last)
+            .map(|(p, &(a, b, m))| (p, a, b, m))
             .collect();
     }
     let mut out = Vec::new();
@@ -150,7 +150,7 @@ pub(crate) fn subpages(start: usize, end: usize) -> Vec<(usize, u64, u64, u16)> 
         let sub = SUB_JOURNALS[stripe & (JOURNAL_SHARDS - 1)]
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        out.extend(sub.range(lo..hi).map(|(&p, &(a, b, m))| (p, a, b, m)));
+        out.extend(sub.range(lo, hi).map(|(p, &(a, b, m))| (p, a, b, m)));
     }
     out
 }
@@ -244,14 +244,14 @@ fn journal_record_and_read(
 }
 
 fn record_sub_entry(
-    sub: &mut BTreeMap<usize, (u64, u64, u16)>,
+    sub: &mut crate::shadow::cold_skip::Striped<(u64, u64, u16)>,
     page: usize,
     now: u64,
     before: u64,
     mask: u16,
 ) {
     if before == now {
-        if let Some(entry) = sub.get_mut(&page)
+        if let Some(entry) = sub.get_mut(page)
             && entry.0 == now
         {
             entry.2 |= mask;
@@ -264,12 +264,12 @@ fn record_sub_entry(
 /// Promotes or resets sub-page tracking on non-kernel whole-page writes so a
 /// dirty byte can never be skipped by a stale 4 KiB bitmask.
 fn promote_sub_whole(
-    sub: &mut BTreeMap<usize, (u64, u64, u16)>,
+    sub: &mut crate::shadow::cold_skip::Striped<(u64, u64, u16)>,
     page: usize,
     now: u64,
     before: u64,
 ) {
-    if let Some(entry) = sub.get_mut(&page) {
+    if let Some(entry) = sub.get_mut(page) {
         let prev = if entry.0 == now { entry.1 } else { before };
         *entry = (now, prev, u16::MAX);
     }
@@ -422,10 +422,7 @@ fn journal_clear_range(first: usize, last: usize) {
         }
         if dirty4k() {
             let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<usize> = sub.range(lo..hi).map(|(&p, _)| p).collect();
-            for p in keys {
-                sub.remove(&p);
-            }
+            sub.clear_range(lo, hi);
         }
     }
 }

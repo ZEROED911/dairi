@@ -200,6 +200,77 @@ impl Written {
     }
 }
 
+/// A map of pages to `T` kept as [`Written`] keeps its pages: flat 64 MiB
+/// stripes found by a binary search, the last one used first. A page holds
+/// a value when its slot is not `T::default()` (the values put in never
+/// are).
+pub(crate) struct Striped<T> {
+    stripes: Vec<(usize, Box<[T]>)>,
+    last: usize,
+}
+
+impl<T: Copy + Default + PartialEq> Striped<T> {
+    pub(crate) const fn new() -> Self {
+        Striped { stripes: Vec::new(), last: 0 }
+    }
+
+    fn find(&self, index: usize) -> Option<usize> {
+        if self.stripes.get(self.last).is_some_and(|s| s.0 == index) {
+            return Some(self.last);
+        }
+        self.stripes.binary_search_by_key(&index, |s| s.0).ok()
+    }
+
+    /// The value at `page`, to change in place, if it holds one.
+    pub(crate) fn get_mut(&mut self, page: usize) -> Option<&mut T> {
+        let i = self.find(page / STRIPE_PAGES)?;
+        self.last = i;
+        let v = &mut self.stripes[i].1[page % STRIPE_PAGES];
+        (*v != T::default()).then_some(v)
+    }
+
+    /// Puts `value` at `page`.
+    pub(crate) fn insert(&mut self, page: usize, value: T) {
+        let index = page / STRIPE_PAGES;
+        let i = match self.find(index) {
+            Some(i) => i,
+            None => {
+                let i = self.stripes.partition_point(|s| s.0 < index);
+                self.stripes.insert(i, (index, vec![T::default(); STRIPE_PAGES].into_boxed_slice()));
+                i
+            }
+        };
+        self.last = i;
+        self.stripes[i].1[page % STRIPE_PAGES] = value;
+    }
+
+    /// Forgets the values of `[first, last)`.
+    #[cfg(test)]
+    pub(crate) fn clear_range(&mut self, first: usize, last: usize) {
+        for (index, slots) in &mut self.stripes {
+            let base = *index * STRIPE_PAGES;
+            for page in first.max(base)..last.min(base + STRIPE_PAGES) {
+                slots[page - base] = T::default();
+            }
+        }
+    }
+
+    /// The pages of `[first, last)` holding values, in order.
+    pub(crate) fn range(&self, first: usize, last: usize) -> impl Iterator<Item = (usize, &T)> {
+        let (lo, hi) = (first / STRIPE_PAGES, last.saturating_sub(1) / STRIPE_PAGES);
+        let from = if first < last { self.stripes.partition_point(|s| s.0 < lo) } else { self.stripes.len() };
+        self.stripes[from..].iter().take_while(move |s| s.0 <= hi).flat_map(move |(index, slots)| {
+            let base = index * STRIPE_PAGES;
+            let (a, b) = (first.max(base) - base, last.min(base + STRIPE_PAGES) - base);
+            slots[a..b]
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v != T::default())
+                .map(move |(i, v)| (base + a + i, v))
+        })
+    }
+}
+
 /// Pages `[first, last]` split at 2 MiB chunk boundaries.
 pub(crate) fn spans(first: usize, last: usize) -> impl Iterator<Item = Range<usize>> {
     (first / CHUNK_PAGES..=last / CHUNK_PAGES).map(move |chunk| {
@@ -519,6 +590,50 @@ mod tests {
                 assert_eq!(w.any_in(a, b, |_, v| v > past), want.iter().any(|&(_, v)| v > past));
             }
         }
+    }
+
+    /// The paged map answers as an ordered map of the same values.
+    #[test]
+    fn a_striped_map_answers_as_an_ordered_map_does() {
+        let mut striped: Striped<(u64, u64, u16)> = Striped::new();
+        let mut map: BTreeMap<usize, (u64, u64, u16)> = BTreeMap::new();
+        let mut x: u64 = 0x1234_5678_9abc_def1;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for now in 1..10_000u64 {
+            let page = [5usize, 69, 2000][next(3)] * STRIPE_PAGES + next(STRIPE_PAGES);
+            match next(3) {
+                0 => {
+                    if let (Some(a), Some(b)) = (striped.get_mut(page), map.get_mut(&page)) {
+                        assert_eq!(*a, *b);
+                        a.2 |= 1 << (now % 16);
+                        b.2 |= 1 << (now % 16);
+                    } else {
+                        assert_eq!(striped.get_mut(page).is_none(), !map.contains_key(&page));
+                    }
+                }
+                _ => {
+                    let v = (now, now / 2, (now % 16) as u16);
+                    striped.insert(page, v);
+                    map.insert(page, v);
+                }
+            }
+            if now % 50 == 0 {
+                let (a, b) = (page.saturating_sub(next(2500)), page + next(2500));
+                let got: Vec<_> = striped.range(a, b).map(|(p, v)| (p, *v)).collect();
+                let want: Vec<_> = map.range(a..b).map(|(&p, &v)| (p, v)).collect();
+                assert_eq!(got, want);
+            }
+        }
+        assert_eq!(striped.range(7, 7).count(), 0);
+        let before = striped.range(0, usize::MAX).count();
+        striped.clear_range(5 * STRIPE_PAGES, 6 * STRIPE_PAGES);
+        let removed: Vec<usize> = map.range(5 * STRIPE_PAGES..6 * STRIPE_PAGES).map(|(&p, _)| p).collect();
+        assert_eq!(striped.range(0, usize::MAX).count(), before - removed.len());
     }
 
     /// `cargo test --release -p larp-gpu --lib cold_skip -- --ignored --nocapture`:
