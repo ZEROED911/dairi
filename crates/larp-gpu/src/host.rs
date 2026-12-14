@@ -1741,7 +1741,9 @@ static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
-    if us > 0 && (slot == HITCH_PREP || slot == HITCH_THIN_WAIT || hitch_threshold_us() != 0) {
+    // Prep, thin-list and heap-feed waits are always counted: the F9 panel
+    // and the session summary show their averages.
+    if us > 0 && (slot == HITCH_PREP || slot == HITCH_THIN_WAIT || slot == HITCH_HEAPFEED || hitch_threshold_us() != 0) {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
 }
@@ -14654,6 +14656,9 @@ struct Meter {
     caption: Option<Vec<u16>>,
     plots: Plots,
     hitches: HitchAggregator,
+    /// Microseconds waited this second for thin lists and for the heap's
+    /// feed ([`HITCH_THIN_WAIT`], [`HITCH_HEAPFEED`]), for their averages.
+    waits_us: [u64; 2],
 }
 
 impl Meter {
@@ -14671,6 +14676,7 @@ impl Meter {
             caption: None,
             plots: Plots::new(),
             hitches: HitchAggregator::new(now),
+            waits_us: [0; 2],
         }
     }
 
@@ -14713,6 +14719,8 @@ impl Meter {
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
+        self.waits_us[0] = self.waits_us[0].saturating_add(h_us[HITCH_THIN_WAIT]);
+        self.waits_us[1] = self.waits_us[1].saturating_add(h_us[HITCH_HEAPFEED]);
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
@@ -14905,6 +14913,8 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb, cpu, gpu);
+        let [thin_wait_ms, heapfeed_ms] = std::mem::take(&mut self.waits_us).map(|us| us as f64 / 1e3 / frames);
+        crate::overlay::perf::waits_second(thin_wait_ms, heapfeed_ms);
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);

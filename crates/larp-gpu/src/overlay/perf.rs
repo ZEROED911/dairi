@@ -146,6 +146,17 @@ static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 static CPU_PREP_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 static GPU_WAIT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// The last second's per-frame milliseconds waited for thin lists and for
+/// the heap's feed, as f32 bits (NaN before the first).
+static THIN_WAIT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+static HEAPFEED_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The waits of the second just counted (`host`'s meter).
+pub(crate) fn waits_second(thin_wait_ms: f64, heapfeed_ms: f64) {
+    THIN_WAIT_MS.store((thin_wait_ms as f32).to_bits(), Ordering::Relaxed);
+    HEAPFEED_MS.store((heapfeed_ms as f32).to_bits(), Ordering::Relaxed);
+}
+
 /// The frame line's figures of the second just counted (`host`'s meter).
 pub(crate) fn second(busy_percent: f64, copied_mb: f64, cpu_prep_ms: f64, gpu_wait_ms: f64) {
     BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
@@ -388,7 +399,7 @@ mod sampler {
 
     use super::super::{Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, mark_shown, prepare_corner};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, CPU_PREP_MS, GPU_WAIT_MS, Ordering, PRESENTS, Size, TOGGLES, toggles};
+    use super::{BUSY, COPIED, CPU_PREP_MS, GPU_WAIT_MS, HEAPFEED_MS, Ordering, PRESENTS, Size, THIN_WAIT_MS, TOGGLES, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -816,6 +827,9 @@ mod sampler {
                 if let Some((label, value, tone)) = compact_pacing_row(cpu_prep, gpu_wait) {
                     rows.push(line(label, value, tone));
                 }
+                if let Some((label, value, tone)) = waits_row(last_waits()) {
+                    rows.push(line(label, value, tone));
+                }
                 return Panel { columns: COLUMNS, rows };
             }
             // Live 120-frame frametime sparkline in Crimson Carbon #e11d48
@@ -859,6 +873,9 @@ mod sampler {
                 for (label, value, tone) in pacing {
                     rows.push(line(label, value, tone));
                 }
+            }
+            if let Some((label, value, tone)) = waits_row(last_waits()) {
+                rows.push(line(label, value, tone));
             }
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
@@ -1008,13 +1025,39 @@ mod sampler {
         }
     }
 
-    /// Compact single-line CPU prep vs GPU wait readout for the Simple F9 HUD.
+    /// Compact single-line readout for the Simple F9 HUD: CPU submission
+    /// prep and the CPU's wait for the GPU (`SUBMISSION_US[1]`), which is
+    /// not the GPU's busy time, hence "GWt".
     fn compact_pacing_row(cpu_prep_ms: f32, gpu_wait_ms: f32) -> Option<(&'static str, String, Tone)> {
         if cpu_prep_ms.is_nan() || gpu_wait_ms.is_nan() {
             return None;
         }
         let (_, tone) = bottleneck_tag(cpu_prep_ms, gpu_wait_ms);
-        Some(("CPU/GPU", format!("{cpu_prep_ms:.1} / {gpu_wait_ms:.1} ms"), tone))
+        Some(("Prep/GWt", format!("{cpu_prep_ms:.1} / {gpu_wait_ms:.1} ms"), tone))
+    }
+
+    /// The last second's per-frame thin-list and heap-feed waits.
+    fn last_waits() -> (f32, f32) {
+        let [thin, heap] = [&THIN_WAIT_MS, &HEAPFEED_MS].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+        (thin, heap)
+    }
+
+    /// Per-frame ms waited for thin lists to be recorded and for the heap's
+    /// feed (`Thin/Heap`), in both F9 HUDs (<= 30 cols); amber from 5 ms,
+    /// crimson from 20 ms.
+    fn waits_row((thin_ms, heap_ms): (f32, f32)) -> Option<(&'static str, String, Tone)> {
+        if thin_ms.is_nan() || heap_ms.is_nan() {
+            return None;
+        }
+        let worst = thin_ms.max(heap_ms);
+        let tone = if worst >= 20.0 {
+            Tone::Rgb(CRIMSON_RGB)
+        } else if worst >= 5.0 {
+            Tone::Rgb(AMBER_RGB)
+        } else {
+            Tone::Value
+        };
+        Some(("Thin/Heap", format!("{thin_ms:.1} / {heap_ms:.1} ms"), tone))
     }
 
     /// Detailed CPU prep vs GPU wait bottleneck rows for the Full F9 HUD (<= 30 cols).
@@ -1118,6 +1161,20 @@ mod sampler {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn thin_heap_row_shows_both_waits_within_columns_and_prep_row_says_gpu_wait() {
+            assert!(waits_row((f32::NAN, 1.0)).is_none());
+            assert!(waits_row((1.0, f32::NAN)).is_none());
+            assert_eq!(waits_row((0.4, 1.2)), Some(("Thin/Heap", "0.4 / 1.2 ms".to_owned(), Tone::Value)));
+            assert_eq!(waits_row((32.4, 10.8)).map(|r| r.2), Some(Tone::Rgb(CRIMSON_RGB)));
+            assert_eq!(waits_row((2.0, 6.9)).map(|r| r.2), Some(Tone::Rgb(AMBER_RGB)));
+            for (thin, heap) in [(0.0f32, 0.0f32), (32.4, 10.8), (869.0, 999.9), (1234.5, 4321.0)] {
+                let (label, value, _) = waits_row((thin, heap)).unwrap();
+                assert!(label.len() + 1 + value.len() <= COLUMNS as usize, "row too wide: {label} {value}");
+            }
+            assert_eq!(compact_pacing_row(20.5, 0.0).unwrap().0, "Prep/GWt");
         }
 
         #[test]
