@@ -444,12 +444,16 @@ mod env_var_tests {
         for value in ["0", "off", "FALSE", "no", " 0 ", "\"0\"", "'off'"] {
             assert!(!exp_default_on(Some(value)), "{value}");
         }
-        // The three flipped experiments read so (none set in this test run).
-        for name in ["SENDPREP_CPU_BOUND", "THIN_SHARDS8", "THIN_FAST_PROMOTE"] {
+        // The two default-on experiments read so (none set in this test run).
+        for name in ["THIN_SHARDS8", "THIN_FAST_PROMOTE"] {
             if std::env::var_os(format!("DAIRI_EXP_{name}")).is_none() {
                 assert!(exp_flag_default_on(name), "{name} is on by default");
                 assert!(!exp_flag(name), "a default-off read of {name} stays off");
             }
+        }
+        // The CPU-bound send bypass is back to opt-in (read with `exp_flag`).
+        if std::env::var_os("DAIRI_EXP_SENDPREP_CPU_BOUND").is_none() {
+            assert!(!exp_flag("SENDPREP_CPU_BOUND"));
         }
     }
 
