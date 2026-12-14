@@ -706,19 +706,56 @@ fn frame_upload_budget(backlog: u64, frame_ms: f32) -> u64 {
 const SMALL_FIRST: u64 = 4 << 20;
 
 /// The title's frames of late, in ms as f32 bits (0 before the first two
-/// drains of different frames): [`frame_upload_budget`], [`kept_grace_frames`].
+/// drains of different frames): [`frame_upload_budget`].
 static RECENT_FRAME_MS: AtomicU32 = AtomicU32::new(0);
 
 fn recent_frame_ms() -> f32 {
     f32::from_bits(RECENT_FRAME_MS.load(Relaxed))
 }
 
+/// Whether `format` is block-compressed (BC1-BC7): its rows are of 4x4
+/// blocks, its footprint's `RowPitch` one row of blocks.
+fn block_compressed(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    matches!(
+        format,
+        DXGI_FORMAT_BC1_TYPELESS
+            | DXGI_FORMAT_BC1_UNORM
+            | DXGI_FORMAT_BC1_UNORM_SRGB
+            | DXGI_FORMAT_BC2_TYPELESS
+            | DXGI_FORMAT_BC2_UNORM
+            | DXGI_FORMAT_BC2_UNORM_SRGB
+            | DXGI_FORMAT_BC3_TYPELESS
+            | DXGI_FORMAT_BC3_UNORM
+            | DXGI_FORMAT_BC3_UNORM_SRGB
+            | DXGI_FORMAT_BC4_TYPELESS
+            | DXGI_FORMAT_BC4_UNORM
+            | DXGI_FORMAT_BC4_SNORM
+            | DXGI_FORMAT_BC5_TYPELESS
+            | DXGI_FORMAT_BC5_UNORM
+            | DXGI_FORMAT_BC5_SNORM
+            | DXGI_FORMAT_BC6H_TYPELESS
+            | DXGI_FORMAT_BC6H_UF16
+            | DXGI_FORMAT_BC6H_SF16
+            | DXGI_FORMAT_BC7_TYPELESS
+            | DXGI_FORMAT_BC7_UNORM
+            | DXGI_FORMAT_BC7_UNORM_SRGB
+    )
+}
+
+/// The bytes one footprint uploads: `RowPitch` per row, where a
+/// block-compressed format's rows are of 4-pixel-high blocks (its `Height`
+/// is in pixels, so counting it as rows made every BCn level four times
+/// its size).
+fn footprint_bytes(f: &D3D12_SUBRESOURCE_FOOTPRINT) -> u64 {
+    let rows = if block_compressed(f.Format) { f.Height.div_ceil(4) } else { f.Height };
+    u64::from(f.RowPitch) * u64::from(rows) * u64::from(f.Depth.max(1))
+}
+
 /// The bytes an op uploads from upload memory: its footprints' (card
 /// copies between textures and exchanges upload none).
 fn op_upload_bytes(op: &Op) -> u64 {
-    let bytes = |f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| {
-        u64::from(f.Footprint.RowPitch) * u64::from(f.Footprint.Height) * u64::from(f.Footprint.Depth.max(1))
-    };
+    let bytes = |f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| footprint_bytes(&f.Footprint);
     match op {
         Op::Upload { copies, .. } => copies.iter().map(|(_, f)| bytes(f)).sum(),
         Op::GpuUpload { prepared, .. } => bytes(&prepared.footprint),
@@ -793,6 +830,34 @@ fn pace<T>(ops: Vec<T>, bytes: impl Fn(&T) -> u64, keys: impl Fn(&T) -> [usize; 
     (send, left, sent)
 }
 
+/// Whether uploads are paced to a frame budget at all: opt-in by
+/// `DAIRI_EXP_MIPS_PACE=1`. By default every drain sends all that is
+/// queued, as up to v1.4.0: pacing left road and vehicle levels a frame or
+/// more behind at driving speed while the copies cost 0.1-0.2 ms a frame.
+fn pacing_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::exp_flag("MIPS_PACE"))
+}
+
+/// Splits a drain's `ops` (`backlog` upload bytes in all) into those sent
+/// now and those left: all of them without pacing or when they fit the
+/// frame's budget (`used` of `budget`), else [`pace`]. Returns the bytes
+/// sent too.
+fn split_drain<T>(
+    ops: Vec<T>,
+    pacing: bool,
+    backlog: u64,
+    bytes: impl Fn(&T) -> u64,
+    keys: impl Fn(&T) -> [usize; 2],
+    used: u64,
+    budget: u64,
+) -> (Vec<T>, Vec<T>, u64) {
+    if !pacing || used + backlog <= budget {
+        return (ops, Vec::new(), backlog);
+    }
+    pace(ops, bytes, keys, used, budget)
+}
+
 /// Ops left for a later frame by the upload budget since the start, in
 /// every build (the session summary's `mips_paced`).
 static PACED_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -832,12 +897,7 @@ pub(crate) fn take() -> Vec<Op> {
         *f = (frame, 0, Some(now));
     }
     let budget = frame_upload_budget(backlog, recent_frame_ms());
-    // All of it fits the frame's budget (every ordinary frame): as before.
-    if f.1 + backlog <= budget {
-        f.1 += backlog;
-        return ops;
-    }
-    let (send, left, sent) = pace(ops, op_upload_bytes, op_keys, f.1, budget);
+    let (send, left, sent) = split_drain(ops, pacing_on(), backlog, op_upload_bytes, op_keys, f.1, budget);
     f.1 += sent;
     if !left.is_empty() {
         add(PACED, left.len() as u64);
@@ -2083,22 +2143,11 @@ const GOING_FRAMES: u64 = 3;
 /// Frames a texture just kept stays in the store before the ceiling may drop
 /// it: a road's or a street's levels let go as the camera passes are asked
 /// for again moments later, and a texture dropped the frame it was kept was
-/// read, detiled and uploaded again (a thrash at driving speed).
-const KEPT_GRACE_FRAMES: u64 = 30;
-/// The grace in wall time at most: 30 frames at ~18 fps held textures
-/// behind the camera for ~1.6 s.
-const KEPT_GRACE_MS: f32 = 450.0;
-
-/// The grace's frames at frames of `frame_ms`: [`KEPT_GRACE_MS`] of them, at
-/// least one and at most [`KEPT_GRACE_FRAMES`] (all of them before a frame
-/// time is known).
-fn kept_grace_frames(frame_ms: f32) -> u64 {
-    if frame_ms > 0.0 {
-        ((KEPT_GRACE_MS / frame_ms) as u64).clamp(1, KEPT_GRACE_FRAMES)
-    } else {
-        KEPT_GRACE_FRAMES
-    }
-}
+/// read, detiled and uploaded again (a thrash at driving speed). Three
+/// frames at the most: a longer grace (30 frames, ~1.6 s at ~18 fps) kept
+/// textures behind the camera over the ceiling while those ahead of it
+/// waited for room.
+const KEPT_GRACE_FRAMES: u64 = 3;
 
 /// Whether the least recently kept texture, kept in frame `kept_frame`, is
 /// spared at frame `frame` ([`KEPT_GRACE_FRAMES`]). The grace is a
@@ -2106,11 +2155,11 @@ fn kept_grace_frames(frame_ms: f32) -> u64 {
 /// kept bytes pass twice the ceiling, with no ceiling (no budget), and at
 /// streaming pressure level 2 or more (`crate::cardmem`: paging); emergency
 /// purges and compaction never look at it.
-fn kept_grace(kept_frame: u64, frame: u64, kept_bytes: u64, limit: u64, pressure: u32, grace_frames: u64) -> bool {
+fn kept_grace(kept_frame: u64, frame: u64, kept_bytes: u64, limit: u64, pressure: u32) -> bool {
     pressure < 2
         && limit != 0
         && kept_bytes <= limit.saturating_mul(2)
-        && frame.saturating_sub(kept_frame) < grace_frames
+        && frame.saturating_sub(kept_frame) < KEPT_GRACE_FRAMES
 }
 
 /// A texture of the store.
@@ -2274,8 +2323,7 @@ impl Store {
     fn drop_oldest_graced(&mut self, frame: u64, pressure: u32) -> Option<u64> {
         let (_, name) = self.kept.first_key_value()?;
         let kept_frame = self.by_name.get(name).map_or(0, |s| s.kept_frame);
-        let grace_frames = kept_grace_frames(recent_frame_ms());
-        if kept_grace(kept_frame, frame, self.kept_bytes, self.limit, pressure, grace_frames) {
+        if kept_grace(kept_frame, frame, self.kept_bytes, self.limit, pressure) {
             add(KEPT_GRACED, 1);
             return None;
         }
@@ -3908,14 +3956,54 @@ mod upload_pacing_tests {
         assert_eq!(frame_ms_between(u64::MAX, 3, 5.0), None);
     }
 
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    /// A footprint of `format`, `width` x `height` pixels, with D3D12's
+    /// 256-byte row pitch alignment.
+    fn footprint(format: DXGI_FORMAT, width: u32, height: u32, bytes_per_row_unit: u32) -> D3D12_SUBRESOURCE_FOOTPRINT {
+        let row = if block_compressed(format) { width.div_ceil(4) * bytes_per_row_unit } else { width * bytes_per_row_unit };
+        D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: width, Height: height, Depth: 1, RowPitch: row.next_multiple_of(256) }
+    }
+
     #[test]
-    fn grace_frames_follow_frame_time_up_to_thirty() {
-        assert_eq!(kept_grace_frames(0.0), KEPT_GRACE_FRAMES, "no frame time yet: as before");
-        assert_eq!(kept_grace_frames(f32::NAN), KEPT_GRACE_FRAMES);
-        assert_eq!(kept_grace_frames(8.3), KEPT_GRACE_FRAMES, "120 fps: 30 frames are ~250 ms");
-        assert_eq!(kept_grace_frames(16.7), 26);
-        assert_eq!(kept_grace_frames(55.0), 8);
-        assert_eq!(kept_grace_frames(1000.0), 1);
+    fn a_bc7_level_counts_its_block_rows_not_its_pixel_rows() {
+        // 1024x1024: BC7 is 16 bytes a 4x4 block (1 MiB), RGBA8 4 bytes a pixel (4 MiB).
+        let bc7 = footprint(DXGI_FORMAT_BC7_UNORM_SRGB, 1024, 1024, 16);
+        let rgba8 = footprint(DXGI_FORMAT_R8G8B8A8_UNORM, 1024, 1024, 4);
+        assert_eq!(footprint_bytes(&bc7), 1 << 20);
+        assert_eq!(footprint_bytes(&rgba8), 4 << 20);
+        // BC1 (8 bytes a block) at 2048x2048: 2 MiB, not 8.
+        assert_eq!(footprint_bytes(&footprint(DXGI_FORMAT_BC1_UNORM, 2048, 2048, 8)), 2 << 20);
+        // A level smaller than a block is one row of blocks.
+        assert_eq!(footprint_bytes(&footprint(DXGI_FORMAT_BC3_UNORM, 2, 2, 16)), 256);
+        for format in [DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_TYPELESS] {
+            assert!(block_compressed(format), "{format:?}");
+        }
+        for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN] {
+            assert!(!block_compressed(format), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn by_default_a_drain_sends_everything_queued_unpaced() {
+        // A burst of eight 64 MB levels, each then shown, far past any budget.
+        let mut ops: Vec<T> = Vec::new();
+        for t in 1..=8 {
+            ops.push((t, 0, 64 * MB));
+            ops.push((t, 1000 + t, 0));
+        }
+        let backlog = 8 * 64 * MB;
+        let (send, left, sent) = split_drain(ops.clone(), false, backlog, |o| o.2, |o| [o.0, o.1], 100 * MB, 64 * MB);
+        assert_eq!(send, ops, "everything goes, in queue order");
+        assert!(left.is_empty());
+        assert_eq!(sent, backlog);
+        // Opted in (DAIRI_EXP_MIPS_PACE=1): paced to the budget as before.
+        let (send, left, _) = split_drain(ops.clone(), true, backlog, |o| o.2, |o| [o.0, o.1], 0, 128 * MB);
+        assert_eq!(send.len(), 4);
+        assert_eq!(left.len(), 12);
+        // A drain within the budget is never split, paced or not.
+        let small: Vec<T> = vec![(1, 0, MB), (1, 1001, 0)];
+        assert_eq!(split_drain(small.clone(), true, MB, |o| o.2, |o| [o.0, o.1], 0, 64 * MB).0, small);
     }
 
     #[test]
@@ -4023,25 +4111,21 @@ mod kept_grace_tests {
     #[test]
     fn the_grace_is_a_hysteresis_band_that_pressure_and_no_budget_end() {
         let mb = 1 << 20;
-        let g = KEPT_GRACE_FRAMES;
-        assert!(kept_grace(100, 100, 150 * mb, 100 * mb, 0, g), "just kept");
-        assert!(kept_grace(100, 100 + KEPT_GRACE_FRAMES - 1, 150 * mb, 100 * mb, 1, g));
-        assert!(!kept_grace(100, 100 + KEPT_GRACE_FRAMES, 150 * mb, 100 * mb, 0, g), "grace over");
-        assert!(!kept_grace(100, 100, 201 * mb, 100 * mb, 0, g), "past twice the ceiling");
-        assert!(!kept_grace(100, 100, 150 * mb, 100 * mb, 2, g), "paging");
-        assert!(!kept_grace(100, 100, 150 * mb, 0, 0, g), "no budget: nothing kept");
-        // At ~18 fps the grace is 8 frames (~450 ms), not 30 (~1.6 s).
-        let slow = kept_grace_frames(55.0);
-        assert_eq!(slow, 8);
-        assert!(kept_grace(100, 107, 150 * mb, 100 * mb, 0, slow));
-        assert!(!kept_grace(100, 108, 150 * mb, 100 * mb, 0, slow), "grace over at ~450 ms");
+        assert!(KEPT_GRACE_FRAMES <= 3, "a grace past 3 frames starves textures ahead of the camera");
+        assert!(kept_grace(100, 100, 150 * mb, 100 * mb, 0), "just kept");
+        assert!(kept_grace(100, 100 + KEPT_GRACE_FRAMES - 1, 150 * mb, 100 * mb, 1));
+        assert!(!kept_grace(100, 100 + KEPT_GRACE_FRAMES, 150 * mb, 100 * mb, 0), "grace over");
+        assert!(!kept_grace(100, 103, 150 * mb, 100 * mb, 0), "over 3 frames after the keep");
+        assert!(!kept_grace(100, 100, 201 * mb, 100 * mb, 0), "past twice the ceiling");
+        assert!(!kept_grace(100, 100, 150 * mb, 100 * mb, 2), "paging");
+        assert!(!kept_grace(100, 100, 150 * mb, 0, 0), "no budget: nothing kept");
     }
 
     #[test]
     fn a_texture_just_kept_is_not_dropped_until_its_grace_ends() {
         let mut store = Store { limit: 100, ..Store::default() };
         let old = keep(&mut store, 1, 60, 10);
-        let fresh = keep(&mut store, 2, 60, 95);
+        let fresh = keep(&mut store, 2, 60, 98);
         let newest = keep(&mut store, 3, 60, 99);
         // Over the ceiling (180 of 100): the old one goes; the next is in its
         // grace, so the store stays over the ceiling, within the band.
@@ -4050,7 +4134,7 @@ mod kept_grace_tests {
         assert!(store.by_name.contains_key(&fresh) && store.by_name.contains_key(&newest));
         assert_eq!(store.kept_bytes, 120);
         // Once its grace is over it goes, down to the ceiling.
-        store.trim_to_limit(95 + KEPT_GRACE_FRAMES);
+        store.trim_to_limit(98 + KEPT_GRACE_FRAMES);
         assert!(!store.by_name.contains_key(&fresh));
         assert!(store.by_name.contains_key(&newest));
         assert_eq!(store.kept_bytes, 60);
