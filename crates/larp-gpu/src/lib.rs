@@ -146,7 +146,7 @@ pub use host::{
     FastHash, FastMap, FastSet, alt_enter, ask_display_mode, display_mode_status,
     on_background_thread, on_every_report, on_failure, on_frame_thread,
     on_latency_critical_thread, private_commit, set_frame_threads, set_offline_probe,
-    trim_working_set, on_report, on_window_input, window_input, log_session_summary,
+    trim_working_set, on_report, on_window_input, window_input, log_session_summary, note_dstorage_slot_wait,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,15 +328,28 @@ pub fn exp_flag(name: &str) -> bool {
     std::env::var(format!("DAIRI_EXP_{name}")).is_ok_and(|v| exp_value_on(&v))
 }
 
-/// The `DAIRI_EXP_*` experiments turned on, by name and sorted, for the
-/// session summary.
+/// The `DAIRI_EXP_*` experiments set, sorted, for the session summary: by
+/// name when on ("1", "on", "true", "yes"), as `NAME=value` when set to a
+/// value of their own (a count such as `DAIRI_EXP_DSTORAGE_SLOTS=8`); not
+/// when off or empty.
 pub fn exp_flags_on() -> Vec<String> {
     exp_flags_in(std::env::vars())
 }
 
 fn exp_flags_in(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
-    let mut on: Vec<String> =
-        vars.filter(|(k, v)| k.to_ascii_uppercase().starts_with("DAIRI_EXP_") && exp_value_on(v)).map(|(k, _)| k).collect();
+    let mut on: Vec<String> = vars
+        .filter(|(k, _)| k.to_ascii_uppercase().starts_with("DAIRI_EXP_"))
+        .filter_map(|(k, v)| {
+            let value = v.trim();
+            if exp_value_on(value) {
+                Some(k)
+            } else if value.is_empty() || matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+                None
+            } else {
+                Some(format!("{k}={value}"))
+            }
+        })
+        .collect();
     on.sort();
     on
 }
@@ -359,11 +372,16 @@ mod env_var_tests {
             ("DAIRI_EXP_SENDPREP_CPU_BOUND", "on"),
             ("DAIRI_EXP_THIN_FAST_PROMOTE", "0"),
             ("DAIRI_EXP_EMPTY", ""),
+            ("DAIRI_EXP_DSTORAGE_SLOTS", " 8 "),
+            ("DAIRI_EXP_OFF_WORD", "off"),
             ("DAIRI_HITCH_MS", "1"),
             ("LARP_EXP_OLD", "1"),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned()));
-        assert_eq!(exp_flags_in(vars.into_iter()), ["DAIRI_EXP_SENDPREP_CPU_BOUND", "DAIRI_EXP_THIN_SHARDS8"]);
+        assert_eq!(
+            exp_flags_in(vars.into_iter()),
+            ["DAIRI_EXP_DSTORAGE_SLOTS=8", "DAIRI_EXP_SENDPREP_CPU_BOUND", "DAIRI_EXP_THIN_SHARDS8"]
+        );
         for on in ["1", " yes ", "TRUE", "On"] {
             assert!(exp_value_on(on), "{on}");
         }

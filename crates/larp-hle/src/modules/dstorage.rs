@@ -606,8 +606,13 @@ impl Slots {
 
     fn take(&self) -> SlotHeld<'_> {
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        while *free == 0 {
-            free = self.freed.wait(free).unwrap_or_else(|e| e.into_inner());
+        if *free == 0 {
+            // A decode waits for a slot: counted for the session summary.
+            let waiting = std::time::Instant::now();
+            while *free == 0 {
+                free = self.freed.wait(free).unwrap_or_else(|e| e.into_inner());
+            }
+            larp_gpu::note_dstorage_slot_wait(waiting.elapsed());
         }
         *free -= 1;
         SlotHeld(self)

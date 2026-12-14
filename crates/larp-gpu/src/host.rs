@@ -1812,7 +1812,7 @@ impl SessionStats {
     }
 
     /// The `SESSION SUMMARY` line, for A/B runs read from `launcher.log`.
-    fn line(&self, severe_hitches: u64, exp_flags: &[String]) -> String {
+    fn line(&self, severe_hitches: u64, streaming: StreamingWaits, exp_flags: &[String]) -> String {
         let mut sorted = self.fps.clone();
         sorted.sort_by(f32::total_cmp);
         let at = |share: f64| {
@@ -1823,7 +1823,7 @@ impl SessionStats {
         format!(
             "SESSION SUMMARY: secs={:.0} frames={} fps_avg={fps_avg:.1} fps_med={:.1} fps_p10={:.1} prep_ms={:.1} \
              thin_wait_ms={:.1} heapfeed_ms={:.1} gpu_wait_ms={:.1} draws_avg={:.0} severe_hitches={severe_hitches} \
-             exp_flags=[{}]",
+             mips_paced={} dstorage_waits={} dstorage_wait_ms={:.0} exp_flags=[{}]",
             self.secs,
             self.frames,
             at(0.5),
@@ -1833,9 +1833,31 @@ impl SessionStats {
             per_frame[2],
             per_frame[3],
             per_frame[4],
+            streaming.mips_paced,
+            streaming.dstorage_waits,
+            streaming.dstorage_wait_us as f64 / 1e3,
             exp_flags.join(","),
         )
     }
+}
+
+/// Streaming stalls over the session, for the summary: mip uploads left for
+/// a later frame by the upload budget (`crate::mips`), and DirectStorage
+/// decodes that waited for a decode slot, with their microseconds waited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StreamingWaits {
+    mips_paced: u64,
+    dstorage_waits: u64,
+    dstorage_wait_us: u64,
+}
+
+static DSTORAGE_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A DirectStorage decode waited `waited` for a decode slot (`larp-hle`'s
+/// `dstorage`): counted for the session summary.
+pub fn note_dstorage_slot_wait(waited: std::time::Duration) {
+    DSTORAGE_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    DSTORAGE_WAITS[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
 }
 
 static SESSION: Mutex<SessionStats> = Mutex::new(SessionStats::new());
@@ -1851,7 +1873,15 @@ pub fn log_session_summary() {
         let line = SESSION
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .line(SEVERE_HITCHES.load(Ordering::Relaxed), &crate::exp_flags_on());
+            .line(
+                SEVERE_HITCHES.load(Ordering::Relaxed),
+                StreamingWaits {
+                    mips_paced: crate::mips::paced_total(),
+                    dstorage_waits: DSTORAGE_WAITS[0].load(Ordering::Relaxed),
+                    dstorage_wait_us: DSTORAGE_WAITS[1].load(Ordering::Relaxed),
+                },
+                &crate::exp_flags_on(),
+            );
         tracing::info!("{line}");
     });
 }
@@ -18083,10 +18113,12 @@ mod mips_retire_batch_tests {
     fn session_summary_line_aggregates_seconds_into_one_ab_line() {
         let mut s = super::SessionStats::new();
         // Nothing counted: zeros, never a division by zero.
+        let none = super::StreamingWaits::default();
         assert_eq!(
-            s.line(0, &[]),
+            s.line(0, none, &[]),
             "SESSION SUMMARY: secs=0 frames=0 fps_avg=0.0 fps_med=0.0 fps_p10=0.0 prep_ms=0.0 thin_wait_ms=0.0 \
-             heapfeed_ms=0.0 gpu_wait_ms=0.0 draws_avg=0 severe_hitches=0 exp_flags=[]"
+             heapfeed_ms=0.0 gpu_wait_ms=0.0 draws_avg=0 severe_hitches=0 mips_paced=0 dstorage_waits=0 \
+             dstorage_wait_ms=0 exp_flags=[]"
         );
         // Ten seconds: nine at 16 fps and one at 6 fps; per-frame figures
         // weighted by each second's frames.
@@ -18097,15 +18129,21 @@ mod mips_retire_batch_tests {
         // A second without frames (a pause) is not counted.
         s.second(1.0, 0.0, [99.0; 5]);
         assert_eq!(s.frames, 150);
-        let line = s.line(3, &["DAIRI_EXP_SENDPREP_CPU_BOUND".to_owned()]);
+        let streaming = super::StreamingWaits { mips_paced: 412, dstorage_waits: 37, dstorage_wait_us: 1_234_567 };
+        let line = s.line(
+            3,
+            streaming,
+            &["DAIRI_EXP_DSTORAGE_SLOTS=8".to_owned(), "DAIRI_EXP_SENDPREP_CPU_BOUND".to_owned()],
+        );
         assert_eq!(
             line,
             "SESSION SUMMARY: secs=10 frames=150 fps_avg=15.0 fps_med=16.0 fps_p10=16.0 prep_ms=22.4 thin_wait_ms=36.8 \
-             heapfeed_ms=11.2 gpu_wait_ms=0.0 draws_avg=3000 severe_hitches=3 exp_flags=[DAIRI_EXP_SENDPREP_CPU_BOUND]"
+             heapfeed_ms=11.2 gpu_wait_ms=0.0 draws_avg=3000 severe_hitches=3 mips_paced=412 dstorage_waits=37 \
+             dstorage_wait_ms=1235 exp_flags=[DAIRI_EXP_DSTORAGE_SLOTS=8,DAIRI_EXP_SENDPREP_CPU_BOUND]"
         );
         // The 10th percentile reaches the slow second once it is a tenth or more.
         s.second(1.0, 6.0, [0.0; 5]);
-        assert!(s.line(0, &[]).contains("fps_p10=6.0"));
+        assert!(s.line(0, none, &[]).contains("fps_p10=6.0"));
     }
 
     #[test]

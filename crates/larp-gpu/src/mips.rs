@@ -793,6 +793,14 @@ fn pace<T>(ops: Vec<T>, bytes: impl Fn(&T) -> u64, keys: impl Fn(&T) -> [usize; 
     (send, left, sent)
 }
 
+/// Ops left for a later frame by the upload budget since the start, in
+/// every build (the session summary's `mips_paced`).
+static PACED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn paced_total() -> u64 {
+    PACED_TOTAL.load(Relaxed)
+}
+
 /// The frame of the drains' upload bytes counted so far, those bytes, and
 /// when the first drain of that frame was (for [`RECENT_FRAME_MS`]).
 static FRAME_UPLOADS: Mutex<(u64, u64, Option<std::time::Instant>)> = Mutex::new((u64::MAX, 0, None));
@@ -833,6 +841,7 @@ pub(crate) fn take() -> Vec<Op> {
     f.1 += sent;
     if !left.is_empty() {
         add(PACED, left.len() as u64);
+        PACED_TOTAL.fetch_add(left.len() as u64, Relaxed);
         *q = left;
     }
     send
