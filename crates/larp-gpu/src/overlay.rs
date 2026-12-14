@@ -820,7 +820,7 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
     Some((number, raster(&panel, look), look))
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{draws_into, record};
 use copy::{CornerOutput, Prepared, prepare_corner};
 
 /// The copy of the drawn panel into the back buffer (D3D12).
@@ -868,6 +868,11 @@ mod copy {
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+
+    /// Whether [`record`] can copy a panel into a texture of `format`.
+    pub(crate) fn draws_into(format: i32) -> bool {
+        texel(DXGI_FORMAT(format)).is_some()
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {

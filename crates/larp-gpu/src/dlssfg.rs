@@ -1967,8 +1967,18 @@ enum UiPrepMode {
     CompositeHdrPq,
 }
 
-fn select_ui_prep_mode(over_planes: &[(u32, u32, i32, bool)], window: [u32; 2], hdr: bool, ui_recomp_on: bool) -> UiPrepMode {
-    if !ui_recomp_on || over_planes.is_empty() || window[0] == 0 || window[1] == 0 {
+/// How this frame's `kBufferTypeUIColorAndAlpha` plane is made. `overlay` is
+/// the back buffer's format while the layer's own panel (F9) shows: the panel
+/// goes into the plane too (even with no title planes, over a transparent
+/// clear), so DLSS-G recomposes it instead of moving the scene behind it.
+fn select_ui_prep_mode(
+    over_planes: &[(u32, u32, i32, bool)],
+    window: [u32; 2],
+    hdr: bool,
+    ui_recomp_on: bool,
+    overlay: Option<i32>,
+) -> UiPrepMode {
+    if !ui_recomp_on || window[0] == 0 || window[1] == 0 || (over_planes.is_empty() && overlay.is_none()) {
         return UiPrepMode::None;
     }
     if hdr {
@@ -1976,12 +1986,38 @@ fn select_ui_prep_mode(over_planes: &[(u32, u32, i32, bool)], window: [u32; 2], 
     }
     if over_planes.len() == 1 {
         let (w, h, fmt, simple_copy) = over_planes[0];
-        if simple_copy && [w, h] == window && crate::streamline::valid_ui_buffer_format(fmt as u32) {
+        if simple_copy
+            && [w, h] == window
+            && crate::streamline::valid_ui_buffer_format(fmt as u32)
+            && overlay.is_none_or(|back| back == fmt)
+        {
             return UiPrepMode::CopyDirect(fmt);
         }
         return UiPrepMode::StretchSdr;
     }
     UiPrepMode::CompositeClearSdr
+}
+
+/// DXGI_FORMAT_R8G8B8A8_UNORM and DXGI_FORMAT_R16G16B16A16_FLOAT.
+const UI_SDR_FORMAT: i32 = 28;
+const UI_HDR_FORMAT: i32 = 10;
+
+/// The UI plane's format for `mode`, and whether the layer's panel is copied
+/// into it. The panel's upload buffers are in the back buffer's format
+/// (`overlay`, while it shows) and its cache holds one output, so a drawn SDR
+/// plane takes that format where Streamline takes it as a UI buffer; where
+/// the formats still differ the panel stays out (as before).
+fn ui_plane_format(mode: UiPrepMode, overlay: Option<i32>) -> (i32, bool) {
+    let format = match mode {
+        UiPrepMode::None => return (0, false),
+        UiPrepMode::CopyDirect(f) => f,
+        UiPrepMode::StretchSdr | UiPrepMode::CompositeClearSdr => match overlay {
+            Some(back) if crate::overlay::draws_into(back) && crate::streamline::valid_ui_buffer_format(back as u32) => back,
+            _ => UI_SDR_FORMAT,
+        },
+        UiPrepMode::CompositeHdrPq => UI_HDR_FORMAT,
+    };
+    (format, overlay.is_some_and(|back| back == format && crate::overlay::draws_into(back)))
 }
 
 /// Cached Streamline `kBufferTypeUIColorAndAlpha` staging texture in [`PICTURE_REST`],
@@ -2161,21 +2197,26 @@ fn streamline_frame(
             (desc.Width as u32, desc.Height, plane.1.0, simple)
         })
         .collect();
+    let overlay_format = crate::overlay::shown().then_some(format.0);
     let ui_mode = if hudless.is_some() {
-        select_ui_prep_mode(&over_meta, window, crate::hdr::hdr_active(), crate::streamline::ui_recomp_active())
+        select_ui_prep_mode(
+            &over_meta,
+            window,
+            crate::hdr::hdr_active(),
+            crate::streamline::ui_recomp_active(),
+            overlay_format,
+        )
     } else {
         UiPrepMode::None
     };
+    let (ui_format, overlay_into_ui) = ui_plane_format(ui_mode, overlay_format);
+    let ui_format = DXGI_FORMAT(ui_format);
     let sl_ui: Option<ID3D12Resource> = match ui_mode {
         UiPrepMode::None => None,
-        UiPrepMode::CopyDirect(fmt) => sl_ui_target(p, window, DXGI_FORMAT(fmt), false),
-        UiPrepMode::StretchSdr | UiPrepMode::CompositeClearSdr => {
-            sl_ui_target(p, window, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, true)
-        }
-        UiPrepMode::CompositeHdrPq => {
-            sl_ui_target(p, window, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT, true)
-        }
+        UiPrepMode::CopyDirect(_) => sl_ui_target(p, window, ui_format, false),
+        _ => sl_ui_target(p, window, ui_format, true),
     };
+    let mut overlay_buffers: Option<Vec<ID3D12Resource>> = None;
     let stretch = size != window;
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
@@ -2249,26 +2290,28 @@ fn streamline_frame(
                         list.ResourceBarrier(&[transition(ui_tex, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
                     }
                     UiPrepMode::StretchSdr => {
-                        let ui_fmt = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
                         list.ResourceBarrier(&[transition(ui_tex, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                        crate::planes::record(host, list, ui_tex, window, ui_fmt, &over[0].0.texture, over[0].1, false);
+                        crate::planes::record(host, list, ui_tex, window, ui_format, &over[0].0.texture, over[0].1, false);
                         list.ResourceBarrier(&[transition(ui_tex, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
                     }
                     UiPrepMode::CompositeClearSdr | UiPrepMode::CompositeHdrPq => {
-                        let ui_fmt = if ui_mode == UiPrepMode::CompositeHdrPq {
-                            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT
-                        } else {
-                            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
-                        };
                         list.ResourceBarrier(&[transition(ui_tex, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
                         let rtv = host.rtv(0, Some(ui_tex), None);
                         list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
                         for plane in over {
-                            crate::planes::record(host, list, ui_tex, window, ui_fmt, &plane.0.texture, plane.1, true);
+                            crate::planes::record(host, list, ui_tex, window, ui_format, &plane.0.texture, plane.1, true);
                         }
                         list.ResourceBarrier(&[transition(ui_tex, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
                     }
                     UiPrepMode::None => {}
+                }
+                if overlay_into_ui {
+                    // The layer's panel over the title's planes, as the
+                    // present draws it over the back buffer; the HUD-less
+                    // colour above stays without it.
+                    list.ResourceBarrier(&[transition(ui_tex, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    overlay_buffers = crate::overlay::record(host, list, ui_tex, ui_format, window[0], window[1]);
+                    list.ResourceBarrier(&[transition(ui_tex, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
                 }
                 crate::barriers::record_textures(list, &unread);
             }
@@ -2299,7 +2342,8 @@ fn streamline_frame(
             }),
         );
     });
-    p.retire(Box::new((hudless.clone(), sl_ui.clone(), inputs.copies.clone())));
+    // The panel's upload buffers with the rest, until the list has run.
+    p.retire(Box::new((hudless.clone(), sl_ui.clone(), inputs.copies.clone(), overlay_buffers)));
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
@@ -2549,15 +2593,46 @@ mod tests {
     fn ui_prep_mode_selects_clean_strategy_across_sdr_4k_and_hdr10() {
         use super::{UiPrepMode, select_ui_prep_mode};
 
-        assert_eq!(select_ui_prep_mode(&[], [1920, 1080], false, true), UiPrepMode::None);
-        assert_eq!(select_ui_prep_mode(&[(1920, 1080, 28, true)], [1920, 1080], false, false), UiPrepMode::None);
-        assert_eq!(select_ui_prep_mode(&[(1920, 1080, 28, true)], [1920, 1080], false, true), UiPrepMode::CopyDirect(28));
-        assert_eq!(select_ui_prep_mode(&[(3840, 2160, 28, true)], [1920, 1080], false, true), UiPrepMode::StretchSdr);
-        assert_eq!(select_ui_prep_mode(&[(1920, 1080, 24, true)], [1920, 1080], false, true), UiPrepMode::StretchSdr);
+        assert_eq!(select_ui_prep_mode(&[], [1920, 1080], false, true, None), UiPrepMode::None);
+        assert_eq!(select_ui_prep_mode(&[(1920, 1080, 28, true)], [1920, 1080], false, false, None), UiPrepMode::None);
+        assert_eq!(select_ui_prep_mode(&[(1920, 1080, 28, true)], [1920, 1080], false, true, None), UiPrepMode::CopyDirect(28));
+        assert_eq!(select_ui_prep_mode(&[(3840, 2160, 28, true)], [1920, 1080], false, true, None), UiPrepMode::StretchSdr);
+        assert_eq!(select_ui_prep_mode(&[(1920, 1080, 24, true)], [1920, 1080], false, true, None), UiPrepMode::StretchSdr);
         assert_eq!(
-            select_ui_prep_mode(&[(1920, 1080, 28, true), (1920, 1080, 28, true)], [1920, 1080], false, true),
+            select_ui_prep_mode(&[(1920, 1080, 28, true), (1920, 1080, 28, true)], [1920, 1080], false, true, None),
             UiPrepMode::CompositeClearSdr
         );
-        assert_eq!(select_ui_prep_mode(&[(3840, 2160, 28, true)], [1920, 1080], true, true), UiPrepMode::CompositeHdrPq);
+        assert_eq!(select_ui_prep_mode(&[(3840, 2160, 28, true)], [1920, 1080], true, true, None), UiPrepMode::CompositeHdrPq);
+    }
+
+    #[test]
+    fn the_f9_panel_goes_into_the_ui_plane_and_never_into_the_hudless_colour() {
+        use super::{UiPrepMode, select_ui_prep_mode, ui_plane_format};
+        let w = [2560, 1440];
+        // No title planes: the panel alone still makes a (cleared) UI plane,
+        // in the back buffer's format so the panel's buffers copy into it.
+        assert_eq!(select_ui_prep_mode(&[], w, false, true, Some(28)), UiPrepMode::CompositeClearSdr);
+        assert_eq!(ui_plane_format(UiPrepMode::CompositeClearSdr, Some(28)), (28, true));
+        assert_eq!(ui_plane_format(UiPrepMode::CompositeClearSdr, Some(87)), (87, true));
+        // Recomposition off, or no window: nothing, panel or not.
+        assert_eq!(select_ui_prep_mode(&[], w, false, false, Some(28)), UiPrepMode::None);
+        assert_eq!(select_ui_prep_mode(&[], [0, 0], false, true, Some(28)), UiPrepMode::None);
+        assert_eq!(ui_plane_format(UiPrepMode::None, Some(28)), (0, false));
+        // A plane copied as it is keeps its copy only in the back buffer's format.
+        assert_eq!(select_ui_prep_mode(&[(2560, 1440, 28, true)], w, false, true, Some(28)), UiPrepMode::CopyDirect(28));
+        assert_eq!(ui_plane_format(UiPrepMode::CopyDirect(28), Some(28)), (28, true));
+        assert_eq!(select_ui_prep_mode(&[(2560, 1440, 28, true)], w, false, true, Some(87)), UiPrepMode::StretchSdr);
+        assert_eq!(ui_plane_format(UiPrepMode::StretchSdr, Some(87)), (87, true));
+        // A back buffer Streamline takes no UI plane in (10-bit): the plane
+        // keeps its own format and the panel stays out, as before.
+        assert_eq!(ui_plane_format(UiPrepMode::StretchSdr, Some(24)), (28, false));
+        // HDR: the panel goes in only over a scRGB back buffer.
+        assert_eq!(select_ui_prep_mode(&[], w, true, true, Some(10)), UiPrepMode::CompositeHdrPq);
+        assert_eq!(ui_plane_format(UiPrepMode::CompositeHdrPq, Some(10)), (10, true));
+        assert_eq!(ui_plane_format(UiPrepMode::CompositeHdrPq, Some(24)), (10, false));
+        // Panel hidden: the formats of before.
+        assert_eq!(ui_plane_format(UiPrepMode::StretchSdr, None), (28, false));
+        assert_eq!(ui_plane_format(UiPrepMode::CompositeClearSdr, None), (28, false));
+        assert_eq!(ui_plane_format(UiPrepMode::CompositeHdrPq, None), (10, false));
     }
 }
