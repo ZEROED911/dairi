@@ -11,7 +11,7 @@
 //! write it through unordered access, per frame; when each began (by
 //! frame, to set beside saved frames); reads before any write.
 
-use std::collections::HashMap;
+use crate::FastMap;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -33,7 +33,7 @@ struct Seen {
     last_write: u64,
 }
 
-static SEEN: Mutex<Option<HashMap<usize, Seen>>> = Mutex::new(None);
+static SEEN: Mutex<Option<FastMap<usize, Seen>>> = Mutex::new(None);
 
 /// A stretch of frames with no read (or no write) after which the next one
 /// is logged as beginning again.
@@ -56,7 +56,7 @@ fn with(resource: usize, desc: &D3D12_RESOURCE_DESC, f: impl FnOnce(&mut Seen, u
     }
     let frame = crate::frame::current();
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    f(seen.get_or_insert_with(HashMap::new).entry(resource).or_default(), frame);
+    f(seen.get_or_insert_with(FastMap::default).entry(resource).or_default(), frame);
 }
 
 /// A draw or dispatch reads texture `resource` (the title's object) through

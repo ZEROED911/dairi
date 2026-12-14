@@ -290,7 +290,7 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
+        && (host.keeps(index) || host.shows_buffer(index))
     {
         mirror_now(handle);
     }
@@ -356,6 +356,7 @@ impl Drop for Heap {
         if let Some(Some(host)) = self.host.get() {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
+            host.forget_gpu_range();
         }
     }
 }

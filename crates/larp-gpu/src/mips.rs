@@ -229,7 +229,9 @@
 //! store; levels detiled again that differ from what filled the found
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::host::{FastMap, FastSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 
@@ -670,9 +672,107 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
+/// Upload bytes the drains of one title frame send at least, and at most,
+/// whatever the backlog: a burst of streamed levels (driving fast through
+/// a dense street) is paced over the next frames instead of copied into one
+/// frame's lists, which stalled the frame that drained it.
+const UPLOAD_BUDGET_MIN: u64 = 64 << 20;
+const UPLOAD_BUDGET_MAX: u64 = 192 << 20;
+
+/// The upload bytes one frame's drains may send with `backlog` bytes queued:
+/// a quarter of the backlog, so a long one drains in a few frames, within
+/// [`UPLOAD_BUDGET_MIN`]..=[`UPLOAD_BUDGET_MAX`]. Under the minimum (every
+/// ordinary frame) all of it goes at once, as before.
+fn frame_upload_budget(backlog: u64) -> u64 {
+    (backlog / 4).clamp(UPLOAD_BUDGET_MIN, UPLOAD_BUDGET_MAX)
+}
+
+/// The bytes an op uploads from upload memory: its footprints' (card
+/// copies between textures and exchanges upload none).
+fn op_upload_bytes(op: &Op) -> u64 {
+    let bytes = |f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| {
+        u64::from(f.Footprint.RowPitch) * u64::from(f.Footprint.Height) * u64::from(f.Footprint.Depth.max(1))
+    };
+    match op {
+        Op::Upload { copies, .. } => copies.iter().map(|(_, f)| bytes(f)).sum(),
+        Op::GpuUpload { prepared, .. } => bytes(&prepared.footprint),
+        Op::Copy { .. } | Op::Shows { .. } => 0,
+    }
+}
+
+/// What an op must stay behind: the textures it writes or reads, and for an
+/// exchange its handle (whose exchanges keep their order).
+fn op_keys(op: &Op) -> [usize; 2] {
+    let at = |h: &Arc<Hosted>| Arc::as_ptr(h) as usize;
+    match op {
+        Op::Upload { into, .. } | Op::GpuUpload { into, .. } => [at(into), 0],
+        Op::Copy { from, into, .. } => [at(into), at(from)],
+        Op::Shows { handle, hosted } => [at(hosted), *handle as usize],
+    }
+}
+
+/// Splits `ops` (in queue order) into those sent now and those left, in
+/// their order, for the next drain: an op goes while the frame's upload
+/// bytes (`used` of `budget`) allow it, and the first upload of a frame
+/// always goes, so the queue never stalls. An op behind one left (the same
+/// texture, or the same handle's exchange) is left too, so every texture's
+/// uploads, card copies and exchange keep their order; an op that waits on
+/// nothing left goes ahead of the backlog: a change whose levels went
+/// already is shown at once (its card copy and exchange upload nothing),
+/// so textures already streamed are not held behind the burst. Returns the
+/// upload bytes sent.
+fn pace<T>(ops: Vec<T>, bytes: impl Fn(&T) -> u64, keys: impl Fn(&T) -> [usize; 2], used: u64, budget: u64) -> (Vec<T>, Vec<T>, u64) {
+    let mut send = Vec::with_capacity(ops.len());
+    let mut left = Vec::new();
+    let mut blocked = FastSet::default();
+    let mut sent = 0u64;
+    for op in ops {
+        let k = keys(&op);
+        let behind = k.iter().any(|key| *key != 0 && blocked.contains(key));
+        let b = bytes(&op);
+        let over = b > 0 && used + sent > 0 && used + sent + b > budget;
+        if behind || over {
+            blocked.extend(k.into_iter().filter(|&key| key != 0));
+            left.push(op);
+        } else {
+            sent += b;
+            send.push(op);
+        }
+    }
+    (send, left, sent)
+}
+
+/// The frame of the drains' upload bytes counted so far, and those bytes.
+static FRAME_UPLOADS: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
+
+/// What waits for the submission about to start, in order: paced to the
+/// frame's upload budget ([`pace`]), the rest queued again ahead of what
+/// came since.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let ops = std::mem::take(&mut *q);
+    let backlog: u64 = ops.iter().map(op_upload_bytes).sum();
+    let budget = frame_upload_budget(backlog);
+    let mut f = FRAME_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = crate::frame::current();
+    if f.0 != frame {
+        *f = (frame, 0);
+    }
+    // All of it fits the frame's budget (every ordinary frame): as before.
+    if f.1 + backlog <= budget {
+        f.1 += backlog;
+        return ops;
+    }
+    let (send, left, sent) = pace(ops, op_upload_bytes, op_keys, f.1, budget);
+    f.1 += sent;
+    if !left.is_empty() {
+        add(PACED, left.len() as u64);
+        *q = left;
+    }
+    send
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1908,6 +2008,25 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// Frames a texture just kept stays in the store before the ceiling may drop
+/// it: a road's or a street's levels let go as the camera passes are asked
+/// for again moments later, and a texture dropped the frame it was kept was
+/// read, detiled and uploaded again (a thrash at driving speed).
+const KEPT_GRACE_FRAMES: u64 = 30;
+
+/// Whether the least recently kept texture, kept in frame `kept_frame`, is
+/// spared at frame `frame` ([`KEPT_GRACE_FRAMES`]). The grace is a
+/// hysteresis band over the kept ceiling `limit`: it ends early once the
+/// kept bytes pass twice the ceiling, with no ceiling (no budget), and at
+/// streaming pressure level 2 or more (`crate::cardmem`: paging); emergency
+/// purges and compaction never look at it.
+fn kept_grace(kept_frame: u64, frame: u64, kept_bytes: u64, limit: u64, pressure: u32) -> bool {
+    pressure < 2
+        && limit != 0
+        && kept_bytes <= limit.saturating_mul(2)
+        && frame.saturating_sub(kept_frame) < KEPT_GRACE_FRAMES
+}
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -1918,6 +2037,8 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// The frame it was last kept in ([`kept_grace`]).
+    kept_frame: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1926,7 +2047,7 @@ struct Stored {
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
-    by_name: HashMap<Name, Stored>,
+    by_name: FastMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1987,7 +2108,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_frame: 0, hashes });
         true
     }
 
@@ -2005,7 +2126,7 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.bytes, s.kept_frame) = (self.tick, bytes, crate::frame::current());
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -2045,18 +2166,33 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        let pressure = crate::cardmem::pressure_level();
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest_graced(frame, pressure) else { break };
             free += bytes;
         }
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
+        let pressure = crate::cardmem::pressure_level();
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest_graced(frame, pressure).is_none() {
                 break;
             }
         }
+    }
+
+    /// [`Store::drop_oldest`], unless the least recently kept texture is in
+    /// its grace ([`kept_grace`]): then none goes (every later one was kept
+    /// later still), counted.
+    fn drop_oldest_graced(&mut self, frame: u64, pressure: u32) -> Option<u64> {
+        let (_, name) = self.kept.first_key_value()?;
+        let kept_frame = self.by_name.get(name).map_or(0, |s| s.kept_frame);
+        if kept_grace(kept_frame, frame, self.kept_bytes, self.limit, pressure) {
+            add(KEPT_GRACED, 1);
+            return None;
+        }
+        self.drop_oldest(frame)
     }
 
     /// The least recently kept texture leaves the store (counted): its
@@ -2288,8 +2424,8 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         name: Option<Name>,
         handles: Vec<u64>,
     }
-    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
-    let mut blocked: HashSet<*const Hosted> = HashSet::new();
+    let mut groups: FastMap<*const Hosted, Group> = FastMap::default();
+    let mut blocked: FastSet<*const Hosted> = FastSet::default();
     for (index, slot) in m.slots.iter().enumerate() {
         let Some(r) = slot.record.as_ref() else { continue };
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
@@ -3450,7 +3586,11 @@ const EARLY_PANICKED: usize = 51;
 const DEFERRED: usize = 52;
 const FALLBACK: usize = 53;
 const LANDING_US: usize = 54;
-const COUNTS: usize = 55;
+/// Looks at the kept ceiling that spared a texture in its grace ([`kept_grace`]).
+const KEPT_GRACED: usize = 55;
+/// Ops left for a later drain by the frame's upload budget ([`pace`]).
+const PACED: usize = 56;
+const COUNTS: usize = 57;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3540,6 +3680,14 @@ pub(crate) fn line(frames: f64) {
                 c[EARLY_PANICKED],
             );
         }
+        if c[PACED] > 0.0 {
+            tracing::debug!(
+                "mip handles' uploads per frame: ops left for a later frame by the upload budget {:.2} ({}..{} MB a frame)",
+                c[PACED],
+                UPLOAD_BUDGET_MIN >> 20,
+                UPLOAD_BUDGET_MAX >> 20
+            );
+        }
         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
         let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
         if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
@@ -3563,8 +3711,8 @@ pub(crate) fn line(frames: f64) {
             tracing::debug!(
                 "kept mip textures per frame: changes answered from a shown texture {:.2}, from a kept one {:.2}, not \
                  found {:.2}; reads not made {:.2}, {:.2} MB; textures kept {:.2}, dropped for the limit {:.2} ({:.2} \
-                 MB), kept ones replaced by a new texture of their name {:.2}, new textures of a name shown elsewhere \
-                 (not indexed) {:.2}; the check: pieces compared {:.1}, different {:.2} (expected 0), with nothing to \
+                 MB), spared in their grace {:.2}, kept ones replaced by a new texture of their name {:.2}, new \
+                 textures of a name shown elsewhere (not indexed) {:.2}; the check: pieces compared {:.1}, different {:.2} (expected 0), with nothing to \
                  compare {:.1}; now {kept} kept textures, {:.1} MB, {} shown; the card: {card}",
                 c[FROM_SHOWN],
                 c[FROM_KEPT],
@@ -3574,6 +3722,7 @@ pub(crate) fn line(frames: f64) {
                 c[KEPT_ENTERED],
                 c[DROPPED],
                 mb(DROPPED_BYTES),
+                c[KEPT_GRACED],
                 c[SUPERSEDED],
                 c[NOT_INDEXED],
                 c[CHECK_COMPARED],
@@ -3635,6 +3784,136 @@ mod row_tests {
         assert!(why.starts_with(PREMISE_NAMES[UNKNOWN]), "{why}");
         assert!(why.contains("0x1234"), "{why}");
         assert!(level_image(0x1234, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod upload_pacing_tests {
+    use super::*;
+
+    /// (texture, handle or other texture, bytes)
+    type T = (usize, usize, u64);
+    const MB: u64 = 1 << 20;
+
+    fn run(ops: Vec<T>, used: u64, budget: u64) -> (Vec<T>, Vec<T>, u64) {
+        pace(ops, |o| o.2, |o| [o.0, o.1], used, budget)
+    }
+
+    #[test]
+    fn the_budget_scales_with_the_backlog_within_its_bounds() {
+        assert_eq!(frame_upload_budget(0), UPLOAD_BUDGET_MIN);
+        assert_eq!(frame_upload_budget(400 * MB), 100 * MB);
+        assert_eq!(frame_upload_budget(4096 * MB), UPLOAD_BUDGET_MAX);
+    }
+
+    #[test]
+    fn a_burst_is_paced_over_frames_in_order_and_never_stalls() {
+        // Four 40 MB uploads into four textures, each then shown (no bytes).
+        let mut ops = Vec::new();
+        for t in 1..=4 {
+            ops.push((t, 0, 40 * MB));
+            ops.push((t, 1000 + t, 0));
+        }
+        let (send, left, sent) = run(ops, 0, 64 * MB);
+        assert_eq!(send, vec![(1, 0, 40 * MB), (1, 1001, 0)]);
+        assert_eq!(sent, 40 * MB);
+        // Every texture left keeps its upload ahead of its exchange.
+        assert_eq!(left, vec![(2, 0, 40 * MB), (2, 1002, 0), (3, 0, 40 * MB), (3, 1003, 0), (4, 0, 40 * MB), (4, 1004, 0)]);
+        // The next frame drains on; an upload past the budget goes when it is the frame's first.
+        let (send, left, _) = run(left, 0, 32 * MB);
+        assert_eq!(send, vec![(2, 0, 40 * MB), (2, 1002, 0)]);
+        assert_eq!(left.len(), 4);
+        // A frame whose budget is spent sends no bytes.
+        let (send, left2, sent) = run(left.clone(), 64 * MB, 64 * MB);
+        assert!(send.is_empty() && sent == 0);
+        assert_eq!(left2, left);
+    }
+
+    #[test]
+    fn a_texture_already_streamed_is_shown_ahead_of_the_backlog() {
+        let ops = vec![
+            (1, 0, 100 * MB),    // the burst's first upload
+            (2, 0, 100 * MB),    // left: over the budget
+            (3, 9, 0),           // a card copy of kept levels into texture 3 from 9
+            (3, 1003, 0),        // and its exchange: nothing left before them
+            (2, 1002, 0),        // texture 2's exchange waits for its upload
+            (4, 2, 0),           // a copy out of texture 2 waits too
+            (4, 1002, 0),        // and the same handle's next exchange
+        ];
+        let (send, left, sent) = run(ops, 0, 128 * MB);
+        assert_eq!(sent, 100 * MB);
+        assert_eq!(send, vec![(1, 0, 100 * MB), (3, 9, 0), (3, 1003, 0)]);
+        assert_eq!(left, vec![(2, 0, 100 * MB), (2, 1002, 0), (4, 2, 0), (4, 1002, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod kept_grace_tests {
+    use super::*;
+
+    fn keep(store: &mut Store, path: u32, bytes: u64, kept_frame: u64) -> Name {
+        let name = Name { path, index: 0, first: 0 };
+        store.tick += 1;
+        store.by_name.insert(
+            name,
+            Stored {
+                hosted: crate::texevents::test_hosted(),
+                key: [0; 14],
+                users: 0,
+                since: store.tick,
+                bytes,
+                kept_frame,
+                hashes: None,
+            },
+        );
+        store.kept.insert(store.tick, name);
+        store.kept_bytes += bytes;
+        name
+    }
+
+    #[test]
+    fn the_grace_is_a_hysteresis_band_that_pressure_and_no_budget_end() {
+        let mb = 1 << 20;
+        assert!(kept_grace(100, 100, 150 * mb, 100 * mb, 0), "just kept");
+        assert!(kept_grace(100, 100 + KEPT_GRACE_FRAMES - 1, 150 * mb, 100 * mb, 1));
+        assert!(!kept_grace(100, 100 + KEPT_GRACE_FRAMES, 150 * mb, 100 * mb, 0), "grace over");
+        assert!(!kept_grace(100, 100, 201 * mb, 100 * mb, 0), "past twice the ceiling");
+        assert!(!kept_grace(100, 100, 150 * mb, 100 * mb, 2), "paging");
+        assert!(!kept_grace(100, 100, 150 * mb, 0, 0), "no budget: nothing kept");
+    }
+
+    #[test]
+    fn a_texture_just_kept_is_not_dropped_until_its_grace_ends() {
+        let mut store = Store { limit: 100, ..Store::default() };
+        let old = keep(&mut store, 1, 60, 10);
+        let fresh = keep(&mut store, 2, 60, 95);
+        let newest = keep(&mut store, 3, 60, 99);
+        // Over the ceiling (180 of 100): the old one goes; the next is in its
+        // grace, so the store stays over the ceiling, within the band.
+        store.trim_to_limit(100);
+        assert!(!store.by_name.contains_key(&old));
+        assert!(store.by_name.contains_key(&fresh) && store.by_name.contains_key(&newest));
+        assert_eq!(store.kept_bytes, 120);
+        // Once its grace is over it goes, down to the ceiling.
+        store.trim_to_limit(95 + KEPT_GRACE_FRAMES);
+        assert!(!store.by_name.contains_key(&fresh));
+        assert!(store.by_name.contains_key(&newest));
+        assert_eq!(store.kept_bytes, 60);
+    }
+
+    #[test]
+    fn past_twice_the_ceiling_or_in_an_emergency_the_grace_gives_way() {
+        let mut store = Store { limit: 100, ..Store::default() };
+        for path in 0..4 {
+            keep(&mut store, path, 60, 0);
+        }
+        // 240 > 200: dropped, fresh as they are, until inside the band.
+        store.trim_to_limit(1);
+        assert_eq!(store.kept_bytes, 180);
+        // An emergency purge drops every kept texture, grace or not.
+        while store.drop_oldest(1).is_some() {}
+        assert_eq!(store.kept_bytes, 0);
+        assert!(store.kept.is_empty());
     }
 }
 

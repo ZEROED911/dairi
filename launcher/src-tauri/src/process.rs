@@ -792,6 +792,7 @@ impl Runner {
         };
         drop(active);
         let runner = self.clone();
+        let base = base.to_path_buf();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
             output.note(format!(
@@ -810,6 +811,25 @@ impl Runner {
                 if let Some(window) = output.app.get_webview_window("main") {
                     let _ = window.unminimize();
                     let _ = window.set_focus();
+                }
+            }
+            let cancelled = runner.active.lock().unwrap().cancelled;
+            if kind == Kind::Play
+                && !cancelled
+                && let Ok(report) = &result
+            {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                if crate::power::is_clean_session(
+                    report.exit.success(),
+                    safe_mode,
+                    report.panic.is_some(),
+                    !report.fault.is_empty(),
+                    now.saturating_sub(report.started),
+                ) {
+                    match crate::power::snapshot_last_good(&config, &base) {
+                        Ok(()) => output.note("Saved this configuration as the last good one (clean session)."),
+                        Err(error) => output.note(format!("Could not save the last good configuration: {error:#}")),
+                    }
                 }
             }
             let mut active = runner.active.lock().unwrap();
@@ -1409,7 +1429,7 @@ pub(crate) fn sanitize_bug_report(raw: &str, username: Option<&str>) -> String {
     out
 }
 
-fn read_tail(path: &Path, max_bytes: u64) -> String {
+pub(crate) fn read_tail(path: &Path, max_bytes: u64) -> String {
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };

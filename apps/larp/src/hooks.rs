@@ -111,6 +111,18 @@ thread_local! {
     static FENCE_POLICY: std::cell::Cell<FenceWaitPolicy> = const { std::cell::Cell::new(FenceWaitPolicy::new()) };
 }
 
+/// A title fence wait still unsignalled after this long is reported to the
+/// `[HLE-WATCHDOG]` (log and F9 HUD) as a GPU fence stall: the wait itself
+/// goes on (the title needs its fence), but a hung GPU queue no longer looks
+/// like a silent freeze.
+const GPU_FENCE_STALL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether a wait that began `waited` ago should be reported now (once per
+/// wait, the watchdog rate-limits repeats).
+fn gpu_fence_stall_due(waited: std::time::Duration, reported: bool) -> bool {
+    !reported && waited >= GPU_FENCE_STALL
+}
+
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
@@ -184,6 +196,8 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     policy.note_sleep();
     FENCE_POLICY.set(policy);
     let mut wait_attempt = 0u32;
+    let slept_since = std::time::Instant::now();
+    let mut stall: Option<larp_hle::watchdog::StallScope> = None;
     loop {
         let timeout_ms = FenceWaitPolicy::timeout_ms(wait_attempt);
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
@@ -213,6 +227,12 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         if !woken {
             TIMEOUTS.fetch_add(1, Ordering::Relaxed);
             wait_attempt = wait_attempt.saturating_add(1);
+            let waited = slept_since.elapsed();
+            if gpu_fence_stall_due(waited, stall.is_some()) {
+                stall
+                    .get_or_insert_with(|| larp_hle::watchdog::StallScope::new("GPU fence"))
+                    .note_stall(&format!("title fence wait: expected {expected:#x}, at {observed:#x}"), waited);
+            }
         }
     }
 }
@@ -3153,7 +3173,27 @@ mod fence_wait_policy_tests {
     };
 
     #[test]
+    fn a_title_fence_wait_spins_a_bounded_number_of_times_before_a_kernel_wait() {
+        // vodka#1889: whatever the policy's state, a wait spins and yields a
+        // bounded number of rounds, then sleeps in `WaitOnAddress` (a kernel
+        // wait: below-normal workers run), with a bounded timeout.
+        let mut policy = FenceWaitPolicy::new();
+        for _ in 0..16 {
+            let (hot, yields) = policy.spin_budget();
+            assert!(hot <= FENCE_HOT_SPINS_FULL && yields <= FENCE_YIELD_SPINS_FULL);
+            policy.note_sleep();
+        }
+        for attempt in 0..1_000 {
+            let ms = FenceWaitPolicy::timeout_ms(attempt);
+            assert!((FENCE_WAIT_INITIAL_TIMEOUT_MS..=FENCE_WAIT_MAX_TIMEOUT_MS).contains(&ms));
+        }
+    }
+
+    #[test]
     fn adaptive_spin_trims_under_deep_sleep_and_recovers_on_spin_hit() {
+        assert!(!super::gpu_fence_stall_due(std::time::Duration::from_millis(2_999), false));
+        assert!(super::gpu_fence_stall_due(std::time::Duration::from_secs(3), false));
+        assert!(!super::gpu_fence_stall_due(std::time::Duration::from_secs(30), true));
         let mut policy = FenceWaitPolicy::new();
         assert_eq!(policy.spin_budget(), (FENCE_HOT_SPINS_FULL, FENCE_YIELD_SPINS_FULL));
 

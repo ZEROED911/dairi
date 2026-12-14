@@ -905,6 +905,17 @@ fn dongle_empty(report: &[u8]) -> bool {
     report.len() >= 64 && report[0] == 0x01 && report[31] & 0x04 != 0
 }
 
+/// Whether a pad at `lower` (its device path, lower case) with these report
+/// lengths is on Bluetooth: the Bluetooth HID service in the path, the
+/// Bluetooth-source form of Sony's vendor id (`vid&0002054c`; USB paths say
+/// `vid_054c`), or an input or output report longer than USB's 64 bytes. A
+/// DualShock 4 on Bluetooth that matched none of the first two used to be
+/// driven with USB rumble reports, which it ignores (no rumble, no light bar)
+/// when its stack listed short input reports.
+fn is_bluetooth(lower: &str, input_len: usize, output_len: usize) -> bool {
+    lower.contains("{00001124-") || lower.contains("vid&0002054c") || input_len > 64 || output_len > 64
+}
+
 /// CRC-32 (IEEE) as Sony's Bluetooth output reports carry it.
 fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
@@ -1211,7 +1222,7 @@ mod host {
 
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
+        clear_effects, dongle_empty, effect_off, enabled, is_bluetooth, lightbar, mac, parse, raw_clicks,
         release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
         sync_active_hooks, triggers,
     };
@@ -1603,9 +1614,7 @@ mod host {
             let Some((handle, mut reports, pad, dongle)) = open(&path) else {
                 continue;
             };
-            // The Bluetooth HID service in the path; reports longer than USB's
-            // 64 bytes are Bluetooth's too.
-            let bluetooth = lower.contains("{00001124-") || reports.input.len() > 64;
+            let bluetooth = is_bluetooth(&lower, reports.input.len(), reports.output);
             let link = Link {
                 pad,
                 dongle,
@@ -2078,6 +2087,24 @@ mod tests {
         assert_eq!(per_trigger(built, levels), Triggers { left: level, right: weapon });
         assert_eq!(per_trigger(Triggers::default(), levels), levels, "no effect: the levels");
         assert_eq!(per_trigger(built, Triggers::default()), built, "no level: the effects");
+    }
+
+    #[test]
+    fn dualshock_4_bluetooth_is_detected_by_path_vendor_form_or_report_lengths() {
+        use super::is_bluetooth;
+        let usb = r"\\?\hid#vid_054c&pid_09cc&mi_03#8&1a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let bt_service = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&05c4#9&aa&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let bt_vendor_only = r"\\?\hid#bthhid_vid&0002054c_pid&09cc#9&bb&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        // Wired DualShock 4: 64-byte input, 32-byte output.
+        assert!(!is_bluetooth(usb, 64, 32));
+        // Wired DualSense: 64-byte input, 48-byte output.
+        assert!(!is_bluetooth(usb, 64, 48));
+        assert!(is_bluetooth(bt_service, 64, 32));
+        assert!(is_bluetooth(bt_vendor_only, 64, 32));
+        // Short-listed input but Bluetooth-sized output (DS4: 547 or 78 bytes).
+        assert!(is_bluetooth(usb, 64, 547));
+        assert!(is_bluetooth(usb, 64, 78));
+        assert!(is_bluetooth(usb, 547, 0));
     }
 
     #[test]

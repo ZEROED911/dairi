@@ -29,7 +29,7 @@
 //! (its first kill is of the pixels of each 2 x 2 quad whose float, of the
 //! four at byte 16 of the buffer view at s1+0, is below 1).
 
-use std::collections::HashMap;
+use crate::FastMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -109,9 +109,9 @@ pub(crate) fn peek<T: Copy + Default>(at: u64) -> Option<T> {
 type Seen = (u32, (u64, usize, u64, u8));
 
 /// Per table of indices (its title address) and offset in it.
-static PICKS: Mutex<Option<HashMap<(u64, u32), Seen>>> = Mutex::new(None);
+static PICKS: Mutex<Option<FastMap<(u64, u32), Seen>>> = Mutex::new(None);
 /// Per table of indices: the floats last said.
-static FLOATS: Mutex<Option<HashMap<u64, [u32; 4]>>> = Mutex::new(None);
+static FLOATS: Mutex<Option<FastMap<u64, [u32; 4]>>> = Mutex::new(None);
 
 /// Lines said, and the most that are.
 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -131,7 +131,7 @@ fn may_say() -> bool {
 /// [`say_pick`]).
 pub(crate) fn pick_changed(table: u64, offset: u32, slot: u32, key: (u64, usize, u64, u8)) -> bool {
     let mut picks = PICKS.lock().unwrap_or_else(|e| e.into_inner());
-    picks.get_or_insert_with(HashMap::new).insert((table, offset), (slot, key)) != Some((slot, key))
+    picks.get_or_insert_with(FastMap::default).insert((table, offset), (slot, key)) != Some((slot, key))
 }
 
 /// A changed pick ([`pick_changed`]), with what its slot holds.
@@ -156,7 +156,7 @@ pub(crate) fn floats(program: &str, table: u64, values: [f32; 4]) {
     let bits = values.map(f32::to_bits);
     let below = values.iter().any(|v| !(*v >= 1.0));
     let mut said = FLOATS.lock().unwrap_or_else(|e| e.into_inner());
-    let said = said.get_or_insert_with(HashMap::new);
+    let said = said.get_or_insert_with(FastMap::default);
     let changed = match (below, said.get(&table)) {
         (true, was) => was != Some(&bits),
         (false, was) => was.is_some(),

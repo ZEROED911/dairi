@@ -911,6 +911,11 @@ struct Scratch {
     constants: Vec<u32>,
     /// [`State::set_targets`]: the host's render target views.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    /// Root-constant buffers a root slot gave up ([`set_reusing`]), taken
+    /// again by the next slot set to constants: a pass of particle or
+    /// combat draws switching a slot between a table and constants, or
+    /// many lists reset each frame, made one allocation per switch.
+    spare_constants: Vec<Vec<u32>>,
     // Allocate on first use. Each stage can then borrow the rest of State
     // while moving just one pointer out and back.
     tables: Option<Box<TableScratch>>,
@@ -1023,7 +1028,9 @@ impl SingleSlots {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, tables } = self;
+        let Scratch { values, made, addresses, constants, rtvs, spare_constants, tables } = self;
+        // Kept, as the roots' buffers handed back at the list's reset are.
+        spare_constants.truncate(SPARE_CONSTANTS_MOST);
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -2766,12 +2773,53 @@ macro_rules! once {
     }};
 }
 
-fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
+/// The most root-constant buffers [`Scratch::spare_constants`] keeps.
+const SPARE_CONSTANTS_MOST: usize = 64;
+/// A root-constant buffer larger than this many dwords is not kept (a root
+/// signature holds 64 dwords in all).
+const SPARE_CONSTANTS_DWORDS: usize = 64;
+
+/// Keeps `v` for a later slot set to constants, while there is room.
+fn spare(v: Vec<u32>, spare: &mut Vec<Vec<u32>>) {
+    if spare.len() < SPARE_CONSTANTS_MOST && v.capacity() <= SPARE_CONSTANTS_DWORDS && v.capacity() > 0 {
+        let mut v = v;
+        v.clear();
+        spare.push(v);
+    }
+}
+
+/// [`set`], keeping the constants buffer the slot had, if it had one.
+fn set_reusing(roots: &mut Vec<Root>, slot: u32, root: Root, spares: &mut Vec<Vec<u32>>) {
     let slot = slot as usize;
     if roots.len() <= slot {
         roots.resize(slot + 1, Root::None);
     }
-    roots[slot] = root;
+    if let Root::Constants(old) = std::mem::replace(&mut roots[slot], root) {
+        spare(old, spares);
+    }
+}
+
+/// Every constants buffer of `roots`, kept before the roots are cleared.
+fn spare_all(roots: &mut [Root], spares: &mut Vec<Vec<u32>>) {
+    for root in roots {
+        if let Root::Constants(v) = root {
+            spare(std::mem::take(v), spares);
+        }
+    }
+}
+
+/// The constants buffer of root `slot`, made one (from the spares where
+/// one is kept) if the slot held something else.
+fn constants_at<'a>(roots: &'a mut Vec<Root>, slot: u32, spares: &mut Vec<Vec<u32>>) -> &'a mut Vec<u32> {
+    let s = slot as usize;
+    if !matches!(roots.get(s), Some(Root::Constants(_))) {
+        let fresh = spares.pop().unwrap_or_default();
+        set_reusing(roots, slot, Root::Constants(fresh), spares);
+    }
+    match &mut roots[s] {
+        Root::Constants(c) => c,
+        _ => unreachable!("the slot was just set to constants"),
+    }
 }
 
 impl State {
@@ -2865,6 +2913,8 @@ impl State {
         }
         *pipeline = 0;
         *heaps = [0; 2];
+        spare_all(graphics, &mut scratch.spare_constants);
+        spare_all(compute, &mut scratch.spare_constants);
         graphics.reuse();
         compute.reuse();
         *vertex = [VertexView::default(); 32];
@@ -3165,12 +3215,10 @@ impl State {
         }
     }
 
-    fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
-        if compute {
-            &mut self.compute
-        } else {
-            &mut self.graphics
-        }
+    /// A stage's roots, with the spare constants buffers beside them.
+    fn roots_and_spares(&mut self, compute: bool) -> (&mut Vec<Root>, &mut Vec<Vec<u32>>) {
+        let spares = &mut self.scratch.spare_constants;
+        (if compute { &mut self.compute } else { &mut self.graphics }, spares)
     }
 
     /// The title binds the view table at `handle` at root parameter `slot`:
@@ -3204,26 +3252,23 @@ impl State {
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
-        set(self.roots(compute), slot, Root::Table(handle));
+        let (roots, spares) = self.roots_and_spares(compute);
+        set_reusing(roots, slot, Root::Table(handle), spares);
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
-        set(self.roots(compute), slot, Root::View(address, size));
+        let (roots, spares) = self.roots_and_spares(compute);
+        set_reusing(roots, slot, Root::View(address, size), spares);
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
-        let roots = self.roots(compute);
-        let s = slot as usize;
-        if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
+        let (roots, spares) = self.roots_and_spares(compute);
+        let c = constants_at(roots, slot, spares);
+        let end = offset as usize + values.len();
+        if c.len() < end {
+            c.resize(end, 0);
         }
-        if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
-            if c.len() < end {
-                c.resize(end, 0);
-            }
-            c[offset as usize..end].copy_from_slice(values);
-        }
+        c[offset as usize..end].copy_from_slice(values);
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
@@ -9214,3 +9259,41 @@ mod lasts_tests {
         assert_eq!(pool.bytes(), 0);
     }
 }
+
+#[cfg(test)]
+mod draw_storm_tests {
+    use super::{Root, SPARE_CONSTANTS_MOST, constants_at, set_reusing, spare_all};
+
+    #[test]
+    fn a_draw_storm_reuses_its_root_constant_buffers() {
+        let mut roots: Vec<Root> = Vec::new();
+        let mut spares: Vec<Vec<u32>> = Vec::new();
+        let first = {
+            let c = constants_at(&mut roots, 2, &mut spares);
+            c.extend_from_slice(&[1, 2, 3, 4]);
+            c.as_ptr()
+        };
+        // 12,000 draws, each moving the slot from constants to a table and back:
+        // the one buffer goes round, and no draw allocates.
+        for draw in 0..12_000u32 {
+            set_reusing(&mut roots, 2, Root::Table(u64::from(draw)), &mut spares);
+            assert_eq!(spares.len(), 1);
+            let c = constants_at(&mut roots, 2, &mut spares);
+            assert!(c.is_empty(), "a reused buffer starts empty");
+            c.extend_from_slice(&[draw; 4]);
+            assert_eq!(c.as_ptr(), first, "draw {draw} reused the buffer");
+            assert!(spares.is_empty());
+        }
+        // A list reset hands every slot's buffer back, within the bound.
+        let mut many: Vec<Root> = (0..(SPARE_CONSTANTS_MOST as u32 + 8)).map(|i| Root::Constants(vec![i])).collect();
+        spare_all(&mut many, &mut spares);
+        assert_eq!(spares.len(), SPARE_CONSTANTS_MOST);
+        assert!(spares.iter().all(Vec::is_empty));
+        // An oversized buffer is let go rather than kept.
+        let mut big = vec![Root::Constants(vec![0; 4096])];
+        spares.clear();
+        spare_all(&mut big, &mut spares);
+        assert!(spares.is_empty());
+    }
+}
+

@@ -810,10 +810,15 @@ enum Refusal {
     /// Vertex format 16 whose header (the 32 bytes before the vertex buffer) is not readable
     /// title memory.
     Header,
+    /// A 16- or 32-bit index naming a vertex past what the build can read: past the title's
+    /// vertex count for decoded positions, else past the vertex buffer's host copy. The card
+    /// does not bound a build's vertex reads by the index; such a build reads outside the
+    /// copy (a page fault, NVIDIA Xid 13/109).
+    IndexRange,
 }
 
 impl Refusal {
-    const ALL: [Refusal; 8] = [
+    const ALL: [Refusal; 9] = [
         Refusal::VertexFormat,
         Refusal::IndexFormat,
         Refusal::Alignment,
@@ -822,6 +827,7 @@ impl Refusal {
         Refusal::Layout,
         Refusal::Unreadable,
         Refusal::Header,
+        Refusal::IndexRange,
     ];
 
     #[cfg(feature = "diagnostics")]
@@ -835,6 +841,7 @@ impl Refusal {
             Refusal::Layout => "array of pointers",
             Refusal::Unreadable => "unreadable",
             Refusal::Header => "format 16 header",
+            Refusal::IndexRange => "index past its vertices",
         }
     }
 
@@ -2826,6 +2833,48 @@ fn component(format: u32) -> Option<u64> {
 }
 
 /// The bytes of one vertex of a format [`component`] takes.
+/// Vertices a build can read from a vertex buffer whose host copy has `left` bytes from its
+/// start, at `stride` bytes a vertex of `bytes` bytes: vertex `n` is read at `n * stride`.
+/// A stride of 0 reads vertex 0 for every index.
+fn vertex_limit(left: u64, stride: u64, bytes: u64) -> u64 {
+    if left < bytes {
+        0
+    } else if stride == 0 {
+        u64::MAX
+    } else {
+        (left - bytes) / stride + 1
+    }
+}
+
+/// Whether every index in `bytes` (little-endian, `size` 2 or 4 bytes each) is below
+/// `limit`.
+fn indices_within(bytes: &[u8], size: u64, limit: u64) -> bool {
+    if size == 2 {
+        bytes.chunks_exact(2).all(|c| u64::from(u16::from_le_bytes([c[0], c[1]])) < limit)
+    } else {
+        bytes.chunks_exact(4).all(|c| u64::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])) < limit)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_build_index_must_name_a_vertex_inside_the_title_range() {
+    // 4 vertices of 12 bytes at a stride of 16: 60 bytes reach vertex 3, no further.
+    assert_eq!(vertex_limit(60, 16, 12), 4);
+    assert_eq!(vertex_limit(59, 16, 12), 3);
+    assert_eq!(vertex_limit(11, 16, 12), 0);
+    assert_eq!(vertex_limit(12, 0, 12), u64::MAX);
+    let u16s = |v: &[u16]| v.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>();
+    let u32s = |v: &[u32]| v.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>();
+    assert!(indices_within(&u16s(&[0, 1, 2, 3]), 2, 4));
+    assert!(!indices_within(&u16s(&[0, 1, 4]), 2, 4), "vertex 4 lies past the copy");
+    assert!(indices_within(&u32s(&[0, 70_000, 2]), 4, 70_001));
+    assert!(!indices_within(&u32s(&[0, 70_001, 2]), 4, 70_001));
+    assert!(!indices_within(&u32s(&[u32::MAX]), 4, u64::from(u32::MAX)));
+    // No vertices: any index is out.
+    assert!(!indices_within(&u16s(&[0]), 2, 0));
+}
+
 fn vertex_bytes(format: u32) -> u64 {
     match format {
         6 => 12,
@@ -3123,15 +3172,19 @@ fn geometry(
     let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
         describe(g, 0)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
-    let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
+    // The host address of `len` title bytes at `at`, and the bytes its copy has from there.
+    let mut copy_left = |at: u64, len: u64| -> Result<(u64, u64), Refusal> {
         let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
-        if c.left(at) < len {
+        let left = c.left(at);
+        if left < len {
             return Err(Refusal::NoCopy);
         }
         let gpu = c.gpu(at);
         copies.push((c, at, len));
-        Ok(gpu)
+        Ok((gpu, left))
     };
+    // Vertices the build may name by an index: [`vertex_limit`].
+    let mut reachable = 0u64;
     // The title's bytes now: it wrote them before the call and does not again while the
     // record is in use ([`Job::transforms`]).
     let transform_bytes = if transform != 0 {
@@ -3153,9 +3206,13 @@ fn geometry(
             // buffer's piece is counted.
             crate::pieces::header(header, vb);
             read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header)).ok_or(Refusal::Header)?;
-            copy_of(header, HEADER + len)? + HEADER
+            // The decoded positions hold the title's vertex count, no more.
+            reachable = u64::from(vertices);
+            copy_left(header, HEADER + len)?.0 + HEADER
         } else {
-            copy_of(vb, len)?
+            let (gpu, left) = copy_left(vb, len)?;
+            reachable = vertex_limit(left, stride, vertex_bytes(vertex_format));
+            gpu
         };
         if gpu % comp != 0 {
             return Err(Refusal::Alignment);
@@ -3175,9 +3232,32 @@ fn geometry(
         0 => (0, None),
         57 | 42 => {
             let size = if index_format == 57 { 2 } else { 4 };
-            let gpu = copy_of(ib, u64::from(indices) * size)?;
+            let len = u64::from(indices) * size;
+            let (gpu, _) = copy_left(ib, len)?;
             if gpu % size != 0 {
                 return Err(Refusal::Alignment);
+            }
+            // Every index must name a vertex the build can read ([`Refusal::IndexRange`]).
+            // 16-bit indices against 65,536 readable vertices or more need no look.
+            // (No vertices: the build reads none, as before.)
+            if indices > 0 && vertices > 0 && !(size == 2 && reachable > 0xFFFF) {
+                let mut bytes = vec![0u8; len as usize];
+                if !crate::host::read_title(ib as *const u8, &mut bytes) {
+                    return Err(Refusal::Unreadable);
+                }
+                if !indices_within(&bytes, size, reachable) {
+                    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                        tracing::warn!(
+                            indices,
+                            vertices,
+                            reachable,
+                            "host ray tracing: a geometry's index names a vertex past its buffer; its build is \
+                             refused (the first 4 are said)"
+                        );
+                    }
+                    return Err(Refusal::IndexRange);
+                }
             }
             (gpu, None)
         }
@@ -3191,7 +3271,7 @@ fn geometry(
                 .ok()
                 .filter(|&n| n <= u32::MAX - 16)
                 .ok_or(Refusal::Unreadable)?;
-            let gpu = copy_of(ib, len)?;
+            let (gpu, _) = copy_left(ib, len)?;
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
             }

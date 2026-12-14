@@ -110,6 +110,7 @@ const SUCCESS: i32 = 0;
 const HIGH_RES_MV: u32 = 1 << 0;
 const INVERTED_DEPTH: u32 = 1 << 1;
 const EXPOSURE_SCALE_TEXTURE: u32 = 1 << 2;
+const RESPONSIVE_PIXEL_MASK: u32 = 1 << 3;
 const LDR_INPUT_COLOR: u32 = 1 << 6;
 const JITTERED_MV: u32 = 1 << 7;
 const ENABLE_AUTOEXPOSURE: u32 = 1 << 8;
@@ -371,8 +372,8 @@ pub(crate) struct Context {
 
 /// The init flags for the title's create flags, with or without the
 /// title's exposure texture.
-fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
-    let mut flags = 0;
+fn init_flags(ffx_flags: u32, exposure_texture: bool, masks: bool) -> u32 {
+    let mut flags = if masks { RESPONSIVE_PIXEL_MASK } else { 0 };
     if ffx_flags & FFX_HDR == 0 {
         flags |= LDR_INPUT_COLOR;
     }
@@ -427,9 +428,10 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let runtime = Arc::new(Runtime { handle, state: Mutex::new(State::default()) });
     CREATED.fetch_add(1, Relaxed);
     // The pipelines for the flags the first dispatch most likely asks (no
-    // exposure texture where the title asks for auto exposure), built
-    // before the title's first frame needs them.
-    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0);
+    // exposure texture where the title asks for auto exposure; its masks,
+    // which its mask pass writes each frame), built before the title's
+    // first frame needs them.
+    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0, true);
     let started = std::time::Instant::now();
     // SAFETY: a context the runtime made, no pipeline library.
     let built = unsafe { (api.build)(handle, std::ptr::null_mut(), true, predicted) };
@@ -465,6 +467,10 @@ pub(crate) struct Dispatch {
     pub depth: This,
     pub vectors: This,
     pub exposure: This,
+    /// The title's reactive mask (0xD8) and transparency-and-composition
+    /// mask (0x108), each with its FidelityFX format.
+    pub reactive: (This, u32),
+    pub transparency: (This, u32),
     pub output: This,
     pub jitter: [f32; 2],
     pub vectors_scale: [f32; 2],
@@ -533,10 +539,11 @@ pub(crate) fn dispatch(
     };
     let exposure = crate::dlss::input_resource(list, d.exposure);
     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+    let masks_given = !d.reactive.0.is_null() || !d.transparency.0.is_null();
     let flags = match s.initialised {
         Some(flags) => flags,
         None => {
-            let flags = init_flags(ctx.flags, exposure.is_some());
+            let flags = init_flags(ctx.flags, exposure.is_some(), masks_given);
             let params = InitParams {
                 output: ctx.output,
                 quality: ctx.quality,
@@ -566,6 +573,7 @@ pub(crate) fn dispatch(
             tracing::info!(
                 init_flags = format_args!("{flags:#x}"),
                 exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
+                responsive_mask = flags & RESPONSIVE_PIXEL_MASK != 0,
                 auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
                 result = %result_name(result),
                 "XeSS: context initialised"
@@ -609,12 +617,23 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
+    // The title's reactive and transparency masks as XeSS's one responsive
+    // mask, as DLSS takes them (`crate::dlss::combined_mask`); zeros on a
+    // dispatch without them, a context made for a mask taking one each time.
+    let responsive = if flags & RESPONSIVE_PIXEL_MASK != 0 {
+        crate::dlss::combined_mask(list, d.render, d.reactive, d.transparency, true)
+    } else {
+        None
+    };
+    if let Some(mask) = &responsive {
+        list.keep(mask);
+    }
     let params = ExecuteParams {
         color: color.as_raw(),
         velocity: vectors.as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
-        responsive_mask: std::ptr::null_mut(),
+        responsive_mask: responsive.as_ref().map_or(std::ptr::null_mut(), |m| m.as_raw()),
         output: output.as_raw(),
         jitter,
         exposure: 1.0,
@@ -679,8 +698,16 @@ mod tests {
     #[test]
     fn flags_follow_the_title() {
         // The title's 0x29: HDR, inverted depth, auto exposure.
-        assert_eq!(init_flags(0x29, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
-        assert_eq!(init_flags(0x29, true), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
-        assert_eq!(init_flags(FFX_DEPTH_INVERTED, true), LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE);
+        assert_eq!(init_flags(0x29, false, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
+        assert_eq!(init_flags(0x29, true, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
+        assert_eq!(init_flags(FFX_DEPTH_INVERTED, true, false), LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE);
+    }
+
+    #[test]
+    fn xess_takes_the_titles_masks_as_its_responsive_mask() {
+        assert_eq!(RESPONSIVE_PIXEL_MASK, 8, "xess.h XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK");
+        assert_eq!(init_flags(0x29, false, true), RESPONSIVE_PIXEL_MASK | INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
+        assert_eq!(init_flags(0x29, false, false) & RESPONSIVE_PIXEL_MASK, 0);
+        assert_eq!(std::mem::offset_of!(ExecuteParams, responsive_mask), 32);
     }
 }

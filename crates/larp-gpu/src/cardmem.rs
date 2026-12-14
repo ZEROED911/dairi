@@ -43,7 +43,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -122,8 +122,17 @@ impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
     /// of it, at least [`MARGIN_LEAST`].
     /// (LarpCity PR #5691.)
+    ///
+    /// On an AMD (`0x1002`) or Intel (`0x8086`) card the margin also holds
+    /// [`vendor_headroom`]; NVIDIA's (and an unknown vendor's) is as it was.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        self.target_for(vendor())
+    }
+
+    /// [`Figures::target`] for a card of PCI vendor `vendor`.
+    pub(crate) fn target_for(&self, vendor: u32) -> u64 {
+        let margin = (self.budget / 32).max(MARGIN_LEAST) + vendor_headroom(self.budget, vendor);
+        self.budget.saturating_sub(margin)
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -146,6 +155,36 @@ const MARGIN_LEAST: u64 = 160 << 20;
 /// absorb rapid streaming bursts without PCIe spillover.
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1536 << 20;
+
+/// PCI vendor ids of the vendor-scoped budgets below. Nothing here reads or
+/// changes a shader or pipeline cache key.
+pub(crate) const VENDOR_AMD: u32 = 0x1002;
+pub(crate) const VENDOR_INTEL: u32 = 0x8086;
+
+/// The host adapter's PCI vendor id; 0 until a look found the host.
+static VENDOR: AtomicU32 = AtomicU32::new(0);
+
+/// The host adapter's PCI vendor id (0: not known yet).
+pub(crate) fn vendor() -> u32 {
+    VENDOR.load(Relaxed)
+}
+
+/// Extra margin under the budget, by vendor (larp#5612, vodka#1883/#1905):
+/// - AMD (`0x1002`) under [`SHARE_UNDER`] (6–8 GB RDNA 2/3/4 cards): 256 MB.
+///   The driver's own residency (its paging buffers and shader uploads) is
+///   not in the process's count, and an 8 GB RDNA card that is let reach
+///   the budget pages and has hung (TDR) where an NVIDIA card stalls.
+/// - Intel (`0x8086`, Arc): 256 MB under [`SHARE_UNDER`], 128 MB over it,
+///   for the same reason (and Arc's budget is reported before its own).
+/// - Every other vendor (NVIDIA `0x10de`, unknown 0): none.
+pub(crate) fn vendor_headroom(budget: u64, vendor: u32) -> u64 {
+    match vendor {
+        VENDOR_AMD if budget < SHARE_UNDER => 256 << 20,
+        VENDOR_INTEL if budget < SHARE_UNDER => 256 << 20,
+        VENDOR_INTEL => 128 << 20,
+        _ => 0,
+    }
+}
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -177,6 +216,11 @@ fn refresh_look(l: &mut Look) {
         return;
     }
     let asked = ASKED.load(Relaxed);
+    if VENDOR.load(Relaxed) == 0
+        && let Some(h) = crate::host::host()
+    {
+        VENDOR.store(h.vendor_id(), Relaxed);
+    }
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
@@ -551,6 +595,52 @@ const PRE_OVERFLOW_MIP_PCT: u128 = 93;
 const PRE_OVERFLOW_TRIGGER_FRAMES: u32 = 30;
 const PRE_OVERFLOW_COOLDOWN_FRAMES: u32 = 600;
 
+/// A card under this budget (8 and 10 GB cards: their budgets are about
+/// 7.1 and 9.2 GB) gets the earlier pre-overflow pass ([`PreTier::SMALL`]).
+const SMALL_CARD_UNDER: u64 = 11 << 30;
+
+/// When [`PreOverflowGuard`] fires: percentages of the budget, and frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreTier {
+    trigger: u128,
+    clear: u128,
+    mip: u128,
+    frames: u32,
+    cooldown: u32,
+    /// Whether a streaming pressure of level 1 (trim) counts as hot from
+    /// `clear` on, and asks for the kept mips' trim.
+    pressure_counts: bool,
+}
+
+impl PreTier {
+    const STANDARD: PreTier = PreTier {
+        trigger: PRE_OVERFLOW_TRIGGER_PCT,
+        clear: PRE_OVERFLOW_CLEAR_PCT,
+        mip: PRE_OVERFLOW_MIP_PCT,
+        frames: PRE_OVERFLOW_TRIGGER_FRAMES,
+        cooldown: PRE_OVERFLOW_COOLDOWN_FRAMES,
+        pressure_counts: false,
+    };
+    /// 8 and 10 GB cards (vodka#1905, larp#5612): the cold kept textures
+    /// are demoted and the idle heaps and scratch compacted from 86% (and
+    /// from 80% while the streaming pressure is at 1), within 20 frames,
+    /// before the use reaches level 2 and the system pages the card's
+    /// memory over PCIe (15–38 ms GPU stalls a frame on these cards).
+    const SMALL: PreTier = PreTier {
+        trigger: 86,
+        clear: 80,
+        mip: 89,
+        frames: 20,
+        cooldown: 300,
+        pressure_counts: true,
+    };
+}
+
+/// The pre-overflow tier of a card of `budget`.
+fn pre_tier(budget: u64) -> PreTier {
+    if budget > 0 && budget < SMALL_CARD_UNDER { PreTier::SMALL } else { PreTier::STANDARD }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct PreOverflowGuard {
     streak: u32,
@@ -559,7 +649,13 @@ struct PreOverflowGuard {
 }
 
 impl PreOverflowGuard {
+    #[cfg(test)]
     fn step(&mut self, used: u64, budget: u64) -> Option<bool> {
+        self.step_with(used, budget, PreTier::STANDARD, 0)
+    }
+
+    /// One frame: `Some(trim_mips)` when the rescue pass is due.
+    fn step_with(&mut self, used: u64, budget: u64, tier: PreTier, level: u32) -> Option<bool> {
         if self.cooldown > 0 {
             self.cooldown -= 1;
         }
@@ -569,18 +665,19 @@ impl PreOverflowGuard {
         }
         let used_128 = u128::from(used);
         let budget_128 = u128::from(budget);
-        if used_128 * 100 <= budget_128 * PRE_OVERFLOW_CLEAR_PCT {
+        if used_128 * 100 <= budget_128 * tier.clear {
             self.armed = false;
             self.streak = 0;
             return None;
         }
-        if used <= budget && used_128 * 100 >= budget_128 * PRE_OVERFLOW_TRIGGER_PCT {
+        let pressed = tier.pressure_counts && level >= 1;
+        if used <= budget && (pressed || used_128 * 100 >= budget_128 * tier.trigger) {
             self.streak = self.streak.saturating_add(1);
-            if !self.armed && self.cooldown == 0 && self.streak >= PRE_OVERFLOW_TRIGGER_FRAMES {
+            if !self.armed && self.cooldown == 0 && self.streak >= tier.frames {
                 self.armed = true;
                 self.streak = 0;
-                self.cooldown = PRE_OVERFLOW_COOLDOWN_FRAMES;
-                let trim_mips = used_128 * 100 >= budget_128 * PRE_OVERFLOW_MIP_PCT;
+                self.cooldown = tier.cooldown;
+                let trim_mips = pressed || used_128 * 100 >= budget_128 * tier.mip;
                 return Some(trim_mips);
             }
         } else {
@@ -612,7 +709,7 @@ fn pre_overflow_tick(f: Figures) {
     let Some(trim_mips) = PRE_OVERFLOW
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .step(f.used, f.budget)
+        .step_with(f.used, f.budget, pre_tier(f.budget), pressure_level())
     else {
         return;
     };
@@ -622,7 +719,8 @@ fn pre_overflow_tick(f: Figures) {
     crate::shadow::let_go_idle();
     crate::shadow::trim_uploads(crate::host::finished(), crate::host::now_ms());
     let summary_text = format!(
-        "Auto-rescue (>=90%): {} MB mips, {} idle heaps, {} MB scratch",
+        "Auto-rescue (>={}%): {} MB mips, {} idle heaps, {} MB scratch",
+        pre_tier(f.budget).trigger,
         dropped_mips >> 20,
         trimmed_heaps,
         trimmed_scratch >> 20,
@@ -792,8 +890,21 @@ fn placement_cap_with_pct(budget: u64, upscaler: bool, override_pct: Option<u64>
     cap
 }
 
+/// [`placement_cap_with_pct`] for a card of PCI vendor `vendor`: with no
+/// `PLACEMENT_CAP_PCT`, an AMD card under [`SHARE_UNDER`] places to 76%
+/// and an Intel card under [`HIGH_VRAM_FROM`] to 78% (their drivers' own
+/// residency, [`vendor_headroom`]). Every other vendor's cap is unchanged.
+fn placement_cap_for(budget: u64, upscaler: bool, override_pct: Option<u64>, vendor: u32) -> u64 {
+    let vendor_pct = match vendor {
+        VENDOR_AMD if budget < SHARE_UNDER => Some(76),
+        VENDOR_INTEL if budget < HIGH_VRAM_FROM => Some(78),
+        _ => None,
+    };
+    placement_cap_with_pct(budget, upscaler, override_pct.or(vendor_pct))
+}
+
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
-    placement_cap_with_pct(budget, upscaler, configured_placement_pct())
+    placement_cap_for(budget, upscaler, configured_placement_pct(), vendor())
 }
 
 /// Whether Ray Reconstruction or frame generation is on, so takes card
@@ -1114,6 +1225,72 @@ mod tests {
             assert_eq!(g.step(9_300, budget), None);
         }
         assert_eq!(g.step(9_300, budget), Some(true));
+    }
+
+    #[test]
+    fn eight_and_ten_gb_cards_are_rescued_before_level_two_paging() {
+        const TEN_GB_BUDGET: u64 = 92 * GIB / 10;
+        assert_eq!(pre_tier(EIGHT_GB_BUDGET), PreTier::SMALL);
+        assert_eq!(pre_tier(TEN_GB_BUDGET), PreTier::SMALL);
+        assert_eq!(pre_tier(12 * GIB), PreTier::STANDARD);
+        assert_eq!(pre_tier(0), PreTier::STANDARD);
+        let pct = |p: u64| EIGHT_GB_BUDGET / 100 * p;
+
+        // 87% of an 8 GB card: the standard guard never fires, the small one
+        // does within 20 frames (heaps and scratch compacted, mips kept).
+        let (mut small, mut standard) = (PreOverflowGuard::default(), PreOverflowGuard::default());
+        let mut fired = None;
+        for frame in 1..=60 {
+            assert_eq!(standard.step_with(pct(87), EIGHT_GB_BUDGET, PreTier::STANDARD, 0), None);
+            if let Some(mips) = small.step_with(pct(87), EIGHT_GB_BUDGET, pre_tier(EIGHT_GB_BUDGET), 0) {
+                fired.get_or_insert((frame, mips));
+            }
+        }
+        assert_eq!(fired, Some((PreTier::SMALL.frames, false)));
+
+        // Streaming pressure at 1 (trim) from 81%: fires and demotes the cold kept mips.
+        let mut g = PreOverflowGuard::default();
+        let hits: Vec<_> =
+            (0..PreTier::SMALL.frames).filter_map(|_| g.step_with(pct(81), EIGHT_GB_BUDGET, PreTier::SMALL, 1)).collect();
+        assert_eq!(hits, [true]);
+        // Under the clear line nothing counts, pressure or not; it disarms.
+        assert_eq!(g.step_with(pct(79), EIGHT_GB_BUDGET, PreTier::SMALL, 1), None);
+        assert!(!g.armed);
+        // 89% asks for the mips' trim too.
+        let mut g = PreOverflowGuard::default();
+        let hits: Vec<_> =
+            (0..PreTier::SMALL.frames).filter_map(|_| g.step_with(pct(90), EIGHT_GB_BUDGET, PreTier::SMALL, 0)).collect();
+        assert_eq!(hits, [true]);
+    }
+
+    #[test]
+    fn amd_and_intel_headroom_is_vendor_scoped_and_nvidia_is_unchanged() {
+        const NVIDIA: u32 = 0x10de;
+        let f8 = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
+        let f16 = Figures { budget: 15 * GIB, system: 15 * GIB, used: 0 };
+        // NVIDIA and an unknown vendor: target and placement exactly as before.
+        for v in [NVIDIA, 0] {
+            assert_eq!(f8.target_for(v), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+            assert_eq!(vendor_headroom(EIGHT_GB_BUDGET, v), 0);
+            for budget in [EIGHT_GB_BUDGET, 11 * GIB, 16 * GIB] {
+                for up in [false, true] {
+                    assert_eq!(placement_cap_for(budget, up, None, v), placement_cap_with_pct(budget, up, None));
+                }
+            }
+        }
+        // AMD 8 GB: 256 MB more margin, placement to 76%; AMD 16 GB unchanged.
+        assert_eq!(f8.target_for(VENDOR_AMD), f8.target_for(NVIDIA) - (256 << 20));
+        assert_eq!(placement_cap_for(EIGHT_GB_BUDGET, false, None, VENDOR_AMD), (u128::from(EIGHT_GB_BUDGET) * 76 / 100) as u64);
+        assert!(placement_cap_for(EIGHT_GB_BUDGET, false, None, VENDOR_AMD) < placement_cap_for(EIGHT_GB_BUDGET, false, None, NVIDIA));
+        assert_eq!(f16.target_for(VENDOR_AMD), f16.target_for(NVIDIA));
+        assert_eq!(placement_cap_for(15 * GIB, true, None, VENDOR_AMD), placement_cap_for(15 * GIB, true, None, NVIDIA));
+        // Intel Arc: 256 MB on 8 GB, 128 MB on 16 GB; placement to 78% under 13 GB.
+        assert_eq!(f8.target_for(VENDOR_INTEL), f8.target_for(NVIDIA) - (256 << 20));
+        assert_eq!(f16.target_for(VENDOR_INTEL), f16.target_for(NVIDIA) - (128 << 20));
+        assert!(placement_cap_for(EIGHT_GB_BUDGET, false, None, VENDOR_INTEL) < placement_cap_for(EIGHT_GB_BUDGET, false, None, NVIDIA));
+        assert_eq!(placement_cap_for(15 * GIB, false, None, VENDOR_INTEL), placement_cap_for(15 * GIB, false, None, NVIDIA));
+        // An explicit PLACEMENT_CAP_PCT wins on every vendor.
+        assert_eq!(placement_cap_for(16 * GIB, false, Some(90), VENDOR_AMD), 14 * GIB);
     }
 
     #[test]

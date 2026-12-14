@@ -592,7 +592,7 @@ pub(crate) fn load_dlss_int8() {
 }
 
 /// The folder of Streamline's files.
-fn folder() -> Option<std::path::PathBuf> {
+pub(crate) fn folder() -> Option<std::path::PathBuf> {
     if let Some(dir) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|d| !d.is_empty()) {
         return Some(dir.into());
     }
@@ -1277,6 +1277,18 @@ fn dlssg_inner(on: bool, count: u32, force: bool) -> Option<u32> {
             }
             GIVEN.store(dlssg_options_key(on, try_count, use_ui_recomp, active_ui_fmt), Relaxed);
             tracing::debug!(on, count = try_count, ui_recomp = use_ui_recomp, ui_fmt = active_ui_fmt, result, "Streamline: DLSS-G options given");
+            if on {
+                static SAID_UI: AtomicBool = AtomicBool::new(false);
+                if !SAID_UI.swap(true, Relaxed) {
+                    tracing::info!(
+                        count = try_count,
+                        ui_recomposition = use_ui_recomp,
+                        ui_format = active_ui_fmt,
+                        "Streamline: DLSS-G armed; HUD recomposition (kBufferTypeUIColorAndAlpha) {} (said once)",
+                        if use_ui_recomp { "active" } else { "inactive: HUDLessColor only" }
+                    );
+                }
+            }
             return Some(try_count);
         }
         if use_ui_recomp {

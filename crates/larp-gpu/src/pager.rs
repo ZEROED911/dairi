@@ -487,16 +487,29 @@ struct State {
     kept: u32,
 }
 
+/// The megabytes of returned arena pages kept committed: `LARP_ARENA_KEEP`
+/// where it is set, else by the PC's RAM (vodka#1885): 64 MB at 8 GB or
+/// less, 128 MB at 16 GB or less, 256 MB above, so a 16 GB PC's
+/// commit charge over a long session does not take the pagefile.
+fn arena_keep_mb_for(raw: Option<&str>, ram_gib: Option<u64>) -> u64 {
+    if let Some(mb) = raw.and_then(|v| v.trim().parse().ok()) {
+        return mb;
+    }
+    match ram_gib {
+        Some(gb) if gb <= 8 => 64,
+        Some(gb) if gb <= 16 => 128,
+        _ => 256,
+    }
+}
+
 /// Up to this many arena pages given back stay committed instead of being
 /// decommitted (`VirtualFree`) and re-committed on the next allocation.
-/// Default 256 MB; set `LARP_ARENA_KEEP=0` to disable.
+/// By RAM ([`arena_keep_mb_for`]); set `LARP_ARENA_KEEP=0` to disable.
 fn keep_pages() -> u32 {
     static PAGES: OnceLock<u32> = OnceLock::new();
     *PAGES.get_or_init(|| {
-        let mb: u64 = std::env::var("LARP_ARENA_KEEP")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(256);
+        let raw = std::env::var("LARP_ARENA_KEEP").ok();
+        let mb = arena_keep_mb_for(raw.as_deref(), crate::pipeline::total_ram_gib());
         let pages = (mb.min(1 << 20) << 20) / PAGE as u64;
         if pages > 0 {
             tracing::info!(
@@ -1618,6 +1631,21 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_arena_keep_scales_down_on_sixteen_gb_pcs() {
+        assert_eq!(arena_keep_mb_for(None, Some(7)), 64);
+        assert_eq!(arena_keep_mb_for(None, Some(8)), 64);
+        // A "16 GB" PC reports 15 GiB and change.
+        assert_eq!(arena_keep_mb_for(None, Some(15)), 128);
+        assert_eq!(arena_keep_mb_for(None, Some(16)), 128);
+        assert_eq!(arena_keep_mb_for(None, Some(31)), 256);
+        assert_eq!(arena_keep_mb_for(None, None), 256, "unknown RAM: as before");
+        // LARP_ARENA_KEEP still says it for the run, 0 included.
+        assert_eq!(arena_keep_mb_for(Some("0"), Some(15)), 0);
+        assert_eq!(arena_keep_mb_for(Some(" 512 "), Some(15)), 512);
+        assert_eq!(arena_keep_mb_for(Some("lots"), Some(15)), 128);
+    }
 
     fn with_map_pool(budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
         use windows_sys::Win32::System::Memory::{

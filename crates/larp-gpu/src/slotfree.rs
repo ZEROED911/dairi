@@ -147,8 +147,8 @@ const EARLY: usize = 2;
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
 /// views (must be 0: `crate::texevents::freed_held` keeps a registry
-/// texture's), of buffer views (the draws' pass over the buffer views picked
-/// by index, `crate::draw`, looks at a freed one again and makes it null).
+/// texture's), of buffer views (expected 0 as well: [`holds`] keeps a
+/// buffer view's host slot until the push).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
@@ -165,6 +165,43 @@ static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None)
 #[cfg(feature = "diagnostics")]
 pub(crate) fn waits(slot: u64) -> bool {
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+}
+
+/// Slots waiting here, by their record's address: while one is in it, a
+/// host slot that showed a buffer view keeps showing it instead of being
+/// made null by the draws' pass over the buffer views ([`holds`]), for the
+/// lists in flight that may still pick it by an index from before the free,
+/// as `crate::texevents::freed_held` keeps a registry texture's. Ended just
+/// before the push ([`finish_send`]), so a view written in the slot after
+/// the pool hands it out finds no hold.
+static HELD: std::sync::RwLock<Option<crate::FastSet<u64>>> = std::sync::RwLock::new(None);
+/// Entries in [`HELD`]: [`holds`] reads no lock while none wait.
+static HELD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn hold_begin(slot: u64) {
+    let mut held = HELD.write().unwrap_or_else(|e| e.into_inner());
+    if held.get_or_insert_with(Default::default).insert(slot) {
+        HELD_COUNT.fetch_add(1, Release);
+    }
+}
+
+fn hold_end(slot: u64) {
+    if HELD_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let mut held = HELD.write().unwrap_or_else(|e| e.into_inner());
+    if held.as_mut().is_some_and(|h| h.remove(&slot)) {
+        HELD_COUNT.fetch_sub(1, Release);
+    }
+}
+
+/// Whether the title slot at `slot` (its record's address) was freed and
+/// still waits here for its push: its host slot keeps the buffer view it
+/// showed (`crate::descriptor::host`, the making of a slot whose record
+/// names no view). Lock-free while no slot waits.
+pub(crate) fn holds(slot: u64) -> bool {
+    HELD_COUNT.load(Acquire) != 0
+        && HELD.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|h| h.contains(&slot))
 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
@@ -187,6 +224,7 @@ pub fn defer(slot: u64) {
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
     FRAME[DEFERRED].fetch_add(1, Relaxed);
+    hold_begin(slot);
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
@@ -250,6 +288,11 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     }
     if ready.is_empty() {
         return;
+    }
+    // The holds end first: the makings below (`view_slot_returning`) make
+    // the held buffer slots null from their records.
+    for &slot in &ready {
+        hold_end(slot);
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
     #[cfg(feature = "diagnostics")]
@@ -400,6 +443,34 @@ mod tests {
             q.pop_front();
         }
         (ready, early, waited_frames)
+    }
+
+    #[test]
+    fn a_freed_slot_holds_its_host_buffer_view_until_just_before_the_push() {
+        // Two records the title freed: the first word of each is cleared
+        // by `defer`, and both wait here (no detour placed: no push).
+        let mut records = [[0xA5A5_A5A5u32; 4]; 2];
+        let a = records[0].as_mut_ptr() as u64;
+        let b = records[1].as_mut_ptr() as u64;
+        assert!(!super::holds(a) && !super::holds(b));
+        super::defer(a);
+        super::defer(b);
+        assert_eq!(records[0][0], 0, "defer clears the word the push overwrites");
+        assert!(super::holds(a) && super::holds(b), "a waiting slot's host buffer view is held");
+        // The hold of one ends as its push nears, the other's stands.
+        super::hold_end(a);
+        assert!(!super::holds(a));
+        assert!(super::holds(b));
+        // Ending twice, or a slot never held, changes nothing.
+        super::hold_end(a);
+        super::hold_end(0x10);
+        assert!(super::holds(b));
+        super::hold_end(b);
+        assert!(!super::holds(b));
+        // Take both back out of the queue so no later test sees them.
+        let mut q = super::QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.entries.retain(|w| w.slot != a && w.slot != b);
+        q.stamped = q.stamped.min(q.entries.len());
     }
 
     #[test]

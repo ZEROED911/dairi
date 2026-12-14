@@ -472,6 +472,7 @@ export const graphicsTabFields: string[] = [
   'rt',
   'dlssPreset',
   'reflex',
+  'frame_warp',
   'upscaler_sharpener',
   'texture_detail',
   'first_person',
@@ -550,6 +551,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_generation: 'Adds extra frames for smoother motion.',
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
   reflex: 'Reduces the delay between input and what you see.',
+  frame_warp: 'Experimental: warps each 3D frame to your latest aim just before display. The HUD stays unwarped. Needs nvngx_latewarp.dll.',
   texture_detail: 'Lower this if you run out of video memory.',
   first_person: 'Switches to the character perspective on foot and while driving (F7 toggles live).',
   first_person_fov: 'Adjusts the camera field of view while in first-person perspective.',
@@ -627,6 +629,10 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'off', label: 'Off' },
     { value: 'on', label: 'On' },
     { value: 'boost', label: 'Boost' },
+  ],
+  frame_warp: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On (Experimental)' },
   ],
   texture_detail: [
     { value: 'default', label: 'Full', matches: ['default', 'full'] },

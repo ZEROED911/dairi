@@ -2187,7 +2187,7 @@ fn memory_status() -> Option<MemoryStatusEx> {
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
+pub(super) fn total_ram_gib() -> Option<u64> {
     memory_status().filter(|m| m.ull_total_phys > 0).map(|m| m.ull_total_phys >> 30)
 }
 
@@ -2273,7 +2273,8 @@ const MIN_COMPILE_COMMIT_BYTES: u64 = 6 << 30;
 
 /// Computes the universal process private-commit ceiling for shader/pipeline
 /// compilation (`DAIRI_MAX_COMPILE_COMMIT_MB` / `LARP_MAX_COMPILE_COMMIT_MB`,
-/// else 60% of physical RAM, at least 6 GiB, or 12 GiB if RAM cannot be queried).
+/// else [`compile_commit_pct`] of physical RAM, at least 6 GiB, or 12 GiB if
+/// RAM cannot be queried).
 fn compile_commit_ceiling_for(total_phys: Option<u64>, override_mb: Option<&str>) -> u64 {
     if let Some(raw) = override_mb
         && let Ok(mb) = raw.trim().parse::<u64>()
@@ -2282,10 +2283,18 @@ fn compile_commit_ceiling_for(total_phys: Option<u64>, override_mb: Option<&str>
         return mb.saturating_mul(1 << 20);
     }
     match total_phys {
-        Some(phys) if phys > 0 => ((u128::from(phys) * 60) / 100)
+        Some(phys) if phys > 0 => ((u128::from(phys) * u128::from(compile_commit_pct(phys))) / 100)
             .max(u128::from(MIN_COMPILE_COMMIT_BYTES)) as u64,
         _ => 12 << 30,
     }
+}
+
+/// The share of physical RAM the compile ceiling is: 55% on PCs of 16 GB
+/// or less (vodka#1885), whose title, driver and browser leave the least
+/// for the driver's compilers before Windows pages over a long session;
+/// 60% on the others, as before.
+fn compile_commit_pct(total_phys: u64) -> u64 {
+    if total_phys >> 30 <= 16 { 55 } else { 60 }
 }
 
 pub(crate) fn compile_commit_ceiling() -> u64 {
@@ -2973,7 +2982,10 @@ mod tests {
     #[test]
     fn high_private_commit_throttles_to_one_worker_even_with_huge_system_pagefile() {
         // Universal compile commit ceiling: 60% of physical RAM, min 6 GiB.
-        assert_eq!(compile_commit_ceiling_for(Some(16 * GIB), None), (16 * GIB * 60) / 100);
+        assert_eq!(compile_commit_ceiling_for(Some(16 * GIB), None), (16 * GIB * 55) / 100);
+        // A "16 GB" PC reports a little under 16 GiB: the same tier.
+        assert_eq!(compile_commit_ceiling_for(Some(15 * GIB + GIB / 2), None), ((15 * GIB + GIB / 2) * 55) / 100);
+        assert_eq!(compile_commit_ceiling_for(Some(24 * GIB), None), (24 * GIB * 60) / 100);
         assert_eq!(compile_commit_ceiling_for(Some(32 * GIB), None), (32 * GIB * 60) / 100);
         assert_eq!(compile_commit_ceiling_for(Some(64 * GIB), None), (64 * GIB * 60) / 100);
         assert_eq!(compile_commit_ceiling_for(Some(8 * GIB), None), MIN_COMPILE_COMMIT_BYTES);

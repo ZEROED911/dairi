@@ -260,6 +260,56 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    record_in(host, list, back, size, format, plane, viewed, blend, [0, 0, size[0], size[1]])
+}
+
+/// Where a picture of `source` pixels goes in a target of `target` pixels
+/// (`[x, y, width, height]`): the whole target where their aspects match (a
+/// difference of 1% or less counts as matching), else the largest rect of
+/// the picture's aspect, centred, with bars beside or above and below it
+/// (larp#5603: a picture of another aspect was stretched across the whole
+/// target, soft and squeezed to about half its width on an ultrawide
+/// window, its own black bars widened).
+pub(crate) fn fitted(target: [u32; 2], source: [u32; 2]) -> [u32; 4] {
+    let (x, y, w, h) = crate::host::fit_aspect(target[0] as i32, target[1] as i32, source[0], source[1]);
+    [x.max(0) as u32, y.max(0) as u32, w.max(0) as u32, h.max(0) as u32]
+}
+
+/// [`record`] for the title's picture (not a plane over it): drawn at its
+/// own aspect ([`fitted`]), the bars cleared to black. As [`record`] where
+/// the aspects match.
+pub(crate) fn record_picture(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    picture: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+) -> bool {
+    // SAFETY: a live resource's description.
+    let desc = unsafe { picture.GetDesc() };
+    let rect = fitted(size, [desc.Width as u32, desc.Height]);
+    if rect != [0, 0, size[0], size[1]] {
+        let target = host.rtv(0, Some(back), None);
+        // SAFETY: an open list; the back buffer in the render target state.
+        unsafe { list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None) };
+    }
+    record_in(host, list, back, size, format, picture, viewed, false, rect)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_in(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    rect: [u32; 4],
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
@@ -288,15 +338,21 @@ pub(crate) fn record(
         let constants = [crate::hdr::paper_white().to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
+        let [x, y, w, h] = rect;
         list.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
+            TopLeftX: x as f32,
+            TopLeftY: y as f32,
+            Width: w as f32,
+            Height: h as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
         }]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.RSSetScissorRects(&[RECT {
+            left: x as i32,
+            top: y as i32,
+            right: (x + w).min(size[0]) as i32,
+            bottom: (y + h).min(size[1]) as i32,
+        }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
@@ -305,7 +361,25 @@ pub(crate) fn record(
 
 #[cfg(test)]
 mod tests {
-    use super::SOURCE;
+    use super::{SOURCE, fitted};
+
+    #[test]
+    fn a_picture_of_another_aspect_keeps_it_instead_of_stretching() {
+        // Same size and same aspect: the whole target, 1:1 and scaled.
+        assert_eq!(fitted([2560, 1440], [2560, 1440]), [0, 0, 2560, 1440]);
+        assert_eq!(fitted([3840, 2160], [1920, 1080]), [0, 0, 3840, 2160]);
+        // A 16:9 picture in a 21:9 window: full height, its own width, bars beside.
+        assert_eq!(fitted([3440, 1440], [2560, 1440]), [440, 0, 2560, 1440]);
+        // A 21:9 picture in a 16:9 window: full width, bars above and below.
+        assert_eq!(fitted([1920, 1080], [2560, 1080]), [0, 135, 1920, 810]);
+        // Never half the width or squeezed: the picture's aspect is kept within a pixel.
+        let [_, _, w, h] = fitted([3440, 1440], [1280, 720]);
+        assert_eq!((w, h), (2560, 1440));
+        // A sliver of 1% or less is not barred.
+        assert_eq!(fitted([1366, 768], [1920, 1080]), [0, 0, 1366, 768]);
+        // No size known: the whole target, as before.
+        assert_eq!(fitted([1920, 1080], [0, 0]), [0, 0, 1920, 1080]);
+    }
 
     #[test]
     fn planes_hlsl_compiles_for_vs_and_ps() {

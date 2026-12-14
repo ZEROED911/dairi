@@ -89,9 +89,38 @@ const _: () = {
 };
 
 const OUTPUT: usize = 6;
+/// The reactive mask's and the transparency-and-composition mask's places
+/// (the description's 0xD8 and 0x108).
+const MASKS: [usize; 2] = [4, 5];
+
+/// A mask's format as FSR is told it: the host copy's, or, where that is
+/// typeless (FSR could not view it), the concrete one the title states,
+/// as DLSS resolves its masks (`crate::dlss::mask_srv_format`).
+fn mask_surface(host: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, title_format: u32) -> u32 {
+    ffx::surface_format(crate::dlss::mask_srv_format(host, title_format))
+}
 /// The inputs the dispatch cannot do without: colour, depth, motion
 /// vectors.
 const REQUIRED: [usize; 3] = [0, 1, 2];
+
+#[cfg(test)]
+mod mask_tests {
+    use super::{DispatchUpscale, MASKS, mask_surface};
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn fsr_binds_both_masks_where_dlss_reads_them_with_a_concrete_format() {
+        // The places FSR is handed are the title's 0xD8 and 0x108, as DLSS reads them.
+        let at = |i: usize| std::mem::offset_of!(DispatchUpscale, resources) + i * 0x30;
+        assert_eq!(MASKS.map(at), [0xD8, 0x108]);
+        // A typeless host mask takes the title's stated format; a concrete one keeps its own.
+        let r8_unorm = crate::ffx::surface_format(DXGI_FORMAT_R8_UNORM);
+        assert_ne!(r8_unorm, 0);
+        assert_eq!(mask_surface(DXGI_FORMAT_R8_TYPELESS, 0), r8_unorm);
+        assert_eq!(mask_surface(DXGI_FORMAT_R8_UNORM, 0), r8_unorm);
+        assert_ne!(mask_surface(DXGI_FORMAT_R8G8B8A8_TYPELESS, 0), crate::ffx::surface_format(DXGI_FORMAT_R8G8B8A8_TYPELESS));
+    }
+}
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
@@ -315,7 +344,7 @@ fn once_failed(what: &str, result: u32) {
 /// host list and host resources in place of the title's (each described as
 /// the host texture is, the runtime's views being made of it), and the
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
-pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
+pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This, frame_ms: f32) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
@@ -355,10 +384,21 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
+                    Some(h) => {
+                        let mut r = ffx::resource(h, stated);
+                        if MASKS.contains(&i) {
+                            // SAFETY: a live host resource.
+                            let format = unsafe { h.GetDesc() }.Format;
+                            r.description.format = mask_surface(format, title.resources[i].description.format);
+                        }
+                        r
+                    }
                     None => ffx::Resource::NONE,
                 };
             }
+            // FrameTimeDeltaInMsec as DLSS is given it: never 0, NaN, a
+            // spike or seconds (`crate::dlss`).
+            d.frame_ms = frame_ms;
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;

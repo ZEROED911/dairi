@@ -405,6 +405,45 @@ fn tuning() -> &'static Tuning {
     })
 }
 
+/// Extra decode-ahead the underrun shield holds now, in ms, over the tuned
+/// lead: raised when a decoding pass runs slow or the title finds a ring
+/// empty while its voice had input (a CPU spike), given back slowly once
+/// passes are quick again.
+static SHIELD_MS: AtomicU32 = AtomicU32::new(0);
+/// Quick passes in a row since the shield last moved.
+static SHIELD_CALM: AtomicU32 = AtomicU32::new(0);
+/// A ring found empty while its voice had input, since the last pass.
+static RING_RAN_DRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SHIELD_STEP_MS: u32 = 20;
+const SHIELD_MOST_MS: u32 = 120;
+const SHIELD_GIVE_BACK_MS: u32 = 5;
+/// Quick passes before the shield gives back [`SHIELD_GIVE_BACK_MS`].
+const SHIELD_CALM_PASSES: u32 = 200;
+/// A pass at least this long is a spike.
+const SLOW_PASS_MS: u128 = 4;
+
+/// The shield after a pass: `(extra ms, quick passes in a row)`.
+fn shield_next(extra: u32, calm: u32, slow: bool, ran_dry: bool) -> (u32, u32) {
+    if slow || ran_dry {
+        return ((extra + SHIELD_STEP_MS).min(SHIELD_MOST_MS), 0);
+    }
+    if extra == 0 {
+        return (0, 0);
+    }
+    if calm + 1 >= SHIELD_CALM_PASSES {
+        return (extra.saturating_sub(SHIELD_GIVE_BACK_MS), 0);
+    }
+    (extra, calm + 1)
+}
+
+/// Decoded samples a voice keeps ahead: the tuned lead and the shield.
+fn lead_samples(rate: usize, channels: usize, lead_ms: u32, shield_ms: u32) -> usize {
+    if lead_ms == 0 {
+        return 0;
+    }
+    rate * (lead_ms + shield_ms.min(SHIELD_MOST_MS)) as usize / 1000 * channels
+}
+
 /// Requests time-critical priority and MMCSS Pro Audio for the calling thread.
 fn raise_for_audio() {
     use windows_sys::Win32::System::Threading::{
@@ -750,11 +789,16 @@ impl Xma {
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
+        // Empty (writable, and the write block at the read block) before the input ran out.
+        let ran_dry =
+            context.field(1, 31, 1) == 1 && context.field(0, 27, 5) % size == read && context.field(2, 31, 1) == 0;
+        if ran_dry && tuning().lead_ms != 0 {
+            RING_RAN_DRY.store(true, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         {
             count::READS.fetch_add(1, Ordering::Relaxed);
-            // Empty (writable, and the write block at the read block) before the input ran out.
-            if context.field(1, 31, 1) == 1 && context.field(0, 27, 5) % size == read && context.field(2, 31, 1) == 0 {
+            if ran_dry {
                 count::DRAINED.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -793,8 +837,19 @@ impl Xma {
             first = false;
         }
         let took = start.elapsed();
-        if took.as_millis() >= 4 {
+        if took.as_millis() >= SLOW_PASS_MS {
             tracing::debug!(active, ms = took.as_millis(), "XMA decoding: a slow pass");
+        }
+        if tuning.lead_ms != 0 && active > 0 {
+            let ran_dry = RING_RAN_DRY.swap(false, Ordering::Relaxed);
+            let was = SHIELD_MS.load(Ordering::Relaxed);
+            let (extra, calm) =
+                shield_next(was, SHIELD_CALM.load(Ordering::Relaxed), took.as_millis() >= SLOW_PASS_MS, ran_dry);
+            SHIELD_MS.store(extra, Ordering::Relaxed);
+            SHIELD_CALM.store(calm, Ordering::Relaxed);
+            if extra > was && was == 0 {
+                tracing::debug!(extra_ms = extra, ran_dry, "XMA decoding: underrun shield raised");
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -834,8 +889,10 @@ fn step_tuned(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Take
     }
     let mut busy = false;
     if tuning.lead_ms != 0 {
-        let want = context.sample_rate() as usize * tuning.lead_ms as usize / 1000 * context.channels();
-        for _ in 0..2 {
+        let shield = SHIELD_MS.load(Ordering::Relaxed);
+        let want = lead_samples(context.sample_rate() as usize, context.channels(), tuning.lead_ms, shield);
+        // Under the shield a voice may catch up two more frames a round.
+        for _ in 0..if shield > 0 { 4 } else { 2 } {
             if voice.pcm.len() >= want || !decode(context, voice, tuning) {
                 break;
             }
@@ -1362,6 +1419,34 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cpu_spike_raises_the_decode_lead_and_calm_gives_it_back_slowly() {
+        // Quiet: nothing held.
+        assert_eq!(shield_next(0, 0, false, false), (0, 0));
+        // A slow pass or a ring found dry raises it a step, up to the most.
+        assert_eq!(shield_next(0, 0, true, false), (SHIELD_STEP_MS, 0));
+        assert_eq!(shield_next(SHIELD_STEP_MS, 7, false, true), (2 * SHIELD_STEP_MS, 0));
+        let mut extra = 0;
+        for _ in 0..20 {
+            extra = shield_next(extra, 0, true, true).0;
+        }
+        assert_eq!(extra, SHIELD_MOST_MS);
+        // Calm passes give it back only after a long quiet run.
+        let (mut extra, mut calm) = (SHIELD_MOST_MS, 0);
+        for _ in 0..SHIELD_CALM_PASSES - 1 {
+            (extra, calm) = shield_next(extra, calm, false, false);
+        }
+        assert_eq!(extra, SHIELD_MOST_MS);
+        (extra, calm) = shield_next(extra, calm, false, false);
+        assert_eq!((extra, calm), (SHIELD_MOST_MS - SHIELD_GIVE_BACK_MS, 0));
+        // The lead it buys: 60 ms of 48 kHz stereo is 5,760 samples; at the
+        // most, 180 ms is 17,280. Off (lead 0) stays off.
+        assert_eq!(lead_samples(48_000, 2, 60, 0), 5_760);
+        assert_eq!(lead_samples(48_000, 2, 60, SHIELD_MOST_MS), 17_280);
+        assert_eq!(lead_samples(48_000, 2, 60, 10_000), 17_280);
+        assert_eq!(lead_samples(48_000, 2, 0, SHIELD_MOST_MS), 0);
+    }
 
     #[test]
     fn voice_buffers_reused_after_disable() {

@@ -422,6 +422,23 @@ fn view_kind(view: &View) -> u32 {
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 
+/// Forgets the range of the host heap that began at `gpu` (one entry: a
+/// later heap may begin where it began). Host heaps are made and let go
+/// as the title's heaps are; without this the list grew for the run.
+fn forget_range(ranges: &mut Vec<(u64, u64, u64, bool)>, gpu: u64) {
+    if let Some(i) = ranges.iter().position(|r| r.0 == gpu) {
+        ranges.swap_remove(i);
+    }
+}
+
+impl HostHeap {
+    /// The heap is let go: device-removed reports no longer name it
+    /// ([`near_heaps`]).
+    pub(crate) fn forget_gpu_range(&self) {
+        forget_range(&mut GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()), self.gpu);
+    }
+}
+
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
 pub(crate) fn near_heaps(va: u64) -> String {
@@ -1596,6 +1613,12 @@ impl HostHeap {
         self.note_buffer(index, None);
     }
 
+    /// Whether title slot `index` shows a buffer view (one of those the
+    /// draws' pass over the buffer views picked by index looks at).
+    pub(crate) fn shows_buffer(&self, index: u32) -> bool {
+        self.buffers.contains(index)
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
@@ -2129,6 +2152,14 @@ impl HostHeap {
             return view;
         }
         let Some(view) = view else {
+            // A slot that showed a buffer view and was freed by the title
+            // keeps showing it while `crate::slotfree` holds the slot back
+            // from the pool: lists in flight may still pick it by an index
+            // from before the free. Made null from its record just before
+            // the push (`super::view_slot_returning`).
+            if made.get() != 0 && self.buffers.contains(index) && crate::slotfree::holds(handle) {
+                return None;
+            }
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if made.get() != 0 {
@@ -4691,5 +4722,29 @@ mod tests {
         assert!(super::is_empty_buffer_uav(0));
         assert!(!super::is_empty_buffer_uav(1));
         assert!(!super::is_empty_buffer_uav(1024));
+    }
+}
+
+#[cfg(test)]
+mod long_run_tests {
+    use super::forget_range;
+
+    #[test]
+    fn host_heap_ranges_are_forgotten_as_their_heaps_go() {
+        let mut ranges = Vec::new();
+        // An hour of host heaps made and let go as the title's heaps are.
+        for i in 0..10_000u64 {
+            let gpu = 0x1000_0000 + (i % 3) * 0x10_0000;
+            ranges.push((gpu, 0x10_0000, 32, false));
+            forget_range(&mut ranges, gpu);
+        }
+        assert!(ranges.is_empty());
+        // Two live heaps at one start (one made before the other went): one goes.
+        ranges.push((0x2000, 64, 32, false));
+        ranges.push((0x2000, 64, 32, true));
+        forget_range(&mut ranges, 0x2000);
+        assert_eq!(ranges.len(), 1);
+        forget_range(&mut ranges, 0xdead);
+        assert_eq!(ranges.len(), 1);
     }
 }

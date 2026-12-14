@@ -83,13 +83,33 @@ pub struct Stream {
     spare: Mutex<Vec<Vec<f32>>>,
 }
 
+/// Streams handed out by [`XDspActivate`] and not yet deactivated. A title
+/// that deactivates the same stream twice (or a stream it never got) is
+/// refused here instead of freeing it again and underflowing its
+/// connection's live-stream count, which wrapped to `u32::MAX` and made every
+/// later activation fail with `E_OUTOFMEMORY` (silent reverb for the rest of
+/// the session).
+fn live_streams() -> &'static Mutex<larp_core::FastSet<usize>> {
+    static LIVE: OnceLock<Mutex<larp_core::FastSet<usize>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(larp_core::FastSet::default()))
+}
+
+static REFUSED_DEACTIVATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Claims `stream` for deactivation: `true` exactly once per activation.
+fn claim_for_deactivation(stream: usize) -> bool {
+    live_streams().lock().unwrap_or_else(|e| e.into_inner()).remove(&stream)
+}
+
 const MAX_IN_FLIGHT: u32 = 2;
 const SPARE_KEPT: usize = 1;
 static LATE: AtomicU64 = AtomicU64::new(0);
 static FULL: AtomicU64 = AtomicU64::new(0);
 
 fn wait_for_room(s: &Stream) {
-    let mut spins = 0u32;
+    // Bounded: the APU workers that free the room run below normal
+    // (`placement::Backoff`).
+    let mut backoff = super::placement::Backoff::new();
     let mut watchdog = None::<crate::watchdog::StallScope>;
     let since = std::time::Instant::now();
     while s.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
@@ -98,14 +118,9 @@ fn wait_for_room(s: &Stream) {
                 .get_or_insert_with(|| crate::watchdog::StallScope::new("Audio/DSP"))
                 .note_stall("wait_for_room", since.elapsed());
         }
-        spins += 1;
-        if spins < 64 {
-            std::hint::spin_loop();
-        } else {
-            std::thread::yield_now();
-        }
+        backoff.pause();
     }
-    if spins > 0 && FULL.fetch_add(1, Ordering::Relaxed) == 0 {
+    if backoff.waited() && FULL.fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::warn!(
             "audio DSP: a block waited for room, {MAX_IN_FLIGHT} of its stream's blocks still in flight (said once)"
         );
@@ -599,7 +614,9 @@ pub extern "system" fn XDspActivate(
     // SAFETY: checked non-null.
     unsafe {
         status.write(new.status.get().cast_const());
-        stream.write(Box::into_raw(new));
+        let raw = Box::into_raw(new);
+        live_streams().lock().unwrap_or_else(|e| e.into_inner()).insert(raw as usize);
+        stream.write(raw);
     }
     S_OK
 }
@@ -608,14 +625,25 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     if stream.is_null() {
         return E_INVALIDARG;
     }
+    if !claim_for_deactivation(stream as usize) {
+        if REFUSED_DEACTIVATIONS.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                stream = format_args!("{stream:p}"),
+                "audio DSP: refused to deactivate a stream that is not live (double deactivate; said once, counted)"
+            );
+        }
+        return E_INVALIDARG;
+    }
     // Wait for any in-flight worker block before freeing the stream.
-    // SAFETY: made by `XDspActivate`, not yet deactivated.
+    // SAFETY: made by `XDspActivate` and claimed above, so it is still live
+    // and no other deactivation can free it.
     wait_until_none(unsafe { &(*stream).in_flight }, "audio DSP: deactivate");
-    // SAFETY: made by `XDspActivate`; deactivated once.
+    // SAFETY: made by `XDspActivate`; the claim above makes this the only free.
     let stream = unsafe { Box::from_raw(stream) };
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
-    *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
+    *active = active.saturating_sub(1);
     S_OK
 }
 
@@ -749,5 +777,59 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XDspDeactivate),
             hle_export!(XDspSubmitCommand),
         ],
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    fn connect() -> *mut Dsp {
+        let mut base = [0u8; 16];
+        let mut dsp = std::ptr::null_mut();
+        let hr = XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x1_0000, 1, 2, 1, &mut dsp);
+        assert_eq!(hr, S_OK);
+        dsp
+    }
+
+    fn activate(dsp: *mut Dsp) -> (HRESULT, *mut Stream) {
+        // A 1024-frame mono stream of a non-convolution kind: no worker thread.
+        let desc = StreamDesc { kind: 2, options: 0, frames: 0x400, channels: 1, ir_floats: 0, ir: std::ptr::null() };
+        let mut status = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        (XDspActivate(dsp, &desc, &mut status, &mut stream), stream)
+    }
+
+    fn active(dsp: *mut Dsp) -> u32 {
+        // SAFETY: a live connection from `connect`.
+        *unsafe { &*dsp }.active.lock().unwrap()
+    }
+
+    #[test]
+    fn double_deactivate_is_refused_and_keeps_the_live_count() {
+        let dsp = connect();
+        let (hr, stream) = activate(dsp);
+        assert_eq!(hr, S_OK);
+        assert_eq!(active(dsp), 1);
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(active(dsp), 0);
+        // The second deactivation must neither free again nor wrap the count.
+        assert_eq!(XDspDeactivate(stream), E_INVALIDARG);
+        assert_eq!(active(dsp), 0);
+        // The connection still hands out its full stream limit afterwards.
+        let (a, first) = activate(dsp);
+        let (b, second) = activate(dsp);
+        assert_eq!((a, b), (S_OK, S_OK));
+        assert_eq!(activate(dsp).0, E_OUTOFMEMORY);
+        assert_eq!(XDspDeactivate(first), S_OK);
+        assert_eq!(XDspDeactivate(second), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn deactivating_a_stream_never_activated_is_refused() {
+        let bogus = 0x10usize as *mut Stream;
+        assert_eq!(XDspDeactivate(bogus), E_INVALIDARG);
+        assert_eq!(XDspDeactivate(std::ptr::null_mut()), E_INVALIDARG);
     }
 }

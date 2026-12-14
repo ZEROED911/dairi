@@ -1336,6 +1336,31 @@ struct Queue {
     /// A thread (or the arena thread, [`make_ahead`]) is making an arena:
     /// a cut short of room waits for it rather than making one of its own.
     making: bool,
+    /// Arenas taken up per frame, recently ([`spare_target`]).
+    burst: Burst,
+}
+
+/// The arenas a frame took up (spares installed), and the burst level
+/// ([`burst_step`]) at the frame before.
+#[derive(Default)]
+struct Burst {
+    frame: u64,
+    installed: u32,
+    level: u32,
+}
+
+/// The burst level after a frame that took up `installed` arenas: eight
+/// for each arena a frame, up at once to a frame's rate and down by one a frame,
+/// so a sustained burst keeps its spares for a while after it eases.
+fn burst_step(level: u32, installed: u32) -> u32 {
+    installed.saturating_mul(8).max(level.saturating_sub(1))
+}
+
+/// Spare arenas to keep made ahead at burst level `level`: [`SPARES`], and
+/// one more for each arena a frame took up recently, at most
+/// [`SPARES_MOST`] (bounded upload memory: 6 of 32 MiB).
+fn spare_target(level: u32) -> usize {
+    (SPARES + level.div_ceil(8) as usize).min(SPARES_MOST)
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -1407,9 +1432,11 @@ impl Queue {
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 
-/// Spare arenas kept at most ([`Queue::spares`]): each holds 32 MiB of a
-/// heap of upload memory.
+/// Spare arenas kept at the least ([`Queue::spares`]): each holds 32 MiB of a
+/// heap of upload memory. Under a sustained burst more are kept
+/// ([`spare_target`]), up to [`SPARES_MOST`].
 const SPARES: usize = 2;
+const SPARES_MOST: usize = 6;
 /// How long a cut short of room waits for another thread's arena before it
 /// makes one itself (a creation that never ends must not stop the uploads).
 const ARENA_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1438,28 +1465,42 @@ fn short(spares: usize, making: bool, waited_out: bool) -> Short {
 }
 
 /// Begin refilling at one quarter of an arena. Once there is a spare,
-/// top up to the limit regardless of the current cut position.
-fn ahead(used: Option<u64>, spares: usize, making: bool) -> bool {
-    if making || spares >= SPARES {
+/// top up to `target` ([`spare_target`]) regardless of the current cut
+/// position.
+fn ahead(used: Option<u64>, spares: usize, making: bool, target: usize) -> bool {
+    if making || spares >= target {
         return false;
     }
     used.is_some_and(|used| spares > 0 || used > ARENA / 4)
 }
 
 impl Queue {
+    /// Steps the burst level at the first look of a frame.
+    fn note_frame(&mut self, frame: u64) {
+        if self.burst.frame != frame {
+            self.burst.level = burst_step(self.burst.level, self.burst.installed);
+            self.burst.installed = 0;
+            self.burst.frame = frame;
+        }
+    }
+
+    fn spare_target(&self) -> usize {
+        spare_target(self.burst.level.max(self.burst.installed.saturating_mul(8)))
+    }
+
     fn make_ahead(&mut self) -> bool {
         let go = crate::perf_flags::upload_arena_ahead()
-            && ahead(self.arena.as_ref().map(|a| a.used), self.spares.len(), self.making);
+            && ahead(self.arena.as_ref().map(|a| a.used), self.spares.len(), self.making, self.spare_target());
         if go {
             self.making = true;
         }
         go
     }
 
-    /// An arena made ([`make_upload`]) kept as a spare; one past
-    /// [`SPARES`] is handed back, to be let go after the lock.
+    /// An arena made ([`make_upload`]) kept as a spare; one past the
+    /// target ([`spare_target`]) is handed back, to be let go after the lock.
     fn keep_spare(&mut self, arena: Arena) -> Option<Arena> {
-        if self.spares.len() < SPARES {
+        if self.spares.len() < self.spare_target() {
             self.spares.push(arena);
             None
         } else {
@@ -1487,8 +1528,13 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             drop(gone);
             return None;
         }
+        q.note_frame(crate::frame::current());
         match q.cut(len, None) {
             Ok((cut, _)) => {
+                // Past a burst the spares above the target go back, one a cut.
+                if q.spares.len() > q.spare_target() {
+                    gone.extend(q.spares.pop());
+                }
                 let ahead = shared && q.make_ahead();
                 let r = then(q, cut);
                 drop(g);
@@ -1508,6 +1554,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                 Short::Spare => {
                     let spare = q.spares.pop().expect("a spare arena");
                     gone.extend(q.arena.replace(spare));
+                    q.burst.installed = q.burst.installed.saturating_add(1);
                 }
                 Short::Wait => {
                     g = ARENA_MADE
@@ -2937,9 +2984,17 @@ pub(crate) fn tried(handle: u64) {
     }
 }
 
-/// Diagnostics: the drain's makings of due slots took `us`.
-pub(crate) fn flips_took(_us: u64) {
-    add(FLIP_US, _us);
+/// Tests: a mip handle's texture with no host resource (`crate::mips`' store).
+#[cfg(test)]
+pub(crate) fn test_hosted() -> Arc<Hosted> {
+    Arc::new(Hosted::described(Default::default(), [0; 14], MIP_HANDLE))
+}
+
+/// Diagnostics: the drain's makings of due slots took `us`. (Release builds
+/// neither time them nor call this.)
+#[cfg(feature = "diagnostics")]
+pub(crate) fn flips_took(us: u64) {
+    add(FLIP_US, us);
 }
 
 /// The title gave the placed chunk `[start, start + len)` (window-B
@@ -5656,6 +5711,20 @@ pub mod mips {
 mod registry_tests {
     use super::*;
 
+    /// Release builds keep no drain accounting: a count the drain adds
+    /// reaches no counter (and the due slots' makings are not timed).
+    #[test]
+    #[cfg(not(feature = "diagnostics"))]
+    fn release_builds_keep_no_texture_drain_accounting() {
+        let before: Vec<u64> = FRAME.iter().map(|c| c.load(Relaxed)).collect();
+        add(DRAINS, 1);
+        add(DEFERRED, 3);
+        add(BYTES_AT_DRAIN, 4096);
+        let after: Vec<u64> = FRAME.iter().map(|c| c.load(Relaxed)).collect();
+        assert_eq!(before, after);
+        assert!(after.iter().all(|&c| c == 0));
+    }
+
     #[test]
     fn sent_advances_only_through_a_matching_texture_and_releases_each_predecessor() {
         let mut registry = Registry::default();
@@ -5795,7 +5864,7 @@ mod filled_tests {
 
 #[cfg(test)]
 mod arena_tests {
-    use super::{ARENA, SPARES, Short, ahead, short};
+    use super::{ARENA, SPARES, SPARES_MOST, Short, ahead, burst_step, short, spare_target};
 
     #[test]
     fn a_cut_short_of_room_takes_a_spare_then_waits_then_makes() {
@@ -5811,16 +5880,52 @@ mod arena_tests {
 
     #[test]
     fn early_ahead_asks_at_a_quarter_and_tops_the_spares_up() {
-        assert!(!ahead(None, 0, false), "the first arena is the first cut's");
-        assert!(!ahead(Some(0), 0, false));
-        assert!(!ahead(Some(ARENA / 4), 0, false));
-        assert!(ahead(Some(ARENA / 4 + 512), 0, false), "past a quarter");
+        assert!(!ahead(None, 0, false, SPARES), "the first arena is the first cut's");
+        assert!(!ahead(Some(0), 0, false, SPARES));
+        assert!(!ahead(Some(ARENA / 4), 0, false, SPARES));
+        assert!(ahead(Some(ARENA / 4 + 512), 0, false, SPARES), "past a quarter");
         // A spare short of the target is made again at once, however little
         // of the current arena is cut (a spare was just installed).
-        assert!(ahead(Some(0), SPARES - 1, false));
-        assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
-        assert!(!ahead(Some(ARENA), 0, true), "one is being made");
-        assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+        assert!(ahead(Some(0), SPARES - 1, false, SPARES));
+        assert!(!ahead(Some(ARENA), SPARES, false, SPARES), "spares full");
+        assert!(!ahead(Some(ARENA), 0, true, SPARES), "one is being made");
+        assert!(!ahead(Some(0), SPARES - 1, true, SPARES), "one is being made");
+        // Under a burst the target is higher: more are made ahead.
+        assert!(ahead(Some(0), SPARES, false, SPARES + 2));
+    }
+
+    #[test]
+    fn a_sustained_burst_keeps_more_spares_within_bounds_and_eases_back() {
+        assert_eq!(spare_target(0), SPARES, "idle: the floor");
+        // Three arenas a frame: up at once, to five spares.
+        let mut level = burst_step(0, 3);
+        assert_eq!(spare_target(level), SPARES + 3);
+        // A burst past the bound keeps the bound (6 x 32 MiB of upload memory).
+        assert_eq!(spare_target(burst_step(level, 40)), SPARES_MOST);
+        // Quiet frames ease the target back one spare every eight frames.
+        for _ in 0..8 {
+            level = burst_step(level, 0);
+        }
+        assert_eq!(spare_target(level), SPARES + 2);
+        for _ in 0..16 {
+            level = burst_step(level, 0);
+        }
+        assert_eq!(spare_target(level), SPARES);
+        assert_eq!(level, 0);
+    }
+
+    #[test]
+    fn the_queue_steps_its_burst_once_a_frame() {
+        let mut q = super::Queue::default();
+        q.note_frame(10);
+        q.burst.installed = 2;
+        // Within the frame the target follows what it took up already.
+        assert_eq!(q.spare_target(), SPARES + 2);
+        q.note_frame(10);
+        assert_eq!(q.burst.installed, 2, "the same frame is not stepped twice");
+        q.note_frame(11);
+        assert_eq!((q.burst.installed, q.burst.level), (0, 16));
+        assert_eq!(q.spare_target(), SPARES + 2);
     }
 
     #[test]

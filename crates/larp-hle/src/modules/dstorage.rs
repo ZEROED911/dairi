@@ -563,6 +563,65 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     }
 }
 
+/// Workers that may inflate or unpack at once ([`decode_slots`]): the
+/// others wait for a slot at the decode, still free to read their next
+/// sources. A worker's read is I/O; its decode is a core's worth of work
+/// for as long as it lasts.
+///
+/// With dedicated E-cores (`ecores >= 4`) the workers live there and every
+/// one may decode; with an explicit `LARP_DSTORAGE_WORKERS` each may too.
+/// Otherwise a quarter of the logical processors, at least one: on a
+/// 16- or 32-thread CPU a burst of streamed reads while driving no longer
+/// puts 12 decodes beside the title's render and the list translators.
+fn decode_slots(workers: usize, parallelism: usize, ecores: usize, explicit: bool) -> usize {
+    let workers = workers.max(1);
+    if explicit || ecores >= 4 {
+        workers
+    } else {
+        (parallelism / 4).max(1).min(workers)
+    }
+}
+
+/// A counting gate over the decodes ([`decode_slots`]).
+struct Slots {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Slots {
+    const fn new(n: usize) -> Self {
+        Slots { free: Mutex::new(n), freed: Condvar::new() }
+    }
+
+    fn take(&self) -> SlotHeld<'_> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            free = self.freed.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= 1;
+        SlotHeld(self)
+    }
+}
+
+/// A decode slot, given back when dropped.
+struct SlotHeld<'a>(&'a Slots);
+
+impl Drop for SlotHeld<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// The decode slots, sized when the workers start ([`scheduler`]); until
+/// then (and with no scheduler) a decode takes none.
+static DECODE: OnceLock<Slots> = OnceLock::new();
+
+/// Holds a decode slot for an inflate or an unpack ([`decode_slots`]).
+fn decode_slot() -> Option<SlotHeld<'static>> {
+    DECODE.get().map(Slots::take)
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -591,10 +650,11 @@ fn scheduler() -> Option<&'static Scheduler> {
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let ecores = crate::modules::placement::background_ecores_count();
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+        let explicit = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
-            .and_then(|n| n.trim().parse::<usize>().ok())
+            .and_then(|n| n.trim().parse::<usize>().ok());
+        let workers = explicit
             .map_or_else(
                 || {
                     let base = dstorage_workers_for(total_ram_gib(), parallelism);
@@ -610,7 +670,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        let slots = decode_slots(started, parallelism, ecores, explicit.is_some());
+        let _ = DECODE.set(Slots::new(slots));
+        tracing::debug!(workers = started, decode_slots = slots, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -1671,7 +1733,10 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        Some(tables) => stats::timed(Phase::Unpack, || {
+            let _slot = decode_slot();
+            bcpack::decode(bc, source, out, tables)
+        })
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
@@ -1683,7 +1748,10 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    stats::timed(Phase::Inflate, || {
+        let _slot = decode_slot();
+        inflate_into(source, out)
+    })
 }
 
 /// Whether `libdeflate` is used for whole-buffer zlib decompression (default ON;
@@ -1945,6 +2013,48 @@ mod queue_tests {
         assert_eq!(full, [0xA5; 4]);
         zero_rest(&mut full, 9);
         assert_eq!(full, [0xA5; 4]);
+    }
+
+    #[test]
+    fn decodes_are_capped_to_a_quarter_of_the_logical_processors() {
+        // 4C/8T: two workers, two decodes (unchanged).
+        assert_eq!(decode_slots(2, 8, 0, false), 2);
+        // 8C/16T with 32 GB: 12 workers read, 4 decode.
+        assert_eq!(decode_slots(12, 16, 0, false), 4);
+        // 16C/32T: 8 decode beside the title.
+        assert_eq!(decode_slots(16, 32, 0, false), 8);
+        // A single-core box still decodes.
+        assert_eq!(decode_slots(1, 1, 0, false), 1);
+        assert_eq!(decode_slots(0, 2, 0, false), 1);
+        // Workers on dedicated E-cores, or set by hand: all of them.
+        assert_eq!(decode_slots(8, 24, 8, false), 8);
+        assert_eq!(decode_slots(12, 16, 0, true), 12);
+    }
+
+    #[test]
+    fn the_decode_gate_never_lets_more_than_its_slots_run() {
+        use std::sync::atomic::AtomicUsize;
+        let slots: &'static Slots = Box::leak(Box::new(Slots::new(3)));
+        let running: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        let most: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        let threads: Vec<_> = (0..12)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        let _held = slots.take();
+                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(now, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        running.fetch_sub(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("a decoding thread");
+        }
+        assert!(most.load(Ordering::SeqCst) <= 3);
+        assert_eq!(*slots.free.lock().unwrap(), 3, "every slot given back");
     }
 
     #[test]

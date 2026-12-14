@@ -259,6 +259,24 @@ fn alias_let_go_on() -> bool {
     *ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO"))
 }
 
+/// Forgets the laid-out placements nothing names any more: no layout, no
+/// member and no object still made in the pool is of them, so no `gone`
+/// can ask ([`should_collect_gone`]). Each pool placement added one for
+/// the run (vodka#1885), and the set was walked by no one but grew.
+fn prune_laid_out(s: &mut State) {
+    if s.laid_out_placements.len() <= 1 {
+        return;
+    }
+    let named: HashSet<u64> = s
+        .layouts
+        .iter()
+        .map(|l| l.placement)
+        .chain(s.object_placements.values().copied())
+        .chain(s.members.values().map(|m| m.placement))
+        .collect();
+    s.laid_out_placements.retain(|p| named.contains(p));
+}
+
 /// Classification of a departing pool object under `STATE` lock (#1062).
 fn should_collect_gone(s: &State, object: usize, address: usize, placement: u64) -> bool {
     let _ = object;
@@ -429,6 +447,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         }
         match lay_out(&s.members, range, placement) {
             Ok(layout) => {
+                prune_laid_out(s);
                 s.laid_out_placements.insert(placement);
                 s.layouts.push(layout);
             }
@@ -1327,6 +1346,25 @@ mod reset_tests {
 
         // New object at the same address still has its own placement intact.
         assert_eq!(s.object_placements.get(&new_obj), Some(&2));
+    }
+
+    #[test]
+    fn laid_out_placements_stay_bounded_over_a_long_run() {
+        let mut s = State::default();
+        // An hour of pool placements, each laid out once; one object of
+        // placement 7 is still alive, and the last placement is active.
+        s.object_placements.insert(0x7777, 7);
+        for placement in 1..=5_000u64 {
+            prune_laid_out(&mut s);
+            s.laid_out_placements.insert(placement);
+            s.active_placement = placement;
+        }
+        assert!(s.laid_out_placements.len() <= 2, "{} kept", s.laid_out_placements.len());
+        assert!(s.laid_out_placements.contains(&7), "a live object's placement is kept");
+        assert!(s.laid_out_placements.contains(&5_000));
+        // The live object still collects its views when it goes (#1062).
+        let placement = s.object_placements.remove(&0x7777).expect("tracked");
+        assert!(should_collect_gone(&s, 0x7777, 0x1000, placement));
     }
 }
 

@@ -1150,6 +1150,11 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
+
+/// Physical RAM in GiB (rounded down), `None` where it cannot be asked.
+pub(crate) fn total_ram_gib() -> Option<u64> {
+    make::total_ram_gib()
+}
 mod manifest;
 
 /// Has the blobs' writer append to the lists of the title's creations

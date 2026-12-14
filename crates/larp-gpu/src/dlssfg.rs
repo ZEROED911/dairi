@@ -441,7 +441,11 @@ pub fn prepare() -> Vec<String> {
 /// card and driver that support it.
 fn available_dlss() -> Result<u32, String> {
     if !crate::streamline::active() {
-        return Err(crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned()));
+        let said = crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned());
+        return Err(match arm_failure_reason(&ArmFacts::now(0)) {
+            Some(why) => format!("{why} ({said})"),
+            None => said,
+        });
     }
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
@@ -455,6 +459,114 @@ fn available_dlss() -> Result<u32, String> {
     }
     Ok(crate::streamline::cached_dlssg_max().unwrap_or(1).clamp(1, MOST_GENERATED))
 }
+
+/// What decides whether DLSS-G can arm, as the layer finds it (vodka#1882).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ArmFacts {
+    /// `HwSchMode` under the graphics drivers' key: 2 on, 1 off, `None`
+    /// not readable (not taken as off).
+    pub(crate) hags: Option<u32>,
+    /// `sl.dlss_g.dll` is in Streamline's folder.
+    pub(crate) plugin_found: bool,
+    /// Another swap-chain hook loaded in the process (its module's name).
+    pub(crate) proxy: Option<String>,
+    /// `slDLSSGGetState`'s status bits (0: none).
+    pub(crate) status: u32,
+}
+
+impl ArmFacts {
+    /// The facts now; `status` from the last `slDLSSGGetState`.
+    pub(crate) fn now(status: u32) -> ArmFacts {
+        ArmFacts {
+            hags: hw_sch_mode(),
+            plugin_found: crate::streamline::folder().is_some_and(|d| d.join("sl.dlss_g.dll").is_file()),
+            proxy: swap_chain_hook(),
+            status,
+        }
+    }
+}
+
+/// The root cause of DLSS-G not arming, first the one that rules the others
+/// out: the plugin missing, hardware scheduling off, another swap-chain
+/// hook, then `slDLSSGGetState`'s status (HDR format, resolution, Reflex,
+/// constants, back-buffer index). `None`: nothing found.
+pub(crate) fn arm_failure_reason(f: &ArmFacts) -> Option<String> {
+    if !f.plugin_found {
+        return Some("sl.dlss_g.dll is not in the streamline folder beside dairi.exe".to_owned());
+    }
+    if f.hags == Some(1) {
+        return Some("Hardware-accelerated GPU scheduling is off (Windows Settings > Display > Graphics)".to_owned());
+    }
+    if let Some(proxy) = &f.proxy {
+        return Some(format!("another swap-chain hook is loaded ({proxy}); it takes the swap chain Streamline needs"));
+    }
+    const STATUS: [(u32, &str); 5] = [
+        (4, "the swap chain's HDR format is one DLSS-G does not take (use 10-bit HDR10 or SDR)"),
+        (1, "the output resolution is too low for DLSS-G"),
+        (2, "Reflex markers were not seen (Reflex must be on)"),
+        (8, "the frame's constants were invalid"),
+        (16, "GetCurrentBackBufferIndex was not called on the proxy swap chain"),
+    ];
+    STATUS.iter().find(|(bit, _)| f.status & bit != 0).map(|(_, why)| (*why).to_owned())
+}
+
+/// `HwSchMode` (hardware-accelerated GPU scheduling) from the registry.
+fn hw_sch_mode() -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    let key: Vec<u16> = "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\0".encode_utf16().collect();
+    let value: Vec<u16> = "HwSchMode\0".encode_utf16().collect();
+    let mut data = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: terminated strings; the buffer is one DWORD, as asked for.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut data).cast(),
+            &mut size,
+        )
+    };
+    (status == 0 && size == 4).then_some(data)
+}
+
+/// Known swap-chain hooks that take the swap chain from Streamline's proxy.
+const SWAP_CHAIN_HOOKS: [&str; 4] = ["ReShade64.dll", "dxgi_reshade.dll", "SpecialK64.dll", "d3d12_reshade.dll"];
+
+/// The first known swap-chain hook loaded in the process, or a `dxgi.dll`
+/// loaded from outside the system folder.
+fn swap_chain_hook() -> Option<String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    let loaded = |name: &str| {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: a terminated name; a lookup that loads nothing.
+        let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+        (!module.is_null()).then_some(module)
+    };
+    if let Some(name) = SWAP_CHAIN_HOOKS.iter().find(|n| loaded(n).is_some()) {
+        return Some((*name).to_owned());
+    }
+    let dxgi = loaded("dxgi.dll")?;
+    let mut path = [0u16; 520];
+    // SAFETY: a loaded module and a buffer of its length.
+    let len = unsafe { GetModuleFileNameW(dxgi, path.as_mut_ptr(), path.len() as u32) } as usize;
+    let path = String::from_utf16_lossy(&path[..len.min(path.len())]).to_ascii_lowercase();
+    (!path.is_empty() && !path.contains("\\system32\\") && !path.contains("\\syswow64\\"))
+        .then(|| "dxgi.dll beside the game".to_owned())
+}
+
+/// Whether a stuck DLSS-G (one frame a present) may be re-armed with
+/// `in_flight` submissions running (larp#6644): not on a shallow queue
+/// (under 2), where the GPU waits on the CPU and there is no frame to
+/// generate between; re-arming there only toggled DLSS-G on and off.
+pub(crate) fn rearm_on_stuck(in_flight: u64) -> bool {
+    in_flight >= 2
+}
+
+/// Stuck re-arms left out on a shallow queue, since the start.
+static SHALLOW_HELD: AtomicU64 = AtomicU64::new(0);
 
 /// The most frames FSR generates to one of the title's, or why it is not
 /// there: AMD's runtime, and a version of its frame generation for the card.
@@ -1155,7 +1267,7 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        crate::planes::record_picture(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2));
                     }
                     for (plane, viewed) in &pictures.over {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
@@ -1714,8 +1826,10 @@ pub(crate) fn after_present() {
         raise_most(&DLSS_MOST, most);
         static STATUS: AtomicU32 = AtomicU32::new(0);
         if STATUS.swap(status, Relaxed) != status {
+            let why = if status == 0 { None } else { arm_failure_reason(&ArmFacts::now(status)) };
             tracing::warn!(
                 status = format_args!("{status:#x}"),
+                root_cause = why.as_deref().unwrap_or("none"),
                 "DLSS frame generation: DLSS-G status changed (0 fine; bits: 1 resolution too low, \
                  2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 GetCurrentBackBufferIndex not called)"
             );
@@ -1751,7 +1865,18 @@ pub(crate) fn after_present() {
         STUCK.store(0, Relaxed);
     } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
         let stuck = STUCK.fetch_add(1, Relaxed) + 1;
-        if stuck >= SL_STUCK_AFTER {
+        let (started, finished) = crate::host::submissions();
+        if stuck >= SL_STUCK_AFTER && !rearm_on_stuck(started.saturating_sub(finished)) {
+            // A shallow queue: the re-arm stays disarmed, the count starts again.
+            STUCK.store(0, Relaxed);
+            if SHALLOW_HELD.fetch_add(1, Relaxed) == 0 {
+                tracing::info!(
+                    in_flight = started.saturating_sub(finished),
+                    "DLSS frame generation: one frame a present on a shallow GPU queue (the GPU waits on the \
+                     CPU); not re-armed until the queue holds 2 submissions (said once; counted)"
+                );
+            }
+        } else if stuck >= SL_STUCK_AFTER {
             STUCK.store(0, Relaxed);
             let tries = TRIES.fetch_add(1, Relaxed) + 1;
             *held(&LAST_RETRY) = Some(Instant::now());
@@ -2066,7 +2191,7 @@ fn streamline_frame(
                     crate::barriers::bracket_into(shown, crate::barriers::ACCESS_SHADER_RESOURCE, &mut read, &mut unread);
                     crate::barriers::record_textures(list, &read);
                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
+                    crate::planes::record_picture(host, list, kept, window, format, &shown.texture, format);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
                     crate::barriers::record_textures(list, &unread);
                 } else {
@@ -2324,6 +2449,37 @@ pub(crate) fn report(frames: f64) {
         FEATURES.load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod arm_tests {
+    use super::{ArmFacts, arm_failure_reason, rearm_on_stuck};
+
+    #[test]
+    fn a_shallow_gpu_queue_keeps_the_stuck_re_arm_disarmed() {
+        assert!(!rearm_on_stuck(0));
+        assert!(!rearm_on_stuck(1));
+        assert!(rearm_on_stuck(2));
+        assert!(rearm_on_stuck(3));
+    }
+
+    #[test]
+    fn dlss_g_names_the_root_cause_when_it_does_not_arm() {
+        let ok = ArmFacts { hags: Some(2), plugin_found: true, proxy: None, status: 0 };
+        assert_eq!(arm_failure_reason(&ok), None);
+        let why = |f: ArmFacts| arm_failure_reason(&f).expect("a reason");
+        assert!(why(ArmFacts { plugin_found: false, ..ok.clone() }).contains("sl.dlss_g.dll"));
+        assert!(why(ArmFacts { hags: Some(1), ..ok.clone() }).contains("GPU scheduling is off"));
+        // An unreadable HAGS mode is not taken as off.
+        assert_eq!(arm_failure_reason(&ArmFacts { hags: None, ..ok.clone() }), None);
+        assert!(why(ArmFacts { proxy: Some("ReShade64.dll".into()), ..ok.clone() }).contains("ReShade64.dll"));
+        assert!(why(ArmFacts { status: 4, ..ok.clone() }).contains("HDR"));
+        assert!(why(ArmFacts { status: 1 | 2, ..ok.clone() }).contains("resolution"));
+        assert!(why(ArmFacts { status: 2, ..ok.clone() }).contains("Reflex"));
+        // The plugin missing rules out everything after it.
+        let all = ArmFacts { hags: Some(1), plugin_found: false, proxy: Some("x".into()), status: 31 };
+        assert!(why(all).contains("sl.dlss_g.dll"));
+    }
 }
 
 #[cfg(test)]

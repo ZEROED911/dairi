@@ -2488,6 +2488,12 @@ fn write_told(at: usize, len: usize) {
     // Textures of the title's events (`crate::texevents`) there: counted, and
     // uploaded again.
     crate::texevents::ours(at, len);
+    // In the heap fed in the card's memory: the bytes go up to it too, as
+    // for [`our_write`]. A title copy carried out in memory
+    // (`crate::host::copy_mapped`) and a file or storage read into the heap
+    // write through the kernel, which no guard sees: without this the card
+    // buffer kept the bytes from before them.
+    crate::heapfeed::layer_wrote(at, len);
 }
 
 /// [`writing`] and then our own write `write` into title memory `[at, at +
@@ -3948,5 +3954,27 @@ mod watch_tests {
             AHEAD_ACTIVE.store(prev.3, Ordering::Release);
         }
         journal_clear_range(first, last);
+    }
+}
+
+#[cfg(test)]
+mod write_told_tests {
+    fn told() -> Vec<(usize, usize)> {
+        crate::heapfeed::LAYER_TOLD.with(|t| std::mem::take(&mut *t.borrow_mut()))
+    }
+
+    #[test]
+    fn kernel_writes_and_title_copies_reach_the_fed_heap() {
+        let _ = told();
+        // A file or storage read into title memory, told once its bytes are in.
+        super::kernel_wrote(0x7000_0000, 0x1000);
+        assert_eq!(told(), vec![(0x7000_0000, 0x1000)]);
+        // A title copy carried out in memory (`crate::host::copy_mapped`):
+        // told when its `Writing` is dropped, whole range, once.
+        drop(super::Writing(0x7100_0040, 0x80));
+        assert_eq!(told(), vec![(0x7100_0040, 0x80)]);
+        // Each write is told on its own, empty ones too (the heap skips those).
+        super::kernel_wrote(0x7200_0000, 0);
+        assert_eq!(told(), vec![(0x7200_0000, 0)]);
     }
 }

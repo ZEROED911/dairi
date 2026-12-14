@@ -297,6 +297,71 @@ pub(crate) fn l3_topology_plan(cores: &[(u8, u64)], caches: &[(u64, u64)], allow
     })
 }
 
+/// What a thread waiting for another should do next ([`Backoff`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pause {
+    /// A pause instruction: the wait is likely a few hundred cycles.
+    Spin,
+    /// `SwitchToThread`: another ready thread of this processor runs.
+    Yield,
+    /// A 1 ms kernel sleep: any thread may run, whatever its priority.
+    Sleep,
+}
+
+/// Pause instructions before a [`Backoff`] yields.
+pub const BACKOFF_SPINS: u32 = 64;
+/// Yields before a [`Backoff`] sleeps.
+pub const BACKOFF_YIELDS: u32 = 32;
+
+/// A bounded spin-then-yield-then-sleep wait (vodka#1889).
+///
+/// A title thread (normal to above-normal priority, bound to the console's
+/// cores) that only spins and yields while it waits for a worker made
+/// `THREAD_PRIORITY_BELOW_NORMAL` ([`configure_background_worker`]) can keep
+/// that worker off its core: `SwitchToThread` gives the rest of the slice
+/// only to a thread ready on the same processor, and the scheduler always
+/// prefers the spinner. After [`BACKOFF_SPINS`] spins and
+/// [`BACKOFF_YIELDS`] yields the waiter sleeps, so the worker runs and the
+/// wait ends; title waits of 15–30 minutes that tripped the watchdog were
+/// such a spinner over a worker holding what it waited for.
+#[derive(Debug, Default)]
+pub struct Backoff {
+    rounds: u32,
+}
+
+impl Backoff {
+    pub const fn new() -> Self {
+        Backoff { rounds: 0 }
+    }
+
+    /// The next step of the wait.
+    pub fn next(&mut self) -> Pause {
+        let step = if self.rounds < BACKOFF_SPINS {
+            Pause::Spin
+        } else if self.rounds < BACKOFF_SPINS + BACKOFF_YIELDS {
+            Pause::Yield
+        } else {
+            Pause::Sleep
+        };
+        self.rounds = self.rounds.saturating_add(1);
+        step
+    }
+
+    /// Takes the next step of the wait.
+    pub fn pause(&mut self) {
+        match self.next() {
+            Pause::Spin => std::hint::spin_loop(),
+            Pause::Yield => std::thread::yield_now(),
+            Pause::Sleep => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+
+    /// Whether the wait has gone past its spins (for a caller's counts).
+    pub fn waited(&self) -> bool {
+        self.rounds > 0
+    }
+}
+
 /// Parses `DAIRI_BG_PRIORITY` (fallback `LARP_BG_PRIORITY`).
 /// Defaults to `true` (`THREAD_PRIORITY_BELOW_NORMAL`) so background pipeline
 /// compilers and bulk `dstorage` workers never preempt `larp-relay` or title
@@ -1133,6 +1198,52 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetThreadPriority),
             hle_export!(SetProcessPriorityBoost),
         ],
+    }
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::{BACKOFF_SPINS, BACKOFF_YIELDS, Backoff, Pause};
+
+    #[test]
+    fn a_waiting_title_thread_spins_then_yields_then_sleeps_and_never_spins_unbounded() {
+        let mut b = Backoff::new();
+        assert!(!b.waited());
+        let steps: Vec<Pause> = (0..10_000).map(|_| b.next()).collect();
+        assert!(b.waited());
+        let spins = steps.iter().take_while(|&&p| p == Pause::Spin).count();
+        let yields = steps[spins..].iter().take_while(|&&p| p == Pause::Yield).count();
+        assert_eq!(spins as u32, BACKOFF_SPINS);
+        assert_eq!(yields as u32, BACKOFF_YIELDS);
+        // Every step past the bounded spin and yield phases is a real sleep.
+        assert!(steps[spins + yields..].iter().all(|&p| p == Pause::Sleep));
+        let mut long = Backoff { rounds: u32::MAX - 1 };
+        assert_eq!(long.next(), Pause::Sleep);
+        assert_eq!(long.next(), Pause::Sleep, "no wrap back to spinning");
+    }
+
+    #[test]
+    fn a_below_normal_worker_finishes_while_a_title_thread_waits_on_it() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let done = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                // SAFETY: the pseudo-handle of this thread, valid for the call.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                done.store(true, Ordering::Release);
+            })
+        };
+        let mut b = Backoff::new();
+        let started = std::time::Instant::now();
+        while !done.load(Ordering::Acquire) {
+            b.pause();
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the worker starved");
+        }
+        worker.join().expect("worker");
     }
 }
 

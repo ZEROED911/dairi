@@ -1324,18 +1324,48 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
-/// The perf-quality value for a render-to-output ratio. Ultra Quality (0.77) is told as MaxQuality: NGX has a value for
-/// UltraQuality (4) but refuses to make a feature with it (0xBAD00010,
-/// for DLSS and Ray Reconstruction alike), and takes any render size up to
-/// the output's under MaxQuality.
+/// NGX `PerfQualityValue` for MaxQuality (0.667).
+const PERF_MAX_QUALITY: i32 = 2;
+/// NGX `PerfQualityValue` for UltraQuality (0.77 and custom scales up to DLAA).
+const PERF_ULTRA_QUALITY: i32 = 4;
+
+/// Set once a driver refuses to make a feature with UltraQuality (some NGX
+/// builds answer 0xBAD00010 for DLSS and Ray Reconstruction alike). Every
+/// later request then asks for MaxQuality, which takes any render size up to
+/// the output's, so the refusal costs one failed creation per session.
+static ULTRA_QUALITY_REFUSED: AtomicBool = AtomicBool::new(false);
+
+fn ultra_quality_refused() -> bool {
+    ULTRA_QUALITY_REFUSED.load(Relaxed)
+}
+
+/// The perf-quality value for a render-to-output ratio. Ultra Quality (0.77)
+/// and custom scales between Quality and DLAA are told as UltraQuality (4);
+/// [`ngx_quality`] falls back to MaxQuality (2) where the driver refuses it.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
-        r if r >= NATIVE => 5, // DLAA
-        r if r >= 0.65 => 2,   // MaxQuality (0.667; Ultra Quality's 0.77 too)
-        r if r >= 0.57 => 1,   // Balanced (0.58)
-        r if r >= 0.49 => 0,   // MaxPerf (0.5)
-        _ => 3,                // UltraPerformance (0.333)
+        r if r >= NATIVE => 5,                   // DLAA
+        r if r >= 0.72 => PERF_ULTRA_QUALITY,    // UltraQuality (0.77, custom 0.85/0.95)
+        r if r >= 0.65 => PERF_MAX_QUALITY,      // MaxQuality (0.667)
+        r if r >= 0.57 => 1,                     // Balanced (0.58)
+        r if r >= 0.49 => 0,                     // MaxPerf (0.5)
+        _ => 3,                                  // UltraPerformance (0.333)
     }
+}
+
+/// The value a feature is made with: DLAA only where native is allowed, and
+/// UltraQuality only until a driver has refused it.
+fn ngx_quality(ratio: f32, native: bool, ultra_refused: bool) -> i32 {
+    match perf_quality(ratio) {
+        5 if !native => PERF_MAX_QUALITY,
+        PERF_ULTRA_QUALITY if ultra_refused => PERF_MAX_QUALITY,
+        mode => mode,
+    }
+}
+
+/// The value to retry a refused creation with, if any.
+fn quality_fallback(quality: i32) -> Option<i32> {
+    (quality == PERF_ULTRA_QUALITY).then_some(PERF_MAX_QUALITY)
 }
 
 /// Makes a feature on `list` for a render size up to `render` and an output
@@ -1438,6 +1468,16 @@ fn make_feature(
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
+        if let Some(fallback) = quality_fallback(quality) {
+            if !ULTRA_QUALITY_REFUSED.swap(true, Relaxed) {
+                tracing::info!(
+                    result = format_args!("{result:#x}"),
+                    ray_reconstruction = packed.is_some(),
+                    "DLSS: the driver refused NGX UltraQuality (4); using MaxQuality (2) for this session"
+                );
+            }
+            return make_feature(ngx, ctx, list, FeatureRequest { quality: fallback, ..request });
+        }
         once_failed(if packed.is_some() { "creating Ray Reconstruction feature" } else { "creating the feature" }, result);
         return None;
     }
@@ -1488,10 +1528,7 @@ fn feature_request(
         && !output.contains(&0)
         && native_allowed(console, DLSS, native_output)
         && (console == Console::SeriesX || native_output == Some((output[0], output[1])));
-    let quality = match perf_quality(render[0] as f32 / output[0].max(1) as f32) {
-        5 if !native => 2,
-        mode => mode,
-    };
+    let quality = ngx_quality(render[0] as f32 / output[0].max(1) as f32, native, ultra_quality_refused());
     FeatureRequest {
         render: if native {
             render
@@ -1714,6 +1751,30 @@ pub(crate) fn mask_srv_format(
     }
 }
 
+/// The title's reactive and transparency masks combined into one mask of
+/// the render size (the larger of the two, boosted as DLSS's is), for an
+/// upscaler with one mask input (XeSS's responsive mask). `always`: a mask
+/// of zeros where the title hands neither (a context made to take a mask
+/// takes one each dispatch). `None`: no mask, or the combiner refused.
+pub(crate) fn combined_mask(
+    list: &crate::host::HostList,
+    render: [u32; 2],
+    reactive: (This, u32),
+    transparency: (This, u32),
+    always: bool,
+) -> Option<ID3D12Resource> {
+    let srv = |(mask, ffx_format): (This, u32)| {
+        input_resource(list, mask).map(|r| {
+            // SAFETY: a live host resource.
+            let format = unsafe { r.GetDesc() }.Format;
+            (r, mask_srv_format(format, ffx_format))
+        })
+    };
+    let reactive = srv(reactive);
+    let transparency = srv(transparency).filter(|_| use_transparency_mask());
+    bias_mask::record(list, render, reactive, transparency, reactive_boost(), always)
+}
+
 fn direct_bias_mask_usable(desc_w: u64, desc_h: u32, format: i32, render: [u32; 2], has_trans: bool, boost: f32) -> bool {
     !has_trans
         && (boost - 1.0).abs() < 1e-4
@@ -1908,8 +1969,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         reactive: Option<(&ID3D12Resource, DXGI_FORMAT)>,
         trans: Option<(&ID3D12Resource, DXGI_FORMAT)>,
         boost: f32,
+        always: bool,
     ) -> Option<ID3D12Resource> {
-        if (reactive.is_none() && trans.is_none()) || render[0] == 0 || render[1] == 0 {
+        if (reactive.is_none() && trans.is_none() && !always) || render[0] == 0 || render[1] == 0 {
             return None;
         }
         let host = crate::host::host()?;
@@ -2075,14 +2137,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let raw_frame_ms: f32 = read(desc, 0x190);
     let measured_ms = measure_dispatch_ms();
     let (frame_ms, frame_ms_fixed) = sanitize_frame_ms(raw_frame_ms, measured_ms);
-    if frame_ms_fixed && ctx.fsr.is_none() && ctx.xess.is_none() {
+    if frame_ms_fixed {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::info!(
                 raw_frame_ms,
                 sanitized_frame_ms = frame_ms,
                 ?measured_ms,
-                "DLSS: sanitized invalid or non-millisecond FrameTimeDeltaInMsec (said once)"
+                upscaler = if ctx.fsr.is_some() { "FSR" } else if ctx.xess.is_some() { "XeSS" } else { "DLSS" },
+                "upscaler: sanitized invalid or non-millisecond FrameTimeDeltaInMsec (said once)"
             );
         }
     }
@@ -2144,7 +2207,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, frame_ms);
     }
     if let Some(xess) = &ctx.xess {
         let mut code = FFX_ERROR;
@@ -2156,6 +2219,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 depth,
                 vectors,
                 exposure,
+                reactive: (reactive, reactive_ffx_fmt),
+                transparency: (transparency, trans_ffx_fmt),
                 output: out,
                 jitter,
                 vectors_scale: scale,
@@ -2381,6 +2446,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                                 reactive_srv.as_ref().map(|(res, fmt)| (*res, *fmt)),
                                 trans_srv.as_ref().map(|(res, fmt)| (*res, *fmt)),
                                 boost,
+                                false,
                             );
                             sr_bias_ran = combined.is_some();
                             combined.or_else(|| Some(r.clone()))
@@ -2393,6 +2459,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             None,
                             trans_srv.as_ref().map(|(res, fmt)| (*res, *fmt)),
                             boost,
+                            false,
                         );
                         sr_bias_ran = combined.is_some();
                         combined
@@ -2538,13 +2605,13 @@ pub(crate) fn report(frames: f64) {
 mod tests {
     use super::{
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
-        resolved_scale, sanitize_pre_exposure,
+        resolved_scale, sanitize_pre_exposure, ngx_quality, quality_fallback,
     };
 
     #[test]
     fn aligned_dlss_sizes_and_ngx_modes_do_not_depend_on_capacity() {
         for (scale, expected, mode) in [
-            (1.0, (1920, 1080), 5), (0.77, (1472, 832), 2), (QUALITY, (1280, 720), 2),
+            (1.0, (1920, 1080), 5), (0.77, (1472, 832), 4), (QUALITY, (1280, 720), 2),
             (0.58, (1120, 624), 1), (0.5, (960, 544), 0), (1.0 / 3.0, (640, 368), 3),
         ] {
             let (w, h) = scaled_size(1920, 1080, scale, DLSS);
@@ -2680,13 +2747,38 @@ mod tests {
     /// widths, gives that mode's perf-quality value.
     #[test]
     fn perf_quality_by_mode_on_the_grid() {
-        let modes = [(1.0, 5), (0.77, 2), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)];
+        let modes = [(1.0, 5), (0.77, 4), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)];
         for output in [1280, 1920, 2560, 3440, 3840] {
             for (scale, expected) in modes {
                 let lines = (f64::from(output) * scale / 16.0 + 0.5).floor() as i32;
                 let width = lines.min(output / 16).max(1) * 16;
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
+        }
+    }
+
+    #[test]
+    fn ultra_quality_maps_to_ngx_4_and_falls_back_to_2_once_refused() {
+        // 0.77 and custom 0.85/0.95 scales are UltraQuality (4), not MaxQuality (2).
+        for ratio in [0.77, 0.85, 0.95] {
+            assert_eq!(ngx_quality(ratio, false, false), 4, "{ratio}");
+            assert_eq!(ngx_quality(ratio, true, false), 4, "{ratio}");
+            // After a driver refusal every later request asks for MaxQuality,
+            // so a made fallback feature matches and is never re-made.
+            assert_eq!(ngx_quality(ratio, false, true), 2, "{ratio}");
+        }
+        // Quality and below never change with the refusal.
+        for (ratio, mode) in [(2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)] {
+            assert_eq!(ngx_quality(ratio, false, false), mode);
+            assert_eq!(ngx_quality(ratio, false, true), mode);
+        }
+        // DLAA stays DLAA where native is allowed, MaxQuality where it is not.
+        assert_eq!(ngx_quality(1.0, true, true), 5);
+        assert_eq!(ngx_quality(1.0, false, false), 2);
+        // Only UltraQuality has a fallback; every other refusal is final.
+        assert_eq!(quality_fallback(4), Some(2));
+        for q in [0, 1, 2, 3, 5] {
+            assert_eq!(quality_fallback(q), None);
         }
     }
 

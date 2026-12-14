@@ -64,8 +64,17 @@ const DEFAULT_CAP_GB: u64 = 256;
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
 const WRITE_MERGE_MAX: usize = 16 << 10;
-/// Records read per chunk when loading `index.bin` at startup (~64 KiB).
-const INDEX_CHUNK_RECORDS: usize = (64 << 10) / INDEX_RECORD;
+/// Records read per chunk when loading `index.bin` at startup (~1 MiB; the
+/// buffer is no larger than the index). 64 KiB chunks took a read call
+/// for every 910 records: some 1,100 calls for a store of a million
+/// entries before it could serve one.
+const INDEX_CHUNK_RECORDS: usize = (1 << 20) / INDEX_RECORD;
+
+/// The read calls that load an index of `records` records.
+#[cfg(test)]
+fn index_reads(records: usize) -> usize {
+    records.div_ceil(INDEX_CHUNK_RECORDS)
+}
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
@@ -1048,6 +1057,19 @@ mod tests {
         assert!(w_a.get_from(&store).is_none());
         assert!(!store.index.read().unwrap().contains_key(&e_a.key));
         assert_eq!(w_b.get_from(&store).expect("b intact").bytes(), b.as_slice());
+    }
+
+    #[test]
+    fn a_large_index_loads_in_few_reads_with_a_bounded_buffer() {
+        assert_eq!(index_reads(0), 0);
+        assert_eq!(index_reads(1), 1);
+        // A million-entry store: 69 reads, not 1,100.
+        assert!(index_reads(1_000_000) <= 70, "{}", index_reads(1_000_000));
+        // The chunk buffer stays at about 1 MiB.
+        assert!(INDEX_CHUNK_RECORDS * INDEX_RECORD <= 1 << 20);
+        assert!(INDEX_CHUNK_RECORDS * INDEX_RECORD > (1 << 20) - INDEX_RECORD);
+        // The record layout (the store's format) is unchanged.
+        assert_eq!(INDEX_RECORD, 72);
     }
 
     #[test]

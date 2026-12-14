@@ -2,7 +2,7 @@
 //! ranges, how often, of what memory) and what limits their rate, logged
 //! with the frame-rate line.
 
-use std::collections::HashMap;
+use crate::FastMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -148,19 +148,19 @@ pub(crate) fn count(c: C) -> u64 {
 }
 
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
-type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
+type Ranges = FastMap<(usize, usize), (u64, u64, u64, u32)>;
 static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
 
 /// Per range copied whole because its memory is not watched (start,
 /// length): copies and microseconds.
-static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
+static WHOLE: Mutex<Option<FastMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
 
 /// `len` bytes at `src`, memory that is not watched, were copied whole in
 /// `us`.
 pub(crate) fn whole(src: usize, len: usize, us: u64) {
     add(C::WholeUs, us);
     let mut map = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
+    let e = map.get_or_insert_with(FastMap::default).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
     e.1 += us;
 }
@@ -171,12 +171,12 @@ static LONGEST: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 
 /// The waits for the card since the last line by what ran (lists and
 /// pipelines): how many, and their microseconds.
-static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
+static WAITS_BY_WORK: Mutex<Option<FastMap<String, (u64, u64)>>> = Mutex::new(None);
 
 /// With `LARP_GPU_TIMING`: the commands' time on the card since the last
 /// line by what they ran (a pipeline, or the kind of command): how many,
 /// their microseconds, and the longest one's.
-static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
+static COMMANDS_BY_WORK: Mutex<Option<FastMap<String, (u64, u64, u64)>>> = Mutex::new(None);
 
 /// What the timing run's commands read, as `State::placements` names it.
 /// The last four are the host's own buffers of programs that read title
@@ -208,7 +208,7 @@ static WHERE_WANTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// What the commands of [`WHERE_WANTED`] bind, by key: the last command's
 /// text, and how many commands noted one since the last report.
-static WHERE_SEEN: Mutex<Option<HashMap<String, (String, u64)>>> = Mutex::new(None);
+static WHERE_SEEN: Mutex<Option<FastMap<String, (String, u64)>>> = Mutex::new(None);
 
 /// Whether the command whose note is `op` is one of the slowest programs
 /// of the last report: then the caller says what it binds ([`where_note`]).
@@ -224,7 +224,7 @@ pub(crate) fn where_wanted(op: &str) -> Option<String> {
 /// What a command of a slowest program binds ([`where_wanted`]).
 pub(crate) fn where_note(key: String, text: String) {
     let mut seen = WHERE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let e = seen.get_or_insert_with(HashMap::new).entry(key).or_insert((String::new(), 0));
+    let e = seen.get_or_insert_with(FastMap::default).entry(key).or_insert((String::new(), 0));
     e.0 = text;
     e.1 += 1;
 }
@@ -262,7 +262,7 @@ pub(crate) fn command_took(op: &str, ms: f64) {
         }
     }
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
+    let e = by.get_or_insert_with(FastMap::default).entry(command_key(op)).or_insert((0, 0, 0));
     e.0 += 1;
     e.1 += us;
     e.2 = e.2.max(us);
@@ -297,7 +297,7 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
     let text = what();
     {
         let mut by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let e = by.get_or_insert_with(HashMap::new).entry(text.clone()).or_insert((0, 0));
+        let e = by.get_or_insert_with(FastMap::default).entry(text.clone()).or_insert((0, 0));
         e.0 += 1;
         e.1 += us;
     }
@@ -309,14 +309,14 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
 
 /// Per range compared after a submission (start, length): times, and the
 /// bytes of it written back to the title.
-static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
+static COMPARED: Mutex<Option<FastMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
 
 /// `len` bytes at `src` were compared after a submission and `written` of
 /// them put back into title memory.
 pub(crate) fn compared(src: usize, len: usize, written: usize) {
     crate::regions::compared(src, len, written);
     let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
+    let e = map.get_or_insert_with(FastMap::default).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
     e.1 += written as u64;
 }
@@ -326,7 +326,7 @@ pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
     crate::regions::refreshed(src, len, us);
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
-        .get_or_insert_with(HashMap::new)
+        .get_or_insert_with(FastMap::default)
         .entry((src, len))
         .or_insert((0, 0, 0, kind));
     e.0 += 1;
@@ -564,7 +564,7 @@ fn log_memory_map() {
         at = next;
     }
     // Each allocation's whole size, reserved parts included.
-    let mut whole: HashMap<usize, usize> = HashMap::new();
+    let mut whole: FastMap<usize, usize> = FastMap::default();
     for r in &regions {
         *whole.entry(r.0).or_default() += r.2;
     }
@@ -628,14 +628,14 @@ fn log_memory_map() {
     // owners (the pipeline library's file to the byte, a snapshot buffer
     // of a title heap's size, the driver's blocks). Committed bytes by
     // allocation first, then allocations by (kind, whole size).
-    let mut by_allocation: HashMap<usize, (usize, u64)> = HashMap::new();
+    let mut by_allocation: FastMap<usize, (usize, u64)> = FastMap::default();
     for r in regions.iter().filter(|r| r.3) {
         let k = kind(r);
         if k == 5 || k == 6 {
             by_allocation.entry(r.0).or_insert((k, 0)).1 += r.2 as u64;
         }
     }
-    let mut groups: HashMap<(usize, usize), (u64, u64)> = HashMap::new();
+    let mut groups: FastMap<(usize, usize), (u64, u64)> = FastMap::default();
     for (base, &(k, bytes)) in &by_allocation {
         let group = groups.entry((k, whole.get(base).copied().unwrap_or(0))).or_default();
         group.0 += 1;

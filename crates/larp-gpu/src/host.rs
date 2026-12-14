@@ -980,7 +980,40 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
 }
 
-/// Drops what waited for submissions up to `finished`.
+/// The retired objects one [`bury`] pass drops at the least: releasing
+/// hundreds of textures and buffers at once (a combat burst, a streamed
+/// region let go) held the finishing thread 100 ms in the driver.
+const BURY_MOST: usize = 96;
+
+/// How many of `due` finished retired objects a [`bury`] pass drops: all at
+/// streaming pressure level 2 or more (paging) or in overflow, so memory
+/// is given back at once; otherwise [`BURY_MOST`], or an eighth of a
+/// larger backlog so it never lasts past eight passes.
+fn bury_budget(due: usize, pressure: u32, overflow: bool) -> usize {
+    if pressure >= 2 || overflow { due } else { due.min(BURY_MOST.max(due.div_ceil(8))) }
+}
+
+/// Takes up to `most` of `retired` that waited for submissions up to
+/// `finished`, oldest first; the rest keep their order.
+fn take_due<T>(retired: &mut Vec<(u64, T)>, finished: u64, most: usize) -> Vec<(u64, T)> {
+    let mut done = Vec::new();
+    if most == 0 || !retired.iter().any(|(at, _)| *at <= finished) {
+        return done;
+    }
+    let all = std::mem::take(retired);
+    retired.reserve(all.len());
+    for entry in all {
+        if entry.0 <= finished && done.len() < most {
+            done.push(entry);
+        } else {
+            retired.push(entry);
+        }
+    }
+    done
+}
+
+/// Drops what waited for submissions up to `finished`, a bounded number a
+/// pass ([`bury_budget`]); what is left is dropped by the next passes.
 fn bury(finished: u64) {
     sweepfree::bury(finished);
     let done: Vec<(u64, Retired)> = {
@@ -988,14 +1021,31 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, _)| *at <= finished);
-        *retired = keep;
-        done
+        let due = retired.iter().filter(|(at, _)| *at <= finished).count();
+        let most = bury_budget(due, crate::cardmem::pressure_level(), crate::cardmem::in_overflow());
+        if most < due {
+            RETIREMENTS_PACED.fetch_add((due - most) as u64, Ordering::Relaxed);
+        }
+        take_due(&mut retired, finished, most)
     };
     drop_retired(done.into_iter().map(|(_, object)| object));
 }
+
+/// Finished retired objects a [`bury`] pass left for the next, since the start.
+static RETIREMENTS_PACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The most markers a list takes on Intel Arc (`0x8086`): with device-removed
+/// data on, a marker before every draw of a 10,000-draw list grew the
+/// driver's per-list marker storage past what Arc drivers keep (larp#6591).
+const INTEL_MARKERS_MOST: usize = 2048;
+
+/// The most markers a list of a card of PCI vendor `vendor` takes.
+fn marker_budget(vendor: u32) -> usize {
+    if vendor == crate::cardmem::VENDOR_INTEL { INTEL_MARKERS_MOST } else { usize::MAX }
+}
+
+/// Markers [`HostList::marker`] left out past [`marker_budget`], since the start.
+static MARKERS_PAST_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Called after the submission tags for these objects have completed.
 fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
@@ -1099,12 +1149,14 @@ pub(crate) fn removal_context() -> String {
         _ => "copying back what a submission wrote",
     };
     let mut text = format!(
-        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {} (paced to a later pass {}); markers past the vendor's budget {}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
+        RETIREMENTS_PACED.load(Ordering::Relaxed),
+        MARKERS_PAST_BUDGET.load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
@@ -8010,11 +8062,14 @@ impl Host {
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
+            // Timed for the diagnostics line only: release builds read no clock here.
+            #[cfg(feature = "diagnostics")]
             let began = std::time::Instant::now();
             for handle in due {
                 crate::descriptor::mirror_now(handle);
                 crate::texevents::tried(handle);
             }
+            #[cfg(feature = "diagnostics")]
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
         // Last, so that a slot held on a released texture is flipped
@@ -12451,7 +12506,16 @@ impl HostList {
     /// A marker command with `what` as its text, and the text kept in the
     /// order recorded: the runtime's history of a list has the marker
     /// commands and not their texts, so the k-th marker is the k-th note.
+    ///
+    /// On Intel (`0x8086`) a list takes at most [`INTEL_MARKERS_MOST`]
+    /// markers ([`marker_budget`]); past it neither the marker nor its note
+    /// is kept, so the k-th marker is still the k-th note.
     fn marker(&self, what: String, range: Option<(u64, u64)>) {
+        let mut notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        if notes.len() >= marker_budget(crate::cardmem::vendor()) {
+            MARKERS_PAST_BUDGET.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
         const UNICODE: u32 = 0;
         // SAFETY: an open list; the marker is copied when recorded.
@@ -12459,10 +12523,7 @@ impl HostList {
             self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
         };
         self.mark_dirty(DIRTY_NOTES);
-        self.notes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((what, range));
+        notes.push((what, range));
     }
 
     /// A submission takes this host list for a title list holding `repeat`.
@@ -15602,9 +15663,58 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
+/// `Present`'s answers the swap chain recovers from (Alt-Tab, display
+/// sleep, a DPI or mode change).
+const DXGI_STATUS_OCCLUDED: i32 = 0x087A_0001;
+const DXGI_STATUS_MODE_CHANGED: i32 = 0x087A_0007;
+
+/// What the presenting thread does after a `Present` ([`present_action`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentAction {
+    Continue,
+    /// The window is hidden (display asleep, minimised, another full-screen
+    /// window over it): a short sleep, not a busy present loop.
+    Throttle,
+    /// Back from occlusion, or the mode changed: the window is fitted again
+    /// (`post_refit`), so the swap chain (and Streamline's proxy, which
+    /// turns DLSS-G off around `ResizeBuffers`) takes the monitor's size.
+    Refit,
+}
+
+/// The action for `result`, and whether the swap chain is occluded after it.
+pub(crate) fn present_action(was_occluded: bool, result: i32) -> (bool, PresentAction) {
+    match result {
+        DXGI_STATUS_OCCLUDED => (true, PresentAction::Throttle),
+        DXGI_STATUS_MODE_CHANGED => (false, PresentAction::Refit),
+        r if r >= 0 && was_occluded => (false, PresentAction::Refit),
+        _ => (was_occluded, PresentAction::Continue),
+    }
+}
+
+static PRESENT_OCCLUDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::overlay::perf::presented();
-    if result.0 == 0 {
+    let was = PRESENT_OCCLUDED.load(Ordering::Relaxed);
+    if result.0 != 0 || was {
+        let (occluded, action) = present_action(was, result.0);
+        PRESENT_OCCLUDED.store(occluded, Ordering::Relaxed);
+        match action {
+            PresentAction::Throttle => std::thread::sleep(std::time::Duration::from_millis(16)),
+            PresentAction::Refit => {
+                let shown = SHOWN_IN.load(Ordering::Acquire);
+                if shown != 0 && WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    post_refit(HWND(shown as *mut std::ffi::c_void));
+                }
+                tracing::info!(
+                    result = format_args!("{:#010x}", result.0 as u32),
+                    "swap chain: back from occlusion or a mode change, the window is fitted again"
+                );
+            }
+            PresentAction::Continue => {}
+        }
+    }
+    if result.0 == 0 || result.0 == DXGI_STATUS_OCCLUDED {
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -15702,6 +15812,15 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
+    /// The host adapter's PCI vendor id (`0x10de` NVIDIA, `0x1002` AMD,
+    /// `0x8086` Intel), or 0 where it cannot be asked.
+    pub(crate) fn vendor_id(&self) -> u32 {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or(0, |d| d.VendorId)
     }
 
     /// Pure PCI ID classifier for AMD RDNA 2 / Navi 33 GPUs (VendorId `0x1002`).
@@ -16551,7 +16670,7 @@ const REFIT: usize = 3;
 /// Bars of at most 1% of the monitor's side are not kept: stretching that
 /// little does not show, and a 1-3 px sliver (16:9 on a 1360x768 panel)
 /// would only cost the window covering its monitor.
-fn fit_aspect(mw: i32, mh: i32, sw: u32, sh: u32) -> (i32, i32, i32, i32) {
+pub(crate) fn fit_aspect(mw: i32, mh: i32, sw: u32, sh: u32) -> (i32, i32, i32, i32) {
     if mw <= 0 || mh <= 0 || sw == 0 || sh == 0 {
         return (0, 0, mw, mh);
     }
@@ -17767,6 +17886,63 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+
+    #[test]
+    fn a_burst_of_retirements_is_paced_across_passes_unless_memory_is_short() {
+        use super::{BURY_MOST, bury_budget, take_due};
+        // 500 objects let go at once (a combat burst), all finished.
+        let mut retired: Vec<(u64, u32)> = (0..500u32).map(|i| (u64::from(i % 3) + 1, i)).collect();
+        retired.push((99, 9_999)); // still waits for a running submission
+        let mut dropped = Vec::new();
+        let mut passes = 0;
+        loop {
+            let due = retired.iter().filter(|(at, _)| *at <= 3).count();
+            if due == 0 {
+                break;
+            }
+            let most = bury_budget(due, 0, false);
+            assert!(most <= BURY_MOST.max(due.div_ceil(8)), "a pass is bounded");
+            let done = take_due(&mut retired, 3, most);
+            assert_eq!(done.len(), most);
+            dropped.extend(done.into_iter().map(|(_, i)| i));
+            passes += 1;
+        }
+        assert!(passes > 1 && passes <= 8, "{passes} passes");
+        // Every object dropped once, oldest first; the unfinished one kept.
+        assert_eq!(dropped, (0..500u32).collect::<Vec<_>>());
+        assert_eq!(retired, [(99, 9_999)]);
+        // Paging (level 2) or overflow: everything due goes in one pass.
+        assert_eq!(bury_budget(500, 2, false), 500);
+        assert_eq!(bury_budget(500, 0, true), 500);
+        assert_eq!(bury_budget(10, 0, false), 10);
+        assert_eq!(bury_budget(4_000, 1, false), 500);
+        assert!(take_due(&mut retired, 3, 10).is_empty());
+    }
+
+    #[test]
+    fn present_recovers_from_occlusion_and_mode_changes() {
+        use super::{DXGI_STATUS_MODE_CHANGED, DXGI_STATUS_OCCLUDED, PresentAction, present_action};
+        assert_eq!(present_action(false, 0), (false, PresentAction::Continue));
+        // Display sleep / Alt-Tab under an exclusive window: throttled, not spun.
+        assert_eq!(present_action(false, DXGI_STATUS_OCCLUDED), (true, PresentAction::Throttle));
+        assert_eq!(present_action(true, DXGI_STATUS_OCCLUDED), (true, PresentAction::Throttle));
+        // The first plain present after it refits the window once.
+        assert_eq!(present_action(true, 0), (false, PresentAction::Refit));
+        assert_eq!(present_action(false, 0), (false, PresentAction::Continue));
+        // A DPI or mode change refits.
+        assert_eq!(present_action(false, DXGI_STATUS_MODE_CHANGED), (false, PresentAction::Refit));
+        // A failure is left to the device-removed paths, occlusion kept as it was.
+        assert_eq!(present_action(true, 0x887A_0005_u32 as i32), (true, PresentAction::Continue));
+    }
+
+    #[test]
+    fn marker_budgets_are_intel_only() {
+        use super::{INTEL_MARKERS_MOST, marker_budget};
+        assert_eq!(marker_budget(0x8086), INTEL_MARKERS_MOST);
+        assert_eq!(marker_budget(0x10de), usize::MAX, "NVIDIA unchanged");
+        assert_eq!(marker_budget(0x1002), usize::MAX, "AMD unchanged");
+        assert_eq!(marker_budget(0), usize::MAX);
     }
 
     #[test]

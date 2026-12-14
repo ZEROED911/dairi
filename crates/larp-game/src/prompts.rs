@@ -252,7 +252,48 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// (bound to the mouse wheel, or not at all: the right stick is the mouse)
 /// keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+    BOUND_KEYS.set(distinct_option_keys(keys)).is_ok()
+}
+
+/// Controls a dialogue or choice prompt shows side by side: the face
+/// buttons, the D-pad and the shoulders.
+const OPTION_CONTROLS: [PadControl; 10] = [
+    PadControl::A,
+    PadControl::B,
+    PadControl::X,
+    PadControl::Y,
+    PadControl::Up,
+    PadControl::Down,
+    PadControl::Left,
+    PadControl::Right,
+    PadControl::LeftShoulder,
+    PadControl::RightShoulder,
+];
+
+/// `bound` with each option control's keys put in an order where no two
+/// option controls show the same key cap first (vodka#1893): a key bound to
+/// two controls (D-pad up and Y both on one key, say) showed the same cap
+/// on two dialogue choices. In the list's order, each option control shows
+/// the first of its labelled keys no earlier option control shows; one with
+/// no other labelled key keeps its first. Decided once, so the caps never
+/// change while the title runs. Sticks and triggers are left as they are.
+fn distinct_option_keys(mut bound: Vec<(PadControl, Vec<u8>)>) -> Vec<(PadControl, Vec<u8>)> {
+    let mut shown: Vec<&'static str> = Vec::new();
+    for (control, keys) in &mut bound {
+        if !OPTION_CONTROLS.contains(control) {
+            continue;
+        }
+        let labelled = |k: &u8| key_label(*k);
+        let free = keys.iter().position(|k| labelled(k).is_some_and(|l| !shown.contains(&l)));
+        if let Some(at) = free {
+            let key = keys.remove(at);
+            keys.insert(0, key);
+        }
+        if let Some(label) = keys.iter().find_map(labelled) {
+            shown.push(label);
+        }
+    }
+    bound
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
@@ -1381,6 +1422,35 @@ mod tests {
         assert_eq!(labels_for(Some(&bound), &[PadControl::View]), None);
         // Without bindings, the stand-in pad's keys.
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
+    }
+
+    #[test]
+    fn two_dialogue_choices_never_show_the_same_key_cap() {
+        use super::{distinct_option_keys, labels_for};
+        // D-pad up and Y both on 'E', Y also on 'R'; X and B both only on Space.
+        let bound = distinct_option_keys(vec![
+            (PadControl::A, vec![0x0D]),
+            (PadControl::B, vec![0x20]),
+            (PadControl::X, vec![0x20]),
+            (PadControl::Y, vec![b'E', b'R']),
+            (PadControl::Up, vec![b'E', b'1']),
+            (PadControl::Down, vec![b'2']),
+            (PadControl::LeftStickUp, vec![b'W']),
+            (PadControl::LeftShoulder, vec![b'E']),
+        ]);
+        let shown = |c: PadControl| labels_for(Some(&bound), &[c]).unwrap()[0];
+        assert_eq!(shown(PadControl::Y), "E");
+        assert_eq!(shown(PadControl::Up), "1", "D-pad up moves off the cap Y shows");
+        assert_eq!(shown(PadControl::Down), "2");
+        // A control with no other key keeps its own (nothing to show instead).
+        assert_eq!(shown(PadControl::B), "Space");
+        assert_eq!(shown(PadControl::X), "Space");
+        assert_eq!(shown(PadControl::LeftShoulder), "E");
+        // Movement keeps its key; every key is still bound.
+        assert_eq!(shown(PadControl::LeftStickUp), "W");
+        assert_eq!(bound[4].1, vec![b'1', b'E']);
+        // Deciding again gives the same order: stable for the run.
+        assert_eq!(distinct_option_keys(bound.clone()), bound);
     }
 
     fn line(x: i32, y: i32) -> Edge {

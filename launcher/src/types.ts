@@ -144,6 +144,8 @@ export interface Hardware {
 
 export interface AutoTuneResult {
   launch: LaunchOptions
+  /** settings.ini changes: AMD / Intel only (empty on NVIDIA). */
+  settings: Record<string, string>
   reasons: string[]
   summary: string
 }
@@ -218,6 +220,28 @@ export interface BenchmarkHistory {
   delta: BenchmarkDelta | null
   benchmarkCardText: string
   portwatchMarkdown: string
+}
+
+export interface LastGoodInfo {
+  available: boolean
+  savedAt: number
+}
+
+export type Tri = 'on' | 'off' | 'unknown'
+
+/** `power::StreamingHealth`: the Storage & Streaming Health summary. */
+export interface StreamingHealth {
+  hags: Tri
+  rebar: Tri
+  pagefile: 'ok' | 'warn' | 'bad' | 'info'
+  store: {
+    state: 'missing' | 'healthy' | 'rebuild' | 'torn' | 'damaged'
+    entries: number
+    damaged: number
+    bytes: number
+  }
+  shaderReplacements: number
+  foreignShaderFiles: number
 }
 
 export interface StorageInfo {

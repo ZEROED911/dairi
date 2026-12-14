@@ -1320,10 +1320,52 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
 /// and the cursor held at the window's centre for the look.
 pub(crate) fn hides_cursor() -> bool {
     enabled()
-        && !MENU_OPEN.load(Relaxed)
-        && !USER_UNLOCKED.load(Relaxed)
-        && (crate::mouselook::captured() || mouse().centered)
+        && cursor_rule(
+            UiMode::None,
+            MENU_OPEN.load(Relaxed),
+            USER_UNLOCKED.load(Relaxed),
+            crate::mouselook::captured() || mouse().centered,
+        ) == CursorRule::Hidden
 }
+
+/// What the cursor over the client area is (larp#2148).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CursorRule {
+    /// The arrow: the title's menus and map are the mouse's.
+    Arrow,
+    /// None: the look (or the weapon wheel's stick) has the mouse.
+    Hidden,
+    /// As Windows has it: F10 open, or the player unlocked the cursor (F6).
+    Untouched,
+}
+
+/// The cursor's rule for the context: the title's pause, shop, frontend,
+/// modal and map screens show the arrow; the world (the phone and the
+/// weapon wheel included, both driven by the mouse's motion) hides it while
+/// the look holds the mouse; F10 and an F6 unlock leave it to Windows.
+pub(crate) fn cursor_rule(ui: UiMode, f10_open: bool, unlocked: bool, look_holds: bool) -> CursorRule {
+    if f10_open {
+        CursorRule::Untouched
+    } else if ui != UiMode::None {
+        CursorRule::Arrow
+    } else if !unlocked && look_holds {
+        CursorRule::Hidden
+    } else {
+        CursorRule::Untouched
+    }
+}
+
+/// The pad button `Esc` presses where it is bound to Menu (larp#2148): in
+/// the world, Start (the pause menu); on the title's menus and map, and with
+/// the weapon wheel open, B, so `Esc` steps back (closes the map, a
+/// sub-menu, the pause menu, the wheel) instead of opening the pause menu
+/// on top. Other keys bound to Menu press Start everywhere.
+pub(crate) fn esc_button(ui: UiMode, radial_wheel: bool) -> u32 {
+    if ui != UiMode::None || radial_wheel { B } else { MENU }
+}
+
+/// `Esc`'s virtual key.
+const VK_ESC: u8 = 0x1B;
 
 #[derive(Default)]
 struct Mouse {
@@ -1512,7 +1554,9 @@ fn eval_pad(
                 && !(suppress_shoulder_vk != 0 && vk == suppress_shoulder_vk)
                 && held(vk)
         })
-        .fold(ui_pad.buttons, |v, &(_, bit)| v | bit)
+        .fold(ui_pad.buttons, |v, &(vk, bit)| {
+            v | if vk == VK_ESC && bit == MENU { esc_button(ui, radial_wheel) } else { bit }
+        })
         | sprint_buttons;
 
     if handbrake_active && held(b.handbrake) {
@@ -2123,7 +2167,10 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     let ui = crate::mouselook::ui_mode();
     if ui != UiMode::None {
         match message {
-            wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+            wm::WM_SETCURSOR
+                if (lparam & 0xFFFF) as u32 == wm::HTCLIENT
+                    && cursor_rule(ui, MENU_OPEN.load(Relaxed), USER_UNLOCKED.load(Relaxed), false) == CursorRule::Arrow =>
+            {
                 // SAFETY: plain Win32 calls on the window's thread; a system cursor.
                 unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
                 return Some(1);
@@ -2336,6 +2383,38 @@ mod tests {
         assert_eq!(press(&custom, 0xA2).buttons, 0);
         let numpad = parse("LS = Num2\n").unwrap();
         assert_eq!(press(&numpad, 0x62).buttons, LEFT_STICK);
+    }
+
+    #[test]
+    fn esc_and_the_cursor_follow_the_screen_the_title_shows() {
+        let b = parse("Menu = Esc, P\n").unwrap();
+        let press = |vk: u8, ui: UiMode, wheel: bool| {
+            let keys = [ks(vk)];
+            eval_pad(&b, |key| key_held(&keys, key), &keys, Seat::None, false, wheel, ui, PadState::default(), 0, [0.0; 2])
+                .buttons
+        };
+        // World: Esc pauses. Pause menu, map, frontend: Esc steps back.
+        assert_eq!(press(0x1B, UiMode::None, false), MENU);
+        assert_eq!(press(0x1B, UiMode::Menu, false), B);
+        assert_eq!(press(0x1B, UiMode::Map, false), B);
+        // The weapon wheel open: Esc closes it, the pause menu does not open beneath.
+        assert_eq!(press(0x1B, UiMode::None, true), B);
+        // Another key bound to Menu is Start everywhere, so Start stays reachable.
+        for (ui, wheel) in [(UiMode::None, false), (UiMode::Menu, false), (UiMode::Map, false), (UiMode::None, true)] {
+            assert_eq!(press(b'P', ui, wheel), MENU);
+        }
+
+        // The cursor: arrow on menus and the map, hidden while the look (or the
+        // wheel and the phone, both in the world) holds the mouse, Windows' own
+        // with F10 open or after an F6 unlock.
+        assert_eq!(cursor_rule(UiMode::Menu, false, false, false), CursorRule::Arrow);
+        assert_eq!(cursor_rule(UiMode::Map, false, false, true), CursorRule::Arrow);
+        assert_eq!(cursor_rule(UiMode::None, false, false, true), CursorRule::Hidden);
+        assert_eq!(cursor_rule(UiMode::None, false, true, true), CursorRule::Untouched);
+        assert_eq!(cursor_rule(UiMode::None, false, false, false), CursorRule::Untouched);
+        for ui in [UiMode::None, UiMode::Menu, UiMode::Map] {
+            assert_eq!(cursor_rule(ui, true, false, true), CursorRule::Untouched);
+        }
     }
 
     #[test]

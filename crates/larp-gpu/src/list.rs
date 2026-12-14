@@ -2455,7 +2455,7 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    recorded_shard().draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2484,6 +2484,39 @@ fn is_supported_single_arg_indirect(args: &[[u32; 4]], stride: u32) -> bool {
     }
 }
 
+/// The bytes one argument record of `kind` reads (the last record needs only
+/// these, not a whole stride); the stride for a kind not known here.
+fn indirect_record_bytes(kind: u32, stride: u32) -> u64 {
+    u64::from(match kind {
+        0 => 16,
+        1 => 20,
+        2 | 10 | 105 => 12,
+        _ => stride,
+    })
+}
+
+/// How many of `max` records of `stride` bytes (each reading `record`
+/// bytes) starting `offset` bytes into a buffer of `len` bytes lie wholly
+/// inside it. The GPU reads `max` records whatever the count buffer says
+/// later, so records past the buffer's end were reads out of its bounds: a
+/// page fault and a removed device (0x887A0006) where the next page is not
+/// mapped.
+fn indirect_records_inside(len: u64, offset: u64, stride: u32, record: u64, max: u32) -> u32 {
+    let room = len.saturating_sub(offset);
+    if room < record.max(1) {
+        return 0;
+    }
+    let more = if stride == 0 { u64::from(max) } else { (room - record) / u64::from(stride) };
+    more.saturating_add(1).min(u64::from(max)) as u32
+}
+
+/// Whether the 32-bit count at `offset` lies inside a buffer of `len` bytes.
+fn indirect_count_inside(len: u64, offset: u64) -> bool {
+    offset.checked_add(4).is_some_and(|end| end <= len)
+}
+
+static INDIRECT_OUT_OF_BOUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 extern "system" fn execute_indirect(
     this: This,
     signature: This,
@@ -2501,8 +2534,33 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let arguments_bytes = crate::resource::buffer_bytes(arguments);
+    let count_bytes = crate::resource::buffer_bytes(count);
+    let mut max = max;
+    if let ([[kind, ..]], Some((_, len))) = (args, arguments_bytes) {
+        let inside = indirect_records_inside(len, offset, stride, indirect_record_bytes(*kind, stride), max);
+        let count_ok = count_bytes.is_none_or(|(_, len)| indirect_count_inside(len, count_offset));
+        if inside < max || !count_ok {
+            if INDIRECT_OUT_OF_BOUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                tracing::warn!(
+                    kind,
+                    stride,
+                    max,
+                    inside,
+                    offset,
+                    buffer_len = len,
+                    count_ok,
+                    "indirect execution: arguments past the buffer's end; clamped to the records inside (said 4 times, counted)"
+                );
+            }
+            if inside == 0 || !count_ok {
+                return;
+            }
+            max = inside;
+        }
+    }
+    let address = arguments_bytes.map(|(p, _)| p as u64 + offset);
+    let counter = count_bytes.map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -2572,16 +2630,109 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    recorded_shard().dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Shards of the recorded draw/dispatch counts. Every recording thread used
+/// to add to one shared pair of counters on every draw, so the cache line
+/// bounced between all `larp-list-*` threads in draw storms; each thread now
+/// counts on its own 128-byte line and the per-frame read sums the shards.
+const RECORDED_SHARDS: usize = 16;
+
+#[repr(align(128))]
+struct RecordedShard {
+    draws: std::sync::atomic::AtomicU64,
+    dispatches: std::sync::atomic::AtomicU64,
+}
+
+static RECORDED: [RecordedShard; RECORDED_SHARDS] = [const {
+    RecordedShard {
+        draws: std::sync::atomic::AtomicU64::new(0),
+        dispatches: std::sync::atomic::AtomicU64::new(0),
+    }
+}; RECORDED_SHARDS];
+
+#[inline]
+fn recorded_shard() -> &'static RecordedShard {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    let index = INDEX.with(|c| {
+        let mut v = c.get();
+        if v == usize::MAX {
+            v = NEXT.fetch_add(1, Relaxed) % RECORDED_SHARDS;
+            c.set(v);
+        }
+        v
+    });
+    &RECORDED[index]
+}
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    RECORDED.iter().fold((0, 0), |(draws, dispatches), shard| {
+        (draws + shard.draws.swap(0, Relaxed), dispatches + shard.dispatches.swap(0, Relaxed))
+    })
+}
+
+#[cfg(test)]
+mod indirect_bounds_tests {
+    use super::{indirect_count_inside, indirect_record_bytes, indirect_records_inside};
+
+    #[test]
+    fn indirect_arguments_are_clamped_to_the_records_inside_the_buffer() {
+        // 4 indexed draws (stride 20) fit a 100-byte buffer from offset 0, 5 do not.
+        assert_eq!(indirect_records_inside(100, 0, 20, indirect_record_bytes(1, 20), 4), 4);
+        assert_eq!(indirect_records_inside(100, 0, 20, 20, 8), 5);
+        assert_eq!(indirect_records_inside(100, 0, 20, 20, 6), 5);
+        // The last record needs only its argument bytes, not a whole stride.
+        assert_eq!(indirect_records_inside(48, 0, 32, indirect_record_bytes(0, 32), 4), 2);
+        assert_eq!(indirect_records_inside(47, 0, 32, indirect_record_bytes(0, 32), 4), 1);
+        // An offset at or past the end, or too close to it, runs nothing.
+        assert_eq!(indirect_records_inside(64, 64, 16, 16, 1), 0);
+        assert_eq!(indirect_records_inside(64, 1 << 40, 16, 16, 1), 0);
+        assert_eq!(indirect_records_inside(64, 56, 12, 12, 3), 0);
+        // A dispatch record (12 bytes) right at the end still runs.
+        assert_eq!(indirect_records_inside(64, 52, 12, indirect_record_bytes(105, 12), 1), 1);
+        assert_eq!(indirect_records_inside(u64::MAX, 0, 16, 16, u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn the_count_must_lie_inside_its_buffer() {
+        assert!(indirect_count_inside(4, 0));
+        assert!(indirect_count_inside(16, 12));
+        assert!(!indirect_count_inside(16, 13));
+        assert!(!indirect_count_inside(16, u64::MAX));
+    }
+}
+
+#[cfg(test)]
+mod recorded_count_tests {
+    #[test]
+    fn recorded_counts_sum_every_thread_shard_and_reset() {
+        assert_eq!(std::mem::align_of::<super::RecordedShard>(), 128);
+        let _ = super::take_counts();
+        let threads: Vec<_> = (0..24)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..1000 {
+                        super::recorded_shard().draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    super::count_dispatch();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        // Other tests may record concurrently, so check a lower bound, then that reading resets.
+        let (draws, dispatches) = super::take_counts();
+        assert!(draws >= 24_000 && dispatches >= 24, "{draws} {dispatches}");
+    }
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when

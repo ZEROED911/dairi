@@ -79,8 +79,10 @@ import type {
   SettingsTab,
   ShaderStats,
   SprintMode,
+  LastGoodInfo,
   StorageInfo,
   StoredLogLine,
+  StreamingHealth,
   Tab,
   UpdateInfo,
   UpdateProgress,
@@ -145,7 +147,10 @@ let hardware: Hardware | undefined
 let modsStatus: ModsStatus = { count: 0, disabledCount: 0, hasNighthawk: false, dir: '', entries: [], conflicts: [] }
 let benchmarkHistory: BenchmarkHistory = { runs: [], delta: null, benchmarkCardText: '', portwatchMarkdown: '' }
 let storageInfo: StorageInfo | null = null
+let lastGood: LastGoodInfo = { available: false, savedAt: 0 }
 let storageBusy = false
+let streamingHealth: StreamingHealth | null = null
+let healthBusy = false
 let autoTuneResult: AutoTuneResult | null = null
 let sessionAnalysis: SessionAnalysis | null = null
 let sessionBusy = false
@@ -1521,7 +1526,7 @@ function renderHeroHeaderInner(): string {
         <div class="hero-eyebrow">
           <span class="hero-eyebrow-dot"></span>
           <span>${tx('Standalone D3D12 Edition')}</span>
-          <span class="hero-version-tag">v${esc(boot?.appVersion || '1.4.0')}</span>
+          <span class="hero-version-tag">v${esc(boot?.appVersion || '1.5.0')}</span>
         </div>
         <h1 class="hero-title">${getPageTitleHtml()}</h1>
         <div class="hero-pills">
@@ -1612,6 +1617,7 @@ function renderQuickActionsBar(): string {
       <div class="quick-actions-group">
         <button type="button" class="btn sm" data-action="export-profile">${icons.upload}<span>${tx('Export Profile')}</span></button>
         <button type="button" class="btn sm" data-action="import-profile">${icons.download}<span>${tx('Import Profile')}</span></button>
+        <button type="button" class="btn sm" data-action="restore-last-good" title="${tx('Restores the settings from your last clean play session of 2+ minutes.')}"${lastGood.available ? '' : ' disabled'}>${icons.revert}<span>${tx('Restore Last Good Config')}</span></button>
       </div>
     </section>`
 }
@@ -2446,6 +2452,61 @@ function renderCrashDoctor(): void {
     </article>`
 }
 
+/** One stat of the health summary, coloured by `level`. */
+function healthStat(label: string, value: string, level: 'ok' | 'warn' | 'bad' | 'info'): string {
+  return `
+        <div class="storage-stat" data-level="${level}">
+          <span class="storage-stat-label">${label}</span>
+          <span class="storage-stat-val">${value}</span>
+        </div>`
+}
+
+function renderStreamingHealth(): string {
+  const h = streamingHealth
+  const tri = (value: StreamingHealth['hags']): [string, 'ok' | 'warn' | 'info'] =>
+    value === 'on' ? [tx('On'), 'ok'] : value === 'off' ? [tx('Off'), 'warn'] : [tx('Unknown'), 'info']
+  let stats = ''
+  if (h) {
+    const [hags, hagsLevel] = tri(h.hags)
+    const [rebar, rebarLevel] = tri(h.rebar)
+    const pagefile = h.pagefile === 'ok' ? tx('OK') : h.pagefile === 'info' ? tx('Unknown') : tx('Needs attention')
+    const s = h.store
+    const store =
+      s.state === 'healthy' ? tx('Healthy ({0} entries)', s.entries.toLocaleString(getLanguage()))
+      : s.state === 'missing' ? tx('Not created yet')
+      : s.state === 'rebuild' ? tx('Rebuilt at next start (another decoder)')
+      : s.state === 'torn' ? tx('Last write unfinished (trimmed at next start)')
+      : tx('{0} damaged records (replaced as you play)', s.damaged.toLocaleString(getLanguage()))
+    const storeLevel = s.state === 'healthy' ? 'ok' : s.state === 'damaged' ? 'warn' : 'info'
+    const shaders = h.foreignShaderFiles > 0
+      ? tx("{0} files ({1} not DAIRI's)", h.shaderReplacements, h.foreignShaderFiles)
+      : tx('{0} files', h.shaderReplacements)
+    stats = `
+      <div class="storage-grid">
+        ${healthStat(tx('Hardware GPU Scheduling'), hags, hagsLevel)}
+        ${healthStat(tx('Resizable BAR'), rebar, rebarLevel)}
+        ${healthStat(tx('Pagefile'), pagefile, h.pagefile === 'ok' ? 'ok' : h.pagefile === 'info' ? 'info' : 'warn')}
+        ${healthStat(tx('DirectStorage Store'), store, storeLevel)}
+        ${healthStat(tx('Shader Replacements'), shaders, h.foreignShaderFiles > 0 ? 'warn' : 'ok')}
+      </div>`
+  }
+  return `
+      <div class="flat-rows">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">${tx('Storage & Streaming Health')}</span></div>
+            <p class="setting-desc">${tx('Checks the settings and files that decide how smoothly the game streams. The diagnostic bundle has your user name and profile paths removed before it is copied.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="quick-actions-group">
+              <button type="button" class="btn sm" data-action="check-streaming-health"${healthBusy ? ' disabled' : ''}>${icons.shieldCheck}<span>${tx('Check Health')}</span></button>
+              <button type="button" class="btn sm" data-action="copy-diagnostic-bundle"${healthBusy ? ' disabled' : ''}>${icons.copy}<span>${tx('Copy Sanitized Diagnostic Bundle')}</span></button>
+            </div>
+          </div>
+        </div>
+      </div>${stats}`
+}
+
 function renderStorageInspectorSection(): string {
   const info = storageInfo
   const busy = storageBusy || isBusyProcess()
@@ -2477,6 +2538,7 @@ function renderStorageInspectorSection(): string {
           <span class="storage-stat-val">${info ? `${esc(formatBytes(info.staleTempBytes))} (${info.staleTempFiles})` : '—'}</span>
         </div>
       </div>
+      ${renderStreamingHealth()}
       <div class="flat-rows">
         <div class="setting-row">
           <div class="setting-info">
@@ -2487,6 +2549,7 @@ function renderStorageInspectorSection(): string {
             <div class="quick-actions-group">
               <button type="button" class="btn sm" data-action="export-profile">${icons.upload}<span>${tx('Export Profile')}</span></button>
               <button type="button" class="btn sm" data-action="import-profile">${icons.download}<span>${tx('Import Profile')}</span></button>
+              <button type="button" class="btn sm" data-action="restore-last-good"${lastGood.available ? '' : ' disabled'}>${icons.revert}<span>${tx('Restore Last Good Config')}</span></button>
             </div>
           </div>
         </div>
@@ -4760,11 +4823,20 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'import-profile':
       await importDairiProfile()
       break
+    case 'restore-last-good':
+      await restoreLastGoodConfig()
+      break
     case 'refresh-storage':
       await refreshStorage(true)
       break
     case 'clear-stale-temp':
       await clearStaleTempFiles()
+      break
+    case 'check-streaming-health':
+      await checkStreamingHealth()
+      break
+    case 'copy-diagnostic-bundle':
+      await copyDiagnosticBundle()
       break
     case 'auto-tune-pc':
       await runAutoTuneForPc()
@@ -4784,7 +4856,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * ============================================================================ */
 
 function drawUpdateUi(): void {
-  const version = boot?.appVersion || '1.4.0'
+  const version = boot?.appVersion || '1.5.0'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -5395,7 +5467,7 @@ function mountShell(): void {
             <span class="brand-logo" data-tauri-drag-region>${icons.brand}</span>
             <span class="brand-wordmark" data-tauri-drag-region>DAIRI</span>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates')}">
-              <span class="rail-update-ver">v${esc(boot?.appVersion || '1.4.0')}</span>
+              <span class="rail-update-ver">v${esc(boot?.appVersion || '1.5.0')}</span>
             </button>
           </div>
 
@@ -5527,6 +5599,7 @@ async function main(): Promise<void> {
         if (process.kind === 'play') {
           void refreshSettings()
           void refreshBenchmarks()
+          void refreshLastGood().then(() => renderPane())
         }
       }
       updateChrome()
@@ -5610,6 +5683,7 @@ async function main(): Promise<void> {
   void refreshMods()
   void refreshBenchmarks()
   void refreshStorage(false)
+  void refreshLastGood().then(() => renderPane())
   if (config.theme.backdropMode === 'custom' && config.theme.customBackdropPath) {
     void loadCustomBackdropUri(config.theme.customBackdropPath)
   }
@@ -5721,6 +5795,34 @@ async function importDairiProfile(): Promise<void> {
   }
 }
 
+async function refreshLastGood(): Promise<void> {
+  try {
+    lastGood = await invoke<LastGoodInfo>('last_good_config')
+  } catch {
+    lastGood = { available: false, savedAt: 0 }
+  }
+}
+
+async function restoreLastGoodConfig(): Promise<void> {
+  if (!lastGood.available) return
+  try {
+    await flushSettingWrites()
+    await Promise.all([configQueue, settingsQueue])
+    const nextConfig = await invoke<Config>('restore_last_good_config', { config })
+    config = nextConfig
+    await setLanguage(config.language, boot.systemLanguage).catch(() => setLanguage('en', null))
+    applyThemeToDocument(config.theme)
+    mountShell()
+    values = {}
+    bindingsState = undefined
+    await Promise.all([refreshSettings(), refreshBindings()])
+    renderPane()
+    setNotice(t('Restored the last good configuration (previous files backed up).'))
+  } catch (error) {
+    setNotice(error, true)
+  }
+}
+
 async function refreshStorage(rerender = true): Promise<void> {
   if (storageBusy) return
   storageBusy = true
@@ -5733,6 +5835,34 @@ async function refreshStorage(rerender = true): Promise<void> {
     if (rerender && tab === 'Settings' && settingsTab === 'game') {
       drawSettingsTabContent()
     }
+  }
+}
+
+async function checkStreamingHealth(): Promise<void> {
+  if (healthBusy) return
+  healthBusy = true
+  try {
+    streamingHealth = await invoke<StreamingHealth>('streaming_health', { config })
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    healthBusy = false
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
+}
+
+async function copyDiagnosticBundle(): Promise<void> {
+  if (healthBusy) return
+  healthBusy = true
+  try {
+    const bundle = await invoke<string>('diagnostic_bundle', { config })
+    await navigator.clipboard.writeText(bundle)
+    setNotice(t('Copied sanitized diagnostic bundle to clipboard.'))
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    healthBusy = false
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
   }
 }
 
@@ -5788,6 +5918,12 @@ async function runAutoTuneForPc(): Promise<void> {
     const result = await invoke<AutoTuneResult>('auto_tune_hardware', { config })
     config.launch = result.launch
     autoTuneResult = result
+    const settingChanges = Object.entries(result.settings ?? {})
+    for (const [key, value] of settingChanges) {
+      pendingSettingWrites[key] = value
+      values[key] = value
+    }
+    if (settingChanges.length) void flushSettingWrites(t('Auto-Tune for My PC'))
     await saveConfig(t('Auto-Tune applied cleanly for your PC.'))
     renderPane()
   } catch (error) {

@@ -845,6 +845,13 @@ mod sampler {
             ) {
                 rows.push(line(label, value, tone));
             }
+            for (label, value, tone) in streaming_status_rows(
+                crate::cardmem::pressure_level(),
+                crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss),
+                crate::streamline::ui_recomp_active(),
+            ) {
+                rows.push(line(label, value, tone));
+            }
             // The card's last second, from the frame line, plus CPU prep vs GPU wait bottleneck.
             let [busy, copied, cpu_prep, gpu_wait] = [&BUSY, &COPIED, &CPU_PREP_MS, &GPU_WAIT_MS]
                 .map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
@@ -941,6 +948,28 @@ mod sampler {
             ("Stutters (>50ms)", format!("{stutters_50ms}/min"), stutter_tone),
             ("HLE Watchdog", wd_val, wd_tone),
         ]
+    }
+
+    /// The streaming pressure level (0 none; 1 the layer trims; 2 and up the
+    /// card pages to system memory and frames stall) and whether DLSS frame
+    /// generation recomposes the HUD unsmeared (`kBufferTypeUIColorAndAlpha`).
+    fn streaming_status_rows(level: u32, dlss_fg: bool, ui_recomp: bool) -> [(&'static str, String, Tone); 2] {
+        let level_tone = match level {
+            0 => Tone::Rgb(super::super::ok_rgb()),
+            1 => Tone::Rgb(AMBER_RGB),
+            _ => Tone::Fixed,
+        };
+        let level_text = match level {
+            0 => "0 OK".to_owned(),
+            1 => "1 trim".to_owned(),
+            n => format!("{n} paging"),
+        };
+        let (recomp, recomp_tone) = match (dlss_fg, ui_recomp) {
+            (false, _) => ("- (no DLSS-G)".to_owned(), Tone::Dim),
+            (true, true) => ("ON".to_owned(), Tone::Rgb(super::super::ok_rgb())),
+            (true, false) => ("OFF".to_owned(), Tone::Rgb(AMBER_RGB)),
+        };
+        [("VRAM level", level_text, level_tone), ("UI recomp", recomp, recomp_tone)]
     }
 
     fn build_frametime_sparkline(times: &[f32]) -> (Vec<(u8, Tone)>, Vec<(u8, [u8; 3])>, f32) {
@@ -1131,6 +1160,22 @@ mod sampler {
                         label.len() + 1 + value.len() <= COLUMNS as usize,
                         "row too wide: '{label}' + '{value}' > {COLUMNS}"
                     );
+                }
+            }
+        }
+
+        #[test]
+        fn streaming_rows_show_vram_level_and_ui_recomposition_within_hud_columns() {
+            let rows = streaming_status_rows(0, false, true);
+            assert_eq!((rows[0].1.as_str(), rows[1].1.as_str()), ("0 OK", "- (no DLSS-G)"));
+            let rows = streaming_status_rows(2, true, true);
+            assert_eq!((rows[0].1.as_str(), rows[0].2, rows[1].1.as_str()), ("2 paging", Tone::Fixed, "ON"));
+            assert_eq!(streaming_status_rows(1, true, false)[1].1, "OFF");
+            for level in [0, 1, 2, 3, 99] {
+                for (fg, recomp) in [(false, false), (true, true), (true, false)] {
+                    for (label, value, _) in streaming_status_rows(level, fg, recomp) {
+                        assert!(label.len() + 1 + value.len() <= COLUMNS as usize, "'{label}' + '{value}'");
+                    }
                 }
             }
         }

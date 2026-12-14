@@ -154,11 +154,19 @@ const PROMPT_SWITCH_DEBOUNCE_MS: u64 = 400;
 /// Maximum gap (ms) between consecutive challenger events to still count as
 /// sustained activity rather than isolated accidental bumps.
 const PROMPT_SWITCH_GAP_MS: u64 = 350;
+/// After a switch, other-device input does not start a new switch for this
+/// long (vodka#1893): a switch back takes at least this plus
+/// [`PROMPT_SWITCH_DEBOUNCE_MS`], about a second, so the title is never
+/// asked to reload its prompts mid-dialogue and leave two choices showing
+/// the key caps of two different looks.
+const PROMPT_SWITCH_HOLD_MS: u64 = 600;
 
 #[derive(Debug, Default)]
 struct InputDebounce {
     current: Option<LastInput>,
     pending: Option<(LastInput, u64, u64)>,
+    /// When the last switch was made.
+    switched_ms: Option<u64>,
 }
 
 impl InputDebounce {
@@ -172,6 +180,10 @@ impl InputDebounce {
             self.pending = None;
             return active;
         }
+        if self.switched_ms.is_some_and(|at| now_ms.saturating_sub(at) < PROMPT_SWITCH_HOLD_MS) {
+            self.pending = None;
+            return active;
+        }
         match self.pending {
             Some((cand, first_ms, last_ms))
                 if cand == input && now_ms.saturating_sub(last_ms) <= PROMPT_SWITCH_GAP_MS =>
@@ -179,6 +191,7 @@ impl InputDebounce {
                 if now_ms.saturating_sub(first_ms) >= PROMPT_SWITCH_DEBOUNCE_MS {
                     self.current = Some(input);
                     self.pending = None;
+                    self.switched_ms = Some(now_ms);
                     return input;
                 }
                 self.pending = Some((cand, first_ms, now_ms));
@@ -191,9 +204,52 @@ impl InputDebounce {
     }
 }
 
+/// Keys held as the focus comes back (the Alt of Alt-Tab, the Windows key,
+/// a Ctrl+Shift of another program): they were pressed for another window,
+/// so the title does not see them until they are let go. Without it the
+/// Alt released after Alt-Tab reached the title as a press (Alt is
+/// `RightStickMouse` by default), and a modifier held across a focus change
+/// stuck until pressed again.
+#[derive(Debug, Default)]
+pub(crate) struct RefocusGate {
+    was_focused: bool,
+    /// Bit per virtual key: held at the focus's return, not let go since.
+    swallowed: [u64; 4],
+}
+
+impl RefocusGate {
+    pub(crate) const NEW: RefocusGate = RefocusGate { was_focused: false, swallowed: [0; 4] };
+
+    /// The keys of `held` the title sees; none while `focused` is false.
+    pub(crate) fn filter(&mut self, focused: bool, held: impl Iterator<Item = u8>) -> Vec<u8> {
+        if !focused {
+            self.was_focused = false;
+            self.swallowed = [0; 4];
+            return Vec::new();
+        }
+        let held: Vec<u8> = held.collect();
+        let mut now = [0u64; 4];
+        for &vk in &held {
+            now[usize::from(vk >> 6)] |= 1 << (vk & 63);
+        }
+        if !self.was_focused {
+            self.was_focused = true;
+            self.swallowed = now;
+        }
+        for (s, n) in self.swallowed.iter_mut().zip(now) {
+            *s &= n;
+        }
+        let swallowed = self.swallowed;
+        held.into_iter().filter(|&vk| swallowed[usize::from(vk >> 6)] & (1 << (vk & 63)) == 0).collect()
+    }
+}
+
+pub(crate) static REFOCUS: Mutex<RefocusGate> = Mutex::new(RefocusGate::NEW);
+
 static INPUT_DEBOUNCE: Mutex<InputDebounce> = Mutex::new(InputDebounce {
     current: None,
     pending: None,
+    switched_ms: None,
 });
 
 impl LastInput {
@@ -1899,7 +1955,10 @@ mod host {
 
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
-        if !focused() {
+        let focused = focused();
+        let mut gate = super::REFOCUS.lock().unwrap_or_else(|e| e.into_inner());
+        if !focused {
+            gate.filter(false, std::iter::empty());
             return Vec::new();
         }
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
@@ -1907,7 +1966,10 @@ mod host {
             .filter(|vk| !(0x10..=0x12).contains(vk))
             // SAFETY: plain queries.
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        // Keys still held from before the focus came back are the other window's.
+        let held = gate.filter(true, held);
+        drop(gate);
+        key_states(held.into_iter())
     }
 
     #[cfg(test)]
@@ -2047,10 +2109,65 @@ mod extended_scan_tests {
         assert_eq!(deb.observe(LastInput::KeyboardMouse, 3700), LastInput::KeyboardMouse);
 
         // Once on KBM, brief controller stick drift (<400ms) is ignored.
-        assert_eq!(deb.observe(LastInput::PlayStationPad, 4000), LastInput::KeyboardMouse);
         assert_eq!(deb.observe(LastInput::PlayStationPad, 4300), LastInput::KeyboardMouse);
+        assert_eq!(deb.observe(LastInput::PlayStationPad, 4600), LastInput::KeyboardMouse);
         // Sustained pad usage >=400ms flips back cleanly.
-        assert_eq!(deb.observe(LastInput::PlayStationPad, 4420), LastInput::PlayStationPad);
+        assert_eq!(deb.observe(LastInput::PlayStationPad, 4720), LastInput::PlayStationPad);
+    }
+
+    #[test]
+    fn keys_held_across_alt_tab_never_stick_or_press_on_return() {
+        use super::RefocusGate;
+        const ALT: u8 = 0xA4;
+        const TAB: u8 = 0x09;
+        const W: u8 = b'W';
+        let mut gate = RefocusGate::NEW;
+        // The first focused frame is a focus return too: a key already down then is not a press.
+        assert!(gate.filter(true, [W].into_iter()).is_empty());
+        assert!(gate.filter(true, [].into_iter()).is_empty());
+        assert_eq!(gate.filter(true, [W].into_iter()), [W]);
+        // Alt-Tab away: nothing is held for the title while another window has the focus.
+        assert!(gate.filter(false, [ALT, TAB, W].into_iter()).is_empty());
+        // Back with Alt still down (Alt-Tab's own Alt): not a press for the title.
+        assert!(gate.filter(true, [ALT].into_iter()).is_empty());
+        assert_eq!(gate.filter(true, [ALT, W].into_iter()), [W], "a key pressed after the return counts");
+        // Alt let go, then pressed again: now it is the title's.
+        assert_eq!(gate.filter(true, [W].into_iter()), [W]);
+        assert_eq!(gate.filter(true, [ALT].into_iter()), [ALT]);
+        // Ctrl held from another program across the focus's return, never let go:
+        // never a stuck modifier in the title.
+        // The highest virtual key held at the return is tracked as well.
+        let mut gate = RefocusGate::NEW;
+        for _ in 0..100 {
+            assert!(gate.filter(true, [0xA2, 0xFE].into_iter()).is_empty());
+        }
+        assert_eq!(gate.filter(true, [0xFE].into_iter()), Vec::<u8>::new(), "the highest key held at the return");
+        assert!(gate.filter(true, [].into_iter()).is_empty());
+        assert_eq!(gate.filter(true, [0xFE].into_iter()), [0xFE], "pressed again after release, it counts");
+    }
+
+    #[test]
+    fn prompts_hold_a_switch_for_about_a_second_before_switching_back() {
+        use super::{InputDebounce, LastInput, PROMPT_SWITCH_DEBOUNCE_MS, PROMPT_SWITCH_HOLD_MS};
+        let mut deb = InputDebounce::default();
+        assert_eq!(deb.observe(LastInput::Pad, 0), LastInput::Pad);
+        // Sustained KBM switches at 400 ms.
+        for t in (100..=500).step_by(100) {
+            deb.observe(LastInput::KeyboardMouse, t);
+        }
+        assert_eq!(deb.observe(LastInput::KeyboardMouse, 500), LastInput::KeyboardMouse);
+        // Pad input right after (a dialogue answered with both) never flips back
+        // inside the hold, however sustained.
+        let mut back_at = None;
+        for t in (550..3000).step_by(50) {
+            if deb.observe(LastInput::Pad, t) == LastInput::Pad {
+                back_at = Some(t);
+                break;
+            }
+        }
+        let back_at = back_at.expect("sustained pad input switches back");
+        assert!(back_at - 500 >= PROMPT_SWITCH_HOLD_MS + PROMPT_SWITCH_DEBOUNCE_MS, "switched back after {} ms", back_at - 500);
+        assert!(back_at - 500 <= 1_100);
     }
 
     #[test]

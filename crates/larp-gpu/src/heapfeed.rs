@@ -2198,10 +2198,18 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
+    #[cfg(test)]
+    LAYER_TOLD.with(|t| t.borrow_mut().push((at, len)));
     let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
     }
+}
+
+// Tests: every range `layer_wrote` was told on this thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LAYER_TOLD: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The set of title address ranges `[from, to)` the card alone writes (the

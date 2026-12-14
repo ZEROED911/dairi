@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import ts from 'typescript'
-import { allowsNative, renderDimensions, segmentedTitleControls, advancedGroups, runtimeHighlights } from '../src/controls.ts'
+import { allowsNative, renderDimensions, segmentedTitleControls, advancedGroups, runtimeHighlights, graphicsTabFields, friendlyDescriptions } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 
 // Resolve the extensionless imports that Vite normally handles.
@@ -40,6 +40,19 @@ test('Game Default labels only the upscaler and preserves the saved off value', 
   assert.equal(button('upscaler').label, 'Game Default (TAAU)')
   assert.equal(button('reflex').label, 'Off')
   assert.equal(renderDimensions('series-s', 'default', 'native', button('upscaler').value, true), '')
+})
+
+test('Frame Warp is on the Graphics tab as Off / On (Experimental) and saves the runtime keys', () => {
+  assert.ok(graphicsTabFields.includes('frame_warp'))
+  assert.ok(graphicsTabFields.indexOf('frame_warp') > graphicsTabFields.indexOf('reflex'))
+  const options = segmentedTitleControls.frame_warp
+  assert.deepEqual(options.map(option => option.label), ['Off', 'On (Experimental)'])
+  // `default` (no line in settings.ini) and a saved `off` both read as Off; On saves `on`,
+  // which the runtime's Frame Warp parser accepts.
+  assert.deepEqual(options[0].matches, ['default', 'off'])
+  assert.equal(options[1].value, 'on')
+  assert.match(friendlyDescriptions.frame_warp, /nvngx_latewarp\.dll/)
+  assert.match(read('../../crates/larp-game/src/settings.rs'), /key: "frame_warp"[\s\S]*?choices: &\[c\("off", 0\.0\), c\("on", 1\.0\)\]/)
 })
 
 test('Series S native mode matches supported DLSS output sizes', () => {

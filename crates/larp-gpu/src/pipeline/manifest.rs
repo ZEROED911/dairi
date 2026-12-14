@@ -132,9 +132,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DLSS_REACTIVE_BOOST",
     "LARP_DLSS_TRANSPARENCY_MASK",
     "LARP_SL_UI_RECOMP",
+    // Descriptor stripes, list sends and pass records: how slots are locked and lists are
+    // sent, never what a pipeline is described as. Flipping one kept every pipeline cold.
+    "LARP_VIEW_STRIPES",
+    "LARP_COALESCE_SENDS",
+    "LARP_RECORD_COPIES",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+/// `LARP_OPT_`: the runtime optimisations (the view mirror's memo of made slots, the fed
+/// heap's unlocked copies, held releases, the title fence wait); `LARP_SEND_AS_PREPARED`:
+/// sending untouched lists as they were prepared.
+const RUNTIME_ONLY_PREFIXES: [&str; 5] =
+    ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_OPT_", "LARP_SEND_AS_PREPARED"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -734,6 +743,24 @@ mod tests {
     }
 
     #[test]
+    fn stripes_memo_and_untouched_list_switches_keep_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(3), name(4))]);
+        for key in [
+            "LARP_VIEW_STRIPES", "LARP_OPT_VIEW_MIRROR", "LARP_OPT_FEED_UNLOCKED", "LARP_OPT_RELEASE_HELD",
+            "LARP_OPT_FENCE_WAIT", "LARP_COALESCE_SENDS", "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS",
+            "LARP_SEND_AS_PREPARED_MIN_WEIGHT", "LARP_RECORD_COPIES",
+        ] {
+            for value in ["0", "1", "off"] {
+                let mut switched = base.clone();
+                switched.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                let entries = decode(&bytes, &switched.identity()).unwrap_or_else(|| panic!("{key}={value} dropped the manifest"));
+                assert_eq!(entries.get(&name(3)), Some(&name(4)));
+            }
+        }
+    }
+
+    #[test]
     fn runtime_knobs_never_name_a_description_input() {
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
@@ -742,6 +769,9 @@ mod tests {
         }
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+        for input in larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]) {
+            assert!(!RUNTIME_ONLY_PREFIXES.iter().any(|p| input.starts_with(p)), "{input} is under a runtime-only prefix");
         }
     }
 

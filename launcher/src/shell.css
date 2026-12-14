@@ -2333,6 +2333,20 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   color: var(--fg);
 }
 
+.storage-stat[data-level="ok"] .storage-stat-val {
+  color: var(--ok);
+}
+
+.storage-stat[data-level="warn"] .storage-stat-val,
+.storage-stat[data-level="bad"] .storage-stat-val {
+  color: var(--warn);
+}
+
+.storage-stat[data-level] .storage-stat-val {
+  font-family: inherit;
+  font-size: 13px;
+}
+
 .backdrop-custom-row {
   display: flex;
   flex-wrap: wrap;

@@ -131,8 +131,22 @@ pub fn quarantine_proxy_dll(runtime_root: &Path, file_name: &str) -> Result<Stri
 #[serde(rename_all = "camelCase")]
 pub struct AutoTuneResult {
     pub launch: LaunchOptions,
+    /// `settings.ini` changes to apply with it: only on AMD (`0x1002`) and
+    /// Intel (`0x8086`) cards, so NVIDIA settings are never touched.
+    pub settings: settings::Values,
     pub reasons: Vec<String>,
     pub summary: String,
+}
+
+/// The upscaler Auto-Tune picks for a non-NVIDIA card by PCI vendor id:
+/// XeSS (XMX path) on Intel Arc, FSR on AMD. `None` leaves the user's choice
+/// alone (NVIDIA and unknown vendors).
+pub fn vendor_upscaler(vendor_id: Option<u32>) -> Option<&'static str> {
+    match vendor_id {
+        Some(0x8086) => Some("xess"),
+        Some(0x1002) => Some("fsr"),
+        _ => None,
+    }
 }
 
 /// Computes optimal universal DAIRI launch configuration across 4C–32T CPUs,
@@ -208,9 +222,21 @@ pub fn compute_auto_tune(hw: &crate::hardware::Hardware, current: &Config) -> Au
         reasons.push(format!("{}: Universal FSR / XeSS + GPU safety guards active", hw.gpu_arch));
     }
 
+    let mut settings = settings::Values::new();
+    if let Some(upscaler) = vendor_upscaler(hw.vendor_id) {
+        settings.insert("upscaler".into(), upscaler.into());
+        settings.insert("upscaler_mode".into(), "quality".into());
+        reasons.push(format!(
+            "{}: {} Quality upscaling",
+            hw.gpu_arch,
+            if upscaler == "xess" { "XeSS" } else { "FSR" }
+        ));
+    }
+
     let summary = reasons.join(" · ");
     AutoTuneResult {
         launch,
+        settings,
         reasons,
         summary,
     }
@@ -724,6 +750,58 @@ pub fn import_profile_bundle(
     Ok(merged)
 }
 
+/// The snapshot of launcher preferences, `settings.ini` and `bindings.ini`
+/// taken after the last clean play session, beside `launcher-config.json`.
+pub const LAST_GOOD_FILE: &str = "last-good-config.json";
+
+/// A play session long enough to count as a known-good configuration.
+pub const LAST_GOOD_MIN_SECS: u64 = 120;
+
+/// Whether a play session proves its configuration good: it ran at least
+/// [`LAST_GOOD_MIN_SECS`], was not Safe Mode (whose overrides are not the
+/// saved configuration), and ended with a clean exit, no panic and no fault.
+pub fn is_clean_session(exit_ok: bool, safe_mode: bool, panicked: bool, faulted: bool, secs: u64) -> bool {
+    exit_ok && !safe_mode && !panicked && !faulted && secs >= LAST_GOOD_MIN_SECS
+}
+
+/// Snapshots the current configuration as the last good one (the same
+/// OpSec-clean bundle as a profile export: no custom backdrop or unlocker
+/// paths).
+pub fn snapshot_last_good(config: &Config, base: &Path) -> Result<()> {
+    export_profile_bundle(&base.join(LAST_GOOD_FILE), config, base)
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastGoodInfo {
+    pub available: bool,
+    /// Seconds since the Unix epoch when the snapshot was taken.
+    pub saved_at: u64,
+}
+
+pub fn last_good_info(base: &Path) -> LastGoodInfo {
+    let path = base.join(LAST_GOOD_FILE);
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => LastGoodInfo {
+            available: true,
+            saved_at: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs()),
+        },
+        _ => LastGoodInfo::default(),
+    }
+}
+
+/// Restores the last good snapshot, backing up the files it replaces and
+/// keeping this machine's paths ([`import_profile_bundle`]).
+pub fn restore_last_good(current: &Config, base: &Path) -> Result<Config> {
+    let path = base.join(LAST_GOOD_FILE);
+    ensure!(path.is_file(), "No last good configuration yet: play for 2 minutes and exit cleanly first.");
+    import_profile_bundle(&path, current, base)
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageInfo {
@@ -849,9 +927,332 @@ pub fn clear_stale_temp_files(cache_dir: &Path, data_dir: &Path, base: &Path) ->
     inspect_storage(cache_dir, data_dir, base)
 }
 
+/// On, off, or not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Tri {
+    On,
+    Off,
+    Unknown,
+}
+
+impl Tri {
+    fn of(value: Option<bool>) -> Self {
+        match value {
+            Some(true) => Tri::On,
+            Some(false) => Tri::Off,
+            None => Tri::Unknown,
+        }
+    }
+}
+
+/// The DirectStorage store's files as the runtime would find them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StoreState {
+    /// No store yet (the game has not streamed with it).
+    Missing,
+    Healthy,
+    /// Made by another decoder or format: emptied at the next start.
+    Rebuild,
+    /// An index write the last run did not finish: trimmed at the next start.
+    Torn,
+    /// Records whose own CRC does not match: skipped, and their entries
+    /// decoded and stored again as the game runs.
+    Damaged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreHealth {
+    pub state: StoreState,
+    pub entries: u64,
+    pub damaged: u64,
+    pub bytes: u64,
+}
+
+/// The Storage & Streaming Health summary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamingHealth {
+    pub hags: Tri,
+    pub rebar: Tri,
+    pub pagefile: crate::pcsetup::Status,
+    pub store: StoreHealth,
+    /// Files in the active `shader-replace` folder, and those of them not DAIRI's.
+    pub shader_replacements: u64,
+    pub foreign_shader_files: u64,
+}
+
+/// The store's layout (`larp-hle` `dstorage/store.rs`): read here, never written.
+const STORE_MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
+const STORE_HEADER: usize = 48;
+const STORE_KEY: usize = 48;
+const STORE_INDEX_RECORD: usize = STORE_KEY + 8 + 4 + 4 + 4 + 4;
+
+/// CRC-32 (IEEE, as zlib's): the index records' own check.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+/// Reads `dir`'s `data.bin` and `index.bin` as the runtime would at its
+/// start: the two headers, the index's whole records and their CRCs.
+pub fn inspect_store(dir: &Path) -> StoreHealth {
+    use std::io::Read;
+    let mut health = StoreHealth { state: StoreState::Missing, entries: 0, damaged: 0, bytes: 0 };
+    let (data, index) = (dir.join("data.bin"), dir.join("index.bin"));
+    let (Ok(data_len), Ok(mut index_file)) = (fs::metadata(&data).map(|m| m.len()), fs::File::open(&index)) else {
+        return health;
+    };
+    health.bytes = data_len.saturating_add(index_file.metadata().map_or(0, |m| m.len()));
+    let header = |path: &Path| {
+        let mut h = [0u8; STORE_HEADER];
+        fs::File::open(path).and_then(|mut f| f.read_exact(&mut h)).ok().map(|()| h)
+    };
+    let (Some(data_header), Some(index_header)) = (header(&data), header(&index)) else {
+        health.state = StoreState::Rebuild;
+        return health;
+    };
+    if &data_header[..16] != STORE_MAGIC || data_header != index_header {
+        health.state = StoreState::Rebuild;
+        return health;
+    }
+    let mut chunk = vec![0u8; STORE_INDEX_RECORD * 8192];
+    let mut tail = 0usize;
+    let _ = index_file.read_exact(&mut [0u8; STORE_HEADER]);
+    loop {
+        let read = match index_file.read(&mut chunk[tail..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let filled = tail + read;
+        let whole = filled / STORE_INDEX_RECORD * STORE_INDEX_RECORD;
+        for record in chunk[..whole].chunks_exact(STORE_INDEX_RECORD) {
+            let own = u32::from_le_bytes(record[STORE_INDEX_RECORD - 4..].try_into().unwrap_or_default());
+            let offset = u64::from_le_bytes(record[STORE_KEY..STORE_KEY + 8].try_into().unwrap_or_default());
+            if crc32(&record[..STORE_INDEX_RECORD - 4]) != own || offset < STORE_HEADER as u64 || offset >= data_len {
+                health.damaged += 1;
+            } else {
+                health.entries += 1;
+            }
+        }
+        chunk.copy_within(whole..filled, 0);
+        tail = filled - whole;
+    }
+    health.state = if health.damaged > 0 {
+        StoreState::Damaged
+    } else if tail > 0 {
+        StoreState::Torn
+    } else {
+        StoreState::Healthy
+    };
+    health
+}
+
+/// The summary from its parts (the live parts read by [`streaming_health`]).
+pub fn assess_streaming_health(
+    hags_mode: Option<u32>,
+    rebar: Option<bool>,
+    pagefile: crate::pcsetup::Status,
+    store_dir: &Path,
+    shader_dir: Option<&Path>,
+) -> StreamingHealth {
+    let audit = shader_dir.map(crate::pcsetup::audit_shader_replace).unwrap_or_default();
+    StreamingHealth {
+        // A missing override or an unknown mode cannot establish Off.
+        hags: match hags_mode {
+            Some(2) => Tri::On,
+            Some(1) => Tri::Off,
+            _ => Tri::Unknown,
+        },
+        rebar: Tri::of(rebar),
+        pagefile,
+        store: inspect_store(store_dir),
+        shader_replacements: (audit.vodka_files + audit.foreign_files.len()) as u64,
+        foreign_shader_files: audit.foreign_files.len() as u64,
+    }
+}
+
+/// The summary for this PC and `config`.
+pub fn streaming_health(config: &Config, root: &Path) -> StreamingHealth {
+    let shader_dir = crate::pcsetup::resolve_shader_replace_dir(config, root);
+    assess_streaming_health(
+        crate::pcsetup::hags_mode(),
+        crate::pcsetup::rebar(),
+        crate::pcsetup::pagefile_status(),
+        &config.paths.cache_dir.join("dstorage"),
+        shader_dir.as_deref(),
+    )
+}
+
+/// Removes the user's name and profile path from `raw`: `C:\Users\<name>\`
+/// (any drive, either slash), `/home/<name>/`, the profile folder where it
+/// is elsewhere (`D:\Profiles\<name>`), and the name itself.
+pub fn scrub_for_sharing(raw: &str, username: Option<&str>, profile: Option<&str>) -> String {
+    let mut text = raw.to_owned();
+    if let Some(profile) = profile.map(|p| p.trim().trim_end_matches(['\\', '/'])).filter(|p| p.len() >= 4) {
+        for form in [profile.to_owned(), profile.replace('\\', "/")] {
+            let lower = text.to_ascii_lowercase();
+            let needle = form.to_ascii_lowercase();
+            let mut out = String::with_capacity(text.len());
+            let mut pos = 0;
+            while let Some(found) = lower[pos..].find(&needle) {
+                out.push_str(&text[pos..pos + found]);
+                out.push_str("<PROFILE>");
+                pos += found + needle.len();
+            }
+            out.push_str(&text[pos..]);
+            text = out;
+        }
+    }
+    sanitize_bug_report(&text, username)
+}
+
+/// The text of the "Copy Sanitized Diagnostic Bundle" button: the launcher
+/// version, the PC, the health summary, the Setup checks and the end of the
+/// launcher and runtime logs, all of it scrubbed ([`scrub_for_sharing`]).
+pub fn diagnostic_bundle(
+    version: &str,
+    hardware: &str,
+    health: &StreamingHealth,
+    checks: &[(String, String, String)],
+    logs: &[(&str, String)],
+    username: Option<&str>,
+    profile: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "DAIRI diagnostic bundle (user name and profile paths removed)");
+    let _ = writeln!(out, "launcher       {version}");
+    let _ = writeln!(out, "{hardware}");
+    let _ = writeln!(out, "\n[storage & streaming]");
+    let _ = writeln!(out, "hags           {:?}", health.hags);
+    let _ = writeln!(out, "rebar          {:?}", health.rebar);
+    let _ = writeln!(out, "pagefile       {:?}", health.pagefile);
+    let s = &health.store;
+    let _ = writeln!(
+        out,
+        "dstorage store {:?}: {} entries, {} damaged, {} MB",
+        s.state,
+        s.entries,
+        s.damaged,
+        s.bytes >> 20
+    );
+    let _ = writeln!(
+        out,
+        "shader-replace {} files ({} not DAIRI's)",
+        health.shader_replacements, health.foreign_shader_files
+    );
+    let _ = writeln!(out, "\n[setup checks]");
+    for (title, status, detail) in checks {
+        let _ = writeln!(out, "{status:<5} {title}: {detail}");
+    }
+    for (name, tail) in logs {
+        let _ = writeln!(out, "\n[{name} (last lines)]");
+        out.push_str(tail);
+        if !tail.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    scrub_for_sharing(&out, username, profile)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn store_record(offset: u64, damaged: bool) -> Vec<u8> {
+        let mut r = vec![7u8; STORE_KEY];
+        r.extend_from_slice(&offset.to_le_bytes());
+        r.extend_from_slice(&[0u8; 12]);
+        let crc = crc32(&r) ^ u32::from(damaged);
+        r.extend_from_slice(&crc.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn crc32_is_zlibs() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn streaming_health_reads_the_store_as_the_runtime_would() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        assert_eq!(inspect_store(dir).state, StoreState::Missing);
+        let mut header = STORE_MAGIC.to_vec();
+        header.extend_from_slice(&[3u8; 32]);
+        let mut data = header.clone();
+        data.extend_from_slice(&[0u8; 4096]);
+        fs::write(dir.join("data.bin"), &data).unwrap();
+        let mut index = header.clone();
+        for i in 0..3 {
+            index.extend(store_record(48 + i * 100, false));
+        }
+        fs::write(dir.join("index.bin"), &index).unwrap();
+        let healthy = inspect_store(dir);
+        assert_eq!((healthy.state, healthy.entries, healthy.damaged), (StoreState::Healthy, 3, 0));
+        // A record whose CRC is off, and one pointing past the data.
+        index.extend(store_record(48, true));
+        index.extend(store_record(1 << 40, false));
+        fs::write(dir.join("index.bin"), &index).unwrap();
+        let damaged = inspect_store(dir);
+        assert_eq!((damaged.state, damaged.entries, damaged.damaged), (StoreState::Damaged, 3, 2));
+        // A torn last record.
+        let mut torn = header.clone();
+        torn.extend(store_record(48, false));
+        torn.extend_from_slice(&[1, 2, 3]);
+        fs::write(dir.join("index.bin"), &torn).unwrap();
+        assert_eq!(inspect_store(dir).state, StoreState::Torn);
+        // Another decoder's index: rebuilt at the next start.
+        let mut other = STORE_MAGIC.to_vec();
+        other.extend_from_slice(&[4u8; 32]);
+        fs::write(dir.join("index.bin"), &other).unwrap();
+        assert_eq!(inspect_store(dir).state, StoreState::Rebuild);
+
+        let health = assess_streaming_health(Some(2), None, crate::pcsetup::Status::Ok, dir, None);
+        assert_eq!((health.hags, health.rebar), (Tri::On, Tri::Unknown));
+        assert_eq!(assess_streaming_health(Some(1), Some(true), crate::pcsetup::Status::Warn, dir, None).hags, Tri::Off);
+        assert_eq!(assess_streaming_health(Some(0), Some(true), crate::pcsetup::Status::Warn, dir, None).hags, Tri::Unknown);
+        assert_eq!(health.shader_replacements, 0);
+    }
+
+    #[test]
+    fn the_diagnostic_bundle_carries_no_user_name_or_profile_path() {
+        let health = assess_streaming_health(Some(2), Some(true), crate::pcsetup::Status::Ok, Path::new("Z:/none"), None);
+        let checks = vec![(
+            "Game files".to_owned(),
+            "ok".to_owned(),
+            r"C:\Users\JaneDoe\Games\dump is fine".to_owned(),
+        )];
+        let logs = vec![
+            ("launcher.log", "opened c:/users/janedoe/AppData/Local/larp\nuser JaneDoe started\n".to_owned()),
+            ("larp.log", r"cache D:\Profiles\JaneDoe\cache and D:/Profiles/JaneDoe/x".to_owned()),
+        ];
+        let bundle = diagnostic_bundle(
+            "1.5.0",
+            "gpu            Test GPU",
+            &health,
+            &checks,
+            &logs,
+            Some("JaneDoe"),
+            Some(r"D:\Profiles\JaneDoe"),
+        );
+        assert!(!bundle.to_ascii_lowercase().contains("janedoe"), "{bundle}");
+        assert!(!bundle.to_ascii_lowercase().contains(r"profiles\"), "{bundle}");
+        assert!(bundle.contains("<REDACTED>") && bundle.contains("<PROFILE>"));
+        assert!(bundle.contains("dstorage store Missing"));
+        assert!(bundle.contains("hags           On"));
+        assert!(bundle.contains("[launcher.log (last lines)]"));
+    }
 
     #[test]
     fn mod_conflict_guard_detects_dxgi_proxy_and_multiple_trainers() {
@@ -952,6 +1353,47 @@ mod tests {
     }
 
     #[test]
+    fn last_good_snapshot_needs_a_clean_two_minute_session_and_restores_it() {
+        assert!(is_clean_session(true, false, false, false, 120));
+        assert!(!is_clean_session(true, false, false, false, 119));
+        assert!(!is_clean_session(false, false, false, false, 600));
+        assert!(!is_clean_session(true, true, false, false, 600));
+        assert!(!is_clean_session(true, false, true, false, 600));
+        assert!(!is_clean_session(true, false, false, true, 600));
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base");
+        let data = temp.path().join("data");
+        let ini = data.join("7952987A").join("settings.ini");
+        fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        fs::create_dir_all(&base).unwrap();
+        fs::write(&ini, "upscaler = dlss\n").unwrap();
+
+        let mut good = Config::default();
+        good.paths.data_dir = data.clone();
+        good.launch.rt = "off".into();
+        good.save(&base).unwrap();
+        assert!(!last_good_info(&base).available);
+        assert!(restore_last_good(&good, &base).is_err());
+        snapshot_last_good(&good, &base).unwrap();
+        let info = last_good_info(&base);
+        assert!(info.available && info.saved_at > 0);
+
+        // A later bad edit is undone by the restore, with the bad file backed up.
+        fs::write(&ini, "upscaler = fsr\n").unwrap();
+        let mut bad = good.clone();
+        bad.launch.rt = "hardware".into();
+        let restored = restore_last_good(&bad, &base).unwrap();
+        assert_eq!(restored.launch.rt, "off");
+        assert_eq!(fs::read_to_string(&ini).unwrap(), "upscaler = dlss\n");
+        let backups = fs::read_dir(ini.parent().unwrap())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".bak-"))
+            .count();
+        assert_eq!(backups, 1);
+    }
+
+    #[test]
     fn storage_inspector_counts_caches_and_clears_only_stale_temp_files() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("cache");
@@ -1021,6 +1463,16 @@ mod tests {
         assert_eq!(amd.launch.console, "series-x");
         assert_eq!(amd.launch.dlss_preset, "default");
         assert!(!amd.launch.use_mfg_unlocker);
+        assert_eq!(amd.settings.get("upscaler").map(String::as_str), Some("fsr"));
+
+        // Intel Arc A770 16 GB -> XeSS Quality; NVIDIA settings are never touched.
+        let arc = compute_auto_tune(&mk_hw("Intel(R) Arc(TM) A770 Graphics", 0x8086, 0x56A0, 16, 32, 16, 8, false), &cfg);
+        assert_eq!(arc.settings.get("upscaler").map(String::as_str), Some("xess"));
+        assert_eq!(arc.settings.get("upscaler_mode").map(String::as_str), Some("quality"));
+        assert_eq!(arc.launch.dlss_preset, "default");
+        assert!(low.settings.is_empty() && high.settings.is_empty());
+        assert_eq!(vendor_upscaler(Some(0x10DE)), None);
+        assert_eq!(vendor_upscaler(None), None);
 
         // Session analyzer flags submit-ahead saturation on 8C/16T hosts.
         let log = "INFO frame fps=19.3 prep_ms=18.3 thin_wait_ms=38.2 used_mb=10062\n[HLE-WATCHDOG] stalled\n";

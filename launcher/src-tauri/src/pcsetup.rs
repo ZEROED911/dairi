@@ -567,6 +567,51 @@ fn hw_sch_mode() -> Option<u32> {
     None
 }
 
+/// Hardware-accelerated GPU scheduling's `HwSchMode` (2 on, 1 off).
+pub(crate) fn hags_mode() -> Option<u32> {
+    hw_sch_mode()
+}
+
+/// The pagefile check's status (the Setup tab's "Windows pagefile").
+pub(crate) fn pagefile_status() -> Status {
+    check_pagefile(&facts()).status
+}
+
+/// Whether the high-performance GPU has GPU upload heaps, the large
+/// (Resizable) BAR as D3D12 exposes it; `None` where it cannot be asked
+/// (an older Windows or driver, or no D3D12 card).
+#[cfg(windows)]
+pub(crate) fn rebar() -> Option<bool> {
+    use windows::Win32::Graphics::{
+        Direct3D::D3D_FEATURE_LEVEL_12_0,
+        Direct3D12::{D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16, D3D12CreateDevice, ID3D12Device},
+        Dxgi::{CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6},
+    };
+    // SAFETY: plain DXGI/D3D12 queries into structs of their own size; the
+    // device is released when it goes out of scope.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory1().ok()?;
+        let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok()?;
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+        let device = device?;
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                std::mem::size_of_val(&options) as u32,
+            )
+            .ok()?;
+        Some(options.GPUUploadHeapSupported.as_bool())
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn rebar() -> Option<bool> {
+    None
+}
+
 fn check_hags(facts: &Facts) -> Option<Check> {
     (facts.vendor == 0x10de).then(|| hags_check(hw_sch_mode()))
 }

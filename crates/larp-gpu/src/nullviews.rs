@@ -16,7 +16,7 @@
 //! views of a stage's lists, root views).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use crate::FastMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -196,10 +196,10 @@ struct Totals {
     entries: [u64; REASONS],
     binds: [u64; REASONS],
     /// Entries by program (stage and hash), by why; since the last line.
-    programs: HashMap<String, [u64; REASONS]>,
+    programs: FastMap<String, [u64; REASONS]>,
     /// Lines logged in full, in all and per program (since the start).
     logged: u64,
-    logged_by: HashMap<String, u64>,
+    logged_by: FastMap<String, u64>,
 }
 
 static TOTALS: Mutex<Option<Totals>> = Mutex::new(None);
@@ -207,8 +207,8 @@ static TOTALS: Mutex<Option<Totals>> = Mutex::new(None);
 static BUFFER_TOTALS: Mutex<Option<Totals>> = Mutex::new(None);
 /// Entries read raw through a structured view ([`MISMATCH`]), by program,
 /// and root views made null, by program and why; since the last line.
-static MISMATCH_TOTALS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
-static ROOT_TOTALS: Mutex<Option<HashMap<String, [u64; REASONS]>>> = Mutex::new(None);
+static MISMATCH_TOTALS: Mutex<Option<FastMap<String, u64>>> = Mutex::new(None);
+static ROOT_TOTALS: Mutex<Option<FastMap<String, [u64; REASONS]>>> = Mutex::new(None);
 
 /// Typed buffer views made, since the last line: not on an element of
 /// their copy, made on a buffer of the same bytes on the grid
@@ -257,7 +257,7 @@ pub(crate) fn root_made(stage: &str, hash: &str) {
         return;
     }
     let mut t = ROOT_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-    t.get_or_insert_with(HashMap::new).entry(format!("{stage} {hash}")).or_default()
+    t.get_or_insert_with(FastMap::default).entry(format!("{stage} {hash}")).or_default()
         [usize::from(why).min(REASONS - 1)] += 1;
 }
 /// Stage binds counted, for the line's denominator.
@@ -270,7 +270,7 @@ pub(crate) fn end(stage: &str, hash: &str) {
     let mismatched = MISMATCH_STAGE.replace(0);
     if mismatched > 0 {
         let mut t = MISMATCH_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-        *t.get_or_insert_with(HashMap::new).entry(format!("{stage} {hash}")).or_default() += mismatched;
+        *t.get_or_insert_with(FastMap::default).entry(format!("{stage} {hash}")).or_default() += mismatched;
     }
     let buffers = BUFFER_STAGE.with_borrow_mut(std::mem::take);
     if !buffers.is_empty() {
@@ -392,7 +392,7 @@ pub(crate) fn line(frames: f64) {
     );
     let mut mismatched: Vec<(String, u64)> = {
         let mut t = MISMATCH_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-        t.get_or_insert_with(HashMap::new).drain().collect()
+        t.get_or_insert_with(FastMap::default).drain().collect()
     };
     mismatched.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let entries: u64 = mismatched.iter().map(|m| m.1).sum();
@@ -423,7 +423,7 @@ pub(crate) fn line(frames: f64) {
         .collect();
     let mut roots: Vec<(String, [u64; REASONS])> = {
         let mut t = ROOT_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-        t.get_or_insert_with(HashMap::new).drain().collect()
+        t.get_or_insert_with(FastMap::default).drain().collect()
     };
     roots.sort_unstable_by(|a, b| b.1.iter().sum::<u64>().cmp(&a.1.iter().sum::<u64>()).then_with(|| a.0.cmp(&b.0)));
     let top: Vec<String> = roots

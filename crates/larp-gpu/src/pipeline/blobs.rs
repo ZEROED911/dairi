@@ -581,6 +581,10 @@ struct Counts {
     /// more).
     queue_bytes_peak: AtomicU64,
     no_room: AtomicU64,
+    /// Blobs a worker wrote itself once the queue stayed full, and blobs a
+    /// title thread queued in the overflow allowance ([`OVERFLOW_SHARE`]).
+    written_inline: AtomicU64,
+    overflowed: AtomicU64,
     room_wait: Timed,
     write: Timed,
     get_blob: Timed,
@@ -604,6 +608,8 @@ static COUNTS: Counts = Counts {
     queue_peak: AtomicU64::new(0),
     queue_bytes_peak: AtomicU64::new(0),
     no_room: AtomicU64::new(0),
+    written_inline: AtomicU64::new(0),
+    overflowed: AtomicU64::new(0),
     room_wait: Timed::new(),
     write: Timed::new(),
     get_blob: Timed::new(),
@@ -831,6 +837,26 @@ fn queue_cap(headroom: Option<u64>) -> u64 {
     headroom.map_or(QUEUE_CAP, |h| (h / 8).clamp(QUEUE_FLOOR, QUEUE_CAP))
 }
 
+/// The share of the cap a title thread may queue past it (a quarter): its
+/// blobs never wait for room, and before this every one of them that met a
+/// full queue was dropped and compiled again on the next run (several warm
+/// restarts in a row to settle the cache after a large first session).
+const OVERFLOW_SHARE: u64 = 4;
+
+/// What becomes of a blob that found no room in its thread's patience.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoRoom {
+    /// A pipeline worker writes it itself: it is off the title's threads,
+    /// and waiting longer only held its blob in memory anyway.
+    WriteHere,
+    /// A title thread queues it in the overflow allowance if that has room.
+    Overflow,
+}
+
+fn no_room_fallback(patience: Duration) -> NoRoom {
+    if patience.is_zero() { NoRoom::Overflow } else { NoRoom::WriteHere }
+}
+
 /// Set by [`save_soon`]: the next writer to take a job appends the list of
 /// the title's creations first, ahead of the entries queued before it.
 static CREATED_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -907,6 +933,25 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     if waited >= Duration::from_millis(1) {
         COUNTS.room_wait.add(waited);
     }
+    let room = room
+        || match no_room_fallback(patience) {
+            NoRoom::WriteHere => {
+                // Written here, not queued: no bytes counted, no queue entry.
+                if let Some(dir) = entries() {
+                    write(dir, disk_index(dir), name, &blob, replace);
+                    COUNTS.written_inline.fetch_add(1, Relaxed);
+                    return;
+                }
+                false
+            }
+            NoRoom::Overflow => {
+                let overflowed = QUEUED_BYTES.acquire(len, cap.saturating_add(cap / OVERFLOW_SHARE), Duration::ZERO);
+                if overflowed {
+                    COUNTS.overflowed.fetch_add(1, Relaxed);
+                }
+                overflowed
+            }
+        };
     if !room {
         if COUNTS.no_room.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
@@ -1144,6 +1189,8 @@ fn say(at: &str) {
         queue_peak = COUNTS.queue_peak.load(Relaxed),
         queue_peak_mb = format_args!("{:.1}", COUNTS.queue_bytes_peak.load(Relaxed) as f64 / 1e6),
         not_kept_no_room = COUNTS.no_room.load(Relaxed),
+        written_by_workers_when_full = COUNTS.written_inline.load(Relaxed),
+        queued_in_overflow = COUNTS.overflowed.load(Relaxed),
         waits_for_room = %COUNTS.room_wait.text(),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
@@ -1168,6 +1215,24 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_writer_queue_no_longer_drops_worker_or_title_blobs() {
+        // Workers (with patience) write a blob themselves; title threads overflow.
+        assert_eq!(no_room_fallback(ROOM_PATIENCE), NoRoom::WriteHere);
+        assert_eq!(no_room_fallback(Duration::ZERO), NoRoom::Overflow);
+        // The overflow allowance takes a title blob the plain cap refuses,
+        // and stays bounded: a quarter of the cap past it.
+        let gate = ByteGate::new();
+        let cap = 64u64;
+        assert!(gate.acquire(60, cap, Duration::ZERO));
+        assert!(!gate.acquire(8, cap, Duration::ZERO));
+        assert!(gate.acquire(8, cap + cap / OVERFLOW_SHARE, Duration::ZERO));
+        assert!(!gate.acquire(16, cap + cap / OVERFLOW_SHARE, Duration::ZERO));
+        assert_eq!(gate.queued(), 68);
+        gate.release(68);
+        assert_eq!(gate.queued(), 0);
+    }
 
     #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {

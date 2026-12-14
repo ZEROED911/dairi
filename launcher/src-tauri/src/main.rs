@@ -495,6 +495,60 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
 }
 
 #[tauri::command]
+async fn streaming_health(state: State<'_, Launcher>, config: Config) -> Reply<power::StreamingHealth> {
+    let root = runtime_root(&state, &config);
+    async_runtime::spawn_blocking(move || power::streaming_health(&config, &root))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn diagnostic_bundle(state: State<'_, Launcher>, config: Config) -> Reply<String> {
+    let root = runtime_root(&state, &config);
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        let hw = hardware::detect();
+        let hardware = format!(
+            "gpu            {} (vendor {:#06x}, {} GB)\nram            {} GB, {} logical cores\nos             {}",
+            hw.gpu.as_deref().unwrap_or("unknown"),
+            hw.vendor_id.unwrap_or(0),
+            hw.vram_bytes.map_or(0, |b| b >> 30),
+            hw.total_ram_bytes.map_or(0, |b| b >> 30),
+            hw.logical_cores,
+            hw.os,
+        );
+        let health = power::streaming_health(&config, &root);
+        // The preset check compares the Setup tab's choice, not known here.
+        let checks: Vec<(String, String, String)> = pcsetup::run_checks(&config, &root, "", "")
+            .into_iter()
+            .filter(|c| c.id != "preset")
+            .map(|c| (c.title.to_owned(), format!("{:?}", c.status).to_ascii_lowercase(), c.detail))
+            .collect();
+        let crashes = [config.paths.data_dir.as_path(), root.as_path()]
+            .into_iter()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| process::read_tail(&dir.join("7952987A").join("crashes.log"), 16 * 1024))
+            .find(|text| !text.is_empty())
+            .unwrap_or_default();
+        let logs = [
+            ("launcher.log", process::read_tail(&base.join("logs").join("launcher.log"), 48 * 1024)),
+            ("crashes.log", crashes),
+        ];
+        power::diagnostic_bundle(
+            updater::CURRENT_VERSION,
+            &hardware,
+            &health,
+            &checks,
+            &logs,
+            std::env::var("USERNAME").ok().as_deref(),
+            std::env::var("USERPROFILE").ok().as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
     pcsetup::find_saves(&data_dir, extra.as_deref())
 }
@@ -607,6 +661,20 @@ fn import_profile(state: State<'_, Launcher>, config: Config, path: PathBuf) -> 
 }
 
 #[tauri::command]
+fn last_good_config(state: State<'_, Launcher>) -> power::LastGoodInfo {
+    power::last_good_info(&state.base)
+}
+
+#[tauri::command]
+fn restore_last_good_config(state: State<'_, Launcher>, config: Config) -> Reply<Config> {
+    reply((|| {
+        ensure!(!state.runner.busy(), "Stop DAIRI before restoring a configuration.");
+        let _lock = state.settings_io.lock().unwrap();
+        power::restore_last_good(&config, &state.base)
+    })())
+}
+
+#[tauri::command]
 fn storage_info(state: State<'_, Launcher>, config: Config) -> power::StorageInfo {
     power::inspect_storage(&config.paths.cache_dir, &config.paths.data_dir, &state.base)
 }
@@ -697,11 +765,15 @@ fn main() {
             list_benchmarks,
             export_profile,
             import_profile,
+            last_good_config,
+            restore_last_good_config,
             storage_info,
             clear_stale_temp,
             open_link,
             pc_checks,
             pc_fix,
+            streaming_health,
+            diagnostic_bundle,
             find_saves,
             import_saves,
         ])
