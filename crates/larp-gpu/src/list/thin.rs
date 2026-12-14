@@ -1286,19 +1286,22 @@ fn threads() -> usize {
     crate::thread_budget().translate_workers.clamp(1, MOST_THREADS)
 }
 
-/// Parses translator thread priority (`DAIRI_DEFER_PRIORITY=normal|above_normal`).
-/// Defaults to `normal` (`false`) so translator workers never preempt the title's
-/// own recording, logic, or heap-copy threads.
+/// Parses translator thread priority (`LARP_DEFER_LISTS_PRIORITY`, or the
+/// older `DEFER_PRIORITY` / `THIN_PRIORITY`, `=above_normal|normal`).
+/// Defaults to `above_normal` (`true`): the list translation is on the
+/// frame's critical path, and at `normal` the BELOW_NORMAL streaming and
+/// pipeline workers' bursts still took cores from it (`thin_wait_ms`
+/// spikes of 62-795 ms in the field). `normal`, `0`, `off`, `false` or
+/// `no` keeps the translators at normal priority.
 fn defer_priority_boost(override_raw: Option<&str>) -> bool {
-    match override_raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("above_normal" | "above-normal" | "high" | "1" | "on" | "true" | "yes") => true,
-        _ => false,
-    }
+    let value = override_raw.map(|v| crate::env_value_unquoted(v).to_ascii_lowercase());
+    !matches!(value.as_deref(), Some("normal" | "0" | "off" | "false" | "no"))
 }
 
 fn start() {
     let n = threads();
-    let prio_raw = crate::env_var("DEFER_PRIORITY")
+    let prio_raw = crate::env_var("DEFER_LISTS_PRIORITY")
+        .or_else(|_| crate::env_var("DEFER_PRIORITY"))
         .or_else(|_| crate::env_var("THIN_PRIORITY"))
         .ok();
     let boost_prio = defer_priority_boost(prio_raw.as_deref());
@@ -2546,12 +2549,23 @@ mod upload_tests {
         assert_eq!(threads_for(12, Some("999")), MOST_THREADS);
         assert_eq!(threads_for(12, Some("0")), 5);
 
-        assert!(!defer_priority_boost(None));
-        assert!(!defer_priority_boost(Some("normal")));
-        assert!(!defer_priority_boost(Some("0")));
         assert!(defer_priority_boost(Some("above_normal")));
         assert!(defer_priority_boost(Some("ABOVE_NORMAL")));
         assert!(defer_priority_boost(Some("1")));
+    }
+
+    #[test]
+    fn translator_threads_run_above_normal_unless_set_to_normal() {
+        use super::defer_priority_boost;
+        // Unset: above normal, ahead of the BELOW_NORMAL streaming workers.
+        assert!(defer_priority_boost(None));
+        for raw in ["above_normal", "above-normal", "high", "1", "on", "\"above_normal\"", "", "bogus"] {
+            assert!(defer_priority_boost(Some(raw)), "{raw}");
+        }
+        // LARP_DEFER_LISTS_PRIORITY=normal (quoted or not) keeps them at normal.
+        for raw in ["normal", "NORMAL", " normal ", "\"normal\"", "'normal'", "0", "off", "false", "no"] {
+            assert!(!defer_priority_boost(Some(raw)), "{raw}");
+        }
     }
 
     #[test]
