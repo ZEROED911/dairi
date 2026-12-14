@@ -1,5 +1,63 @@
 # Changelog
 
+## 1.7.0
+
+The v1.6.0 field run (901 s): 18.2 fps average, prep 19.5 ms, 26 severe
+hitches, against 21.6 fps, prep 15.4 ms and 10 hitches at the build
+before it. Prep spikes of 61-130 ms came with 5.4 GB of the card's memory
+unused. This release reverts the experiment that cost the most and moves
+texture creation, texture reads and memory scans off the submitting
+thread.
+
+### Frame Preparation
+- **CPU-bound send bypass is opt-in again.** `DAIRI_EXP_SENDPREP_CPU_BOUND`
+  is off by default; the A/B run had it at 18.2 fps against 21.6 fps
+  without it. `LARP_SEND_AS_PREPARED` is unchanged, and
+  `DAIRI_EXP_THIN_SHARDS8` and `DAIRI_EXP_THIN_FAST_PROMOTE` stay on
+  (thin_wait_ms 6.6 to 3.6 ms).
+- **Mip textures made by a pool.** The host textures of streamed mip
+  handles are made ahead by 2-4 `larp-mips-textures` threads (a quarter of
+  the logical processors) sharing one queue, now 1,024 deep (was one
+  thread, 512). The submitting thread makes far fewer itself.
+- **Texture reads by a pool.** Registry textures are read and detiled by
+  2-4 `larp-textures` threads (was one). The drain on the submitting
+  thread reads only what none of them reached, and starts from the newest
+  end, so it no longer waits behind the threads at every texture.
+- **Memory scans off the submitting thread.** The every-8-frames look at
+  textures with levels still missing (up to 256 textures, `VirtualQuery`
+  per 64 KiB block) runs on its own `larp-textures-watch` thread instead
+  of inside the frame's preparation.
+
+### Memory & Residency
+- **Kept textures scale with the card.**
+  - Under 10 GiB of budget: 128-512 MiB, as before.
+  - 10-14 GiB: up to 1 GiB.
+  - 14 GiB and more: up to 2 GiB, halved at memory pressure 1 and back
+    to 512 MiB above it.
+  - `LARP_KEPT_MIPS_MB` still wins.
+- **GPU detile scratch scales with the card.** 4 arenas of 8 MiB under
+  11 GiB, 6 up to 14 GiB, 8 from there (was 2). Bursts of block-compressed
+  mips no longer fall back to CPU detiling after the second piece.
+- **One paging fence.** Textures made resident in the background share
+  one monotonic fence. Each submission waits on it at most once per queue
+  (was one wait per pending texture).
+
+### Scheduling
+- **Translators at normal priority** on CPUs with fewer than 20 logical
+  processors (above normal from 20). `LARP_DEFER_LISTS_PRIORITY` still
+  overrides.
+- **Urgent DirectStorage reads at normal priority.** Reads from high and
+  real-time priority queues run at NORMAL, so world and vehicle streaming
+  is not starved. Other reads stay at BELOW_NORMAL.
+
+### Diagnostics
+- **New `SESSION SUMMARY` counters:**
+  - `mips_inline`: mip textures the submitting thread made itself;
+  - `tex_inline`: textures the drain read itself;
+  - `gpu_detiles` and `cpu_detiles`;
+  - `detile_no_scratch`;
+  - `residency_waits` and `residency_cpu_waits`.
+
 ## 1.6.0
 
 ### Texture & World Streaming
