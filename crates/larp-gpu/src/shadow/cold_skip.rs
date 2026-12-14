@@ -12,7 +12,6 @@
 //! every page [`fresh`]. While that mark has not moved, no page of the chunk
 //! can be stale, so the chunk is skipped in O(1).
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// Pages of a chunk: 2 MiB of 64 KiB pages.
@@ -37,11 +36,32 @@ pub(crate) fn fresh(taken: u64, write: u64) -> bool {
     taken != 0 && write <= taken
 }
 
+/// Pages of a stripe: the 64 MiB of address space a journal shard's lock
+/// covers at once (`crate::watch` `JOURNAL_PAGE_STRIPE_SHIFT`).
+const STRIPE_PAGES: usize = 1024;
+/// Chunks of a stripe.
+const STRIPE_CHUNKS: usize = STRIPE_PAGES / CHUNK_PAGES;
+
+/// A stripe's written pages and chunk marks, flat: page `i` of the stripe at
+/// `pages[i]` (0: none), chunk `c` at `marks[c]` (0: none).
+struct Stripe {
+    index: usize,
+    pages: Box<[u64]>,
+    marks: [u64; STRIPE_CHUNKS],
+}
+
 /// A journal shard's written pages (`page -> asking`) together with per-2 MiB
 /// chunk write marks when `LARP_COLD_SKIP` is active.
+///
+/// Kept per 64 MiB stripe in flat arrays (8 KiB of pages and 256 bytes of
+/// marks a stripe the title wrote in), found by a binary search of the
+/// shard's few stripes, the last one used first. They were two ordered maps
+/// of every page ever written, which never shrink: each note under the
+/// shard's write lock walked a tree of all of them.
 pub(crate) struct Written {
-    pages: BTreeMap<usize, u64>,
-    marks: BTreeMap<usize, u64>,
+    stripes: Vec<Stripe>,
+    /// The stripe noted last, an index of `stripes`.
+    last: usize,
     notes: u64,
 }
 
@@ -49,8 +69,8 @@ impl Written {
     /// Creates an empty journal shard.
     pub(crate) const fn new() -> Self {
         Written {
-            pages: BTreeMap::new(),
-            marks: BTreeMap::new(),
+            stripes: Vec::new(),
+            last: 0,
             notes: 0,
         }
     }
@@ -60,53 +80,123 @@ impl Written {
         self.note(page, asking, mode() != 0)
     }
 
+    /// The asking `page` was last found written at, if any.
+    #[cfg(test)]
+    pub(crate) fn asking(&self, page: usize) -> Option<u64> {
+        let i = self.stripes.binary_search_by_key(&(page / STRIPE_PAGES), |s| s.index).ok()?;
+        let w = self.stripes[i].pages[page % STRIPE_PAGES];
+        (w != 0).then_some(w)
+    }
+
     /// Clears tracked pages and chunk marks overlapping `[first, last)` in tests.
     #[cfg(test)]
     pub(crate) fn clear_range(&mut self, first: usize, last: usize) {
         if first >= last {
             return;
         }
-        let keys: Vec<usize> = self.pages.range(first..last).map(|(&p, _)| p).collect();
-        for p in keys {
-            self.pages.remove(&p);
+        let (chunk_lo, chunk_hi) = (first / CHUNK_PAGES, last.div_ceil(CHUNK_PAGES));
+        for st in &mut self.stripes {
+            let base = st.index * STRIPE_PAGES;
+            for page in first.max(base)..last.min(base + STRIPE_PAGES) {
+                st.pages[page - base] = 0;
+            }
+            for c in 0..STRIPE_CHUNKS {
+                let chunk = base / CHUNK_PAGES + c;
+                if (chunk_lo..chunk_hi).contains(&chunk) {
+                    st.marks[c] = 0;
+                }
+            }
         }
-        let chunks = first / CHUNK_PAGES..last.div_ceil(CHUNK_PAGES);
-        let mark_keys: Vec<usize> = self.marks.range(chunks).map(|(&c, _)| c).collect();
-        for c in mark_keys {
-            self.marks.remove(&c);
+    }
+
+    /// The stripe of index `index`, made if new.
+    fn stripe(&mut self, index: usize) -> &mut Stripe {
+        if self.stripes.get(self.last).is_none_or(|s| s.index != index) {
+            self.last = match self.stripes.binary_search_by_key(&index, |s| s.index) {
+                Ok(i) => i,
+                Err(i) => {
+                    self.stripes.insert(
+                        i,
+                        Stripe {
+                            index,
+                            pages: vec![0; STRIPE_PAGES].into_boxed_slice(),
+                            marks: [0; STRIPE_CHUNKS],
+                        },
+                    );
+                    i
+                }
+            };
         }
+        &mut self.stripes[self.last]
     }
 
     fn note(&mut self, page: usize, asking: u64, mark: bool) -> Option<u64> {
-        if mark {
+        let notes = if mark {
             self.notes += 1;
-            self.marks.insert(page / CHUNK_PAGES, self.notes);
+            Some(self.notes)
+        } else {
+            None
+        };
+        let st = self.stripe(page / STRIPE_PAGES);
+        let i = page % STRIPE_PAGES;
+        if let Some(n) = notes {
+            st.marks[i / CHUNK_PAGES] = n;
         }
-        self.pages.insert(page, asking)
+        let prior = std::mem::replace(&mut st.pages[i], asking);
+        (prior != 0).then_some(prior)
+    }
+
+    /// Whether a page of `[first, last)` written `(page, asking)` meets
+    /// `pred`, asked in page order until one does.
+    pub(crate) fn any_in(&self, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> bool {
+        if first >= last {
+            return false;
+        }
+        let (lo, hi) = (first / STRIPE_PAGES, (last - 1) / STRIPE_PAGES);
+        let from = self.stripes.partition_point(|s| s.index < lo);
+        self.stripes[from..].iter().take_while(|s| s.index <= hi).any(|st| {
+            let base = st.index * STRIPE_PAGES;
+            let (a, b) = (first.max(base) - base, last.min(base + STRIPE_PAGES) - base);
+            st.pages[a..b].iter().enumerate().any(|(i, &w)| w != 0 && pred(base + a + i, w))
+        })
     }
 
     /// Appends `[first, last)` written `(page, asking)` entries into `out` and,
-    /// when `marks` is `Some`, appends the covering `(chunk, mark)` pairs.
+    /// when `marks` is `Some`, appends the covering `(chunk, mark)` pairs, both
+    /// in order.
     pub(crate) fn extend_noted(
         &self,
         first: usize,
         last: usize,
-        marks: Option<&mut Vec<(usize, u64)>>,
+        mut marks: Option<&mut Vec<(usize, u64)>>,
         out: &mut Vec<(usize, u64)>,
     ) {
-        if let Some(marks) = marks {
-            let chunks = first / CHUNK_PAGES..last.div_ceil(CHUNK_PAGES);
-            marks.extend(self.marks.range(chunks).map(|(&c, &m)| (c, m)));
+        if first >= last {
+            return;
         }
-        out.extend(self.pages.range(first..last).map(|(&p, &w)| (p, w)));
-    }
-}
-
-impl std::ops::Deref for Written {
-    type Target = BTreeMap<usize, u64>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.pages
+        let (lo, hi) = (first / STRIPE_PAGES, (last - 1) / STRIPE_PAGES);
+        let (chunk_lo, chunk_hi) = (first / CHUNK_PAGES, last.div_ceil(CHUNK_PAGES));
+        let from = self.stripes.partition_point(|s| s.index < lo);
+        for st in self.stripes[from..].iter().take_while(|s| s.index <= hi) {
+            let base = st.index * STRIPE_PAGES;
+            if let Some(marks) = marks.as_deref_mut() {
+                let first_chunk = base / CHUNK_PAGES;
+                let (a, b) = (chunk_lo.max(first_chunk), chunk_hi.min(first_chunk + STRIPE_CHUNKS));
+                marks.extend(
+                    (a..b)
+                        .map(|chunk| (chunk, st.marks[chunk - first_chunk]))
+                        .filter(|&(_, m)| m != 0),
+                );
+            }
+            let (a, b) = (first.max(base) - base, last.min(base + STRIPE_PAGES) - base);
+            out.extend(
+                st.pages[a..b]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &w)| w != 0)
+                    .map(|(i, &w)| (base + a + i, w)),
+            );
+        }
     }
 }
 
@@ -178,6 +268,7 @@ impl<'a> Chunks<'a> {
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     struct Rig {
         pages: Range<usize>,
@@ -386,6 +477,79 @@ mod tests {
         noted.clear();
         w.extend_noted(0, 32, Some(&mut marks), &mut noted);
         assert_eq!(marks, [(0, 3)]);
-        assert_eq!(w.get(&33), Some(&9), "read as the map it holds");
+        assert_eq!(w.asking(33), Some(9));
+        assert_eq!(w.asking(34), None);
+    }
+
+    /// Pages across stripes, notes out of order, ranges cut anywhere: the
+    /// flat stripes give what an ordered map of every note gives.
+    #[test]
+    fn the_stripes_answer_as_an_ordered_map_does() {
+        let mut w = Written::new();
+        let mut pages: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut marks: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let mut notes = 0;
+        for asking in 1..20_000u64 {
+            // Five stripes far apart, as a shard's are (64 shards apart).
+            let page = [3usize, 67, 131, 4096, 70_000][next(5)] * STRIPE_PAGES + next(STRIPE_PAGES);
+            let mark = next(4) != 0;
+            assert_eq!(w.note(page, asking, mark), pages.insert(page, asking));
+            if mark {
+                notes += 1;
+                marks.insert(page / CHUNK_PAGES, notes);
+            }
+            if asking % 97 == 0 {
+                let a = page.saturating_sub(next(3000));
+                let b = page + next(3000);
+                let (mut got_marks, mut got) = (Vec::new(), Vec::new());
+                w.extend_noted(a, b, Some(&mut got_marks), &mut got);
+                let want: Vec<_> = pages.range(a..b).map(|(&p, &v)| (p, v)).collect();
+                let want_marks: Vec<_> =
+                    marks.range(a / CHUNK_PAGES..b.div_ceil(CHUNK_PAGES)).map(|(&c, &m)| (c, m)).collect();
+                assert_eq!(got, want);
+                assert_eq!(got_marks, want_marks);
+                let past = asking.saturating_sub(500);
+                assert_eq!(w.any_in(a, b, |_, v| v > past), want.iter().any(|&(_, v)| v > past));
+            }
+        }
+    }
+
+    /// `cargo test --release -p larp-gpu --lib cold_skip -- --ignored --nocapture`:
+    /// nanoseconds a note, the ordered map of every page written against the
+    /// flat stripes, with the pages of 4 GiB of title memory written.
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn timing_of_notes() {
+        let pages = 65_536usize;
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let order: Vec<usize> = (0..1_000_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x % pages as u64) as usize
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let (mut map, mut map_marks) = (BTreeMap::new(), BTreeMap::new());
+        for (n, &p) in order.iter().enumerate() {
+            map_marks.insert(p / CHUNK_PAGES, n as u64);
+            std::hint::black_box(map.insert(p, n as u64 + 1));
+        }
+        let before = started.elapsed().as_nanos() as f64 / order.len() as f64;
+        let started = std::time::Instant::now();
+        let mut w = Written::new();
+        for (n, &p) in order.iter().enumerate() {
+            std::hint::black_box(w.note(p, n as u64 + 1, true));
+        }
+        let now = started.elapsed().as_nanos() as f64 / order.len() as f64;
+        println!("a note: ordered maps {before:.1} ns, flat stripes {now:.1} ns");
     }
 }

@@ -870,7 +870,7 @@ pub(crate) fn clean_ahead_or_journal(
         let lo = first.max(stripe << JOURNAL_PAGE_STRIPE_SHIFT);
         let hi = last.min((stripe + 1) << JOURNAL_PAGE_STRIPE_SHIFT);
         let j = journal_shard_read(stripe & (JOURNAL_SHARDS - 1));
-        if j.range(lo..hi).any(|(_, &w)| w > last_asked) {
+        if j.any_in(lo, hi, |_, w| w > last_asked) {
             return None;
         }
     }
@@ -904,13 +904,13 @@ pub(crate) fn asked_any(
     let s1 = (last - 1) >> JOURNAL_PAGE_STRIPE_SHIFT;
     if s0 == s1 {
         let j = journal_shard_read(journal_shard(first));
-        return Some(j.range(first..last).any(|(&p, &w)| pred(p, w)));
+        return Some(j.any_in(first, last, &mut pred));
     }
     for stripe in s0..=s1 {
         let lo = first.max(stripe << JOURNAL_PAGE_STRIPE_SHIFT);
         let hi = last.min((stripe + 1) << JOURNAL_PAGE_STRIPE_SHIFT);
         let j = journal_shard_read(stripe & (JOURNAL_SHARDS - 1));
-        if j.range(lo..hi).any(|(&p, &w)| pred(p, w)) {
+        if j.any_in(lo, hi, &mut pred) {
             return Some(true);
         }
     }
@@ -1067,7 +1067,7 @@ pub(crate) fn clean_guarded_or_journal(
         let lo = first.max(stripe << JOURNAL_PAGE_STRIPE_SHIFT);
         let hi = last.min((stripe + 1) << JOURNAL_PAGE_STRIPE_SHIFT);
         let j = journal_shard_read(stripe & (JOURNAL_SHARDS - 1));
-        if j.range(lo..hi).any(|(_, &w)| w > last_asked) {
+        if j.any_in(lo, hi, |_, w| w > last_asked) {
             return None;
         }
     }
