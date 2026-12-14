@@ -2292,7 +2292,7 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        self.limit = kept_limit(f.target(), crate::cardmem::pressure_level(), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2372,9 +2372,37 @@ impl Store {
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling.
-fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+/// The kept-texture ceiling for a card whose memory target is `target`, at
+/// streaming pressure level `pressure` (`crate::cardmem`). An explicit
+/// launch limit (`LARP_KEPT_MIPS_MB`, `cap`) takes precedence.
+///
+/// A share of the target, between 128 MiB and a bound set by the card's
+/// size, so that a large card keeps textures it already streamed instead
+/// of dropping and reading them again. A 16 GB card used to be held to
+/// 512 MiB with 5.4 GB of its memory unused:
+/// - under 10 GiB (8 GB cards): a 24th, up to 512 MiB, as before;
+/// - 10 to 14 GiB (12 GB cards): a 12th, up to 1 GiB;
+/// - 14 GiB and more (16-24 GB cards): a 7th, up to 2 GiB.
+///
+/// Under pressure the bound shrinks: at level 1 to half (never under
+/// 512 MiB), at level 2 or more to the small cards' 512 MiB.
+fn kept_limit(target: u64, pressure: u32, cap: Option<u64>) -> u64 {
+    const GIB: u64 = 1 << 30;
+    const SMALL_MOST: u64 = 512 << 20;
+    if let Some(cap) = cap {
+        return cap;
+    }
+    let (share, most) = match target {
+        t if t >= 14 * GIB => (7, 2048 << 20),
+        t if t >= 10 * GIB => (12, 1024 << 20),
+        _ => (24, SMALL_MOST),
+    };
+    let most = match pressure {
+        0 => most,
+        1 => (most / 2).max(SMALL_MOST),
+        _ => SMALL_MOST,
+    };
+    (target / share).clamp(128 << 20, most)
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -4173,11 +4201,29 @@ mod kept_limit_tests {
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
-        assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
-        assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+        const MB: u64 = 1 << 20;
+        // Small cards as before: an 8 GB card's 7.5 GiB target keeps 320 MiB.
+        assert_eq!(kept_limit(0, 0, None), 128 * MB);
+        assert_eq!(kept_limit(7680 * MB, 0, None), 320 * MB);
+        assert_eq!(kept_limit(9 << 30, 0, None), 384 * MB);
+        // A 12 GB card (about 11 GiB target): a 12th, up to 1 GiB.
+        assert_eq!(kept_limit(11 << 30, 0, None), (11 << 30) / 12);
+        assert!(kept_limit(11 << 30, 0, None) > 900 * MB);
+        assert_eq!(kept_limit(13 << 30, 0, None), 1024 * MB);
+        // The field's 16 GB card: a 15,284 MB budget less its 1/32 margin.
+        let target_16gb = (15284 * MB) - (15284 * MB) / 32;
+        assert_eq!(kept_limit(target_16gb, 0, None), 2048 * MB);
+        assert_eq!(kept_limit(u64::MAX, 0, None), 2048 * MB);
+        // Pressure shrinks the bound: half at level 1, 512 MiB at 2+.
+        assert_eq!(kept_limit(target_16gb, 1, None), 1024 * MB);
+        assert_eq!(kept_limit(target_16gb, 2, None), 512 * MB);
+        assert_eq!(kept_limit(13 << 30, 1, None), 512 * MB);
+        assert_eq!(kept_limit(7680 * MB, 1, None), 320 * MB);
+        assert_eq!(kept_limit(7680 * MB, 3, None), 320 * MB);
+        // LARP_KEPT_MIPS_MB still wins, pressure or not.
+        assert_eq!(kept_limit(7680 * MB, 0, Some(0)), 0);
+        assert_eq!(kept_limit(7680 * MB, 0, Some(1024 * MB)), 1024 * MB);
+        assert_eq!(kept_limit(target_16gb, 2, Some(3000 * MB)), 3000 * MB);
     }
 }
 
