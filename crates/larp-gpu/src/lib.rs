@@ -317,9 +317,20 @@ pub fn env_var(name: &str) -> Result<String, std::env::VarError> {
     }
 }
 
+/// A `DAIRI_*` value as meant: trimmed, and out of one pair of matching
+/// surrounding quotes (`"1"` or `'1'`), so `KEY="1"` typed into a launcher's
+/// Custom Env or a shell reads as `KEY=1`. Quoted values read as off
+/// before, which turned three experiments off in a field A/B run.
+pub fn env_value_unquoted(value: &str) -> &str {
+    let value = value.trim();
+    let quoted = value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"')) || (value.starts_with('\'') && value.ends_with('\'')));
+    if quoted { value[1..value.len() - 1].trim() } else { value }
+}
+
 /// Whether a `DAIRI_EXP_*` value turns its experiment on.
 fn exp_value_on(value: &str) -> bool {
-    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    matches!(env_value_unquoted(value).to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
 /// Whether the default-off experiment `DAIRI_EXP_<name>` is on ("1", "on",
@@ -340,7 +351,7 @@ fn exp_flags_in(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
     let mut on: Vec<String> = vars
         .filter(|(k, _)| k.to_ascii_uppercase().starts_with("DAIRI_EXP_"))
         .filter_map(|(k, v)| {
-            let value = v.trim();
+            let value = env_value_unquoted(&v);
             if exp_value_on(value) {
                 Some(k)
             } else if value.is_empty() || matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
@@ -356,7 +367,7 @@ fn exp_flags_in(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
 
 fn enabled_by_default(name: &str) -> bool {
     !env_var(name).is_ok_and(|value| {
-        let value = value.trim();
+        let value = env_value_unquoted(&value);
         value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false")
     })
 }
@@ -364,6 +375,47 @@ fn enabled_by_default(name: &str) -> bool {
 #[cfg(test)]
 mod env_var_tests {
     use super::*;
+
+    #[test]
+    fn quoted_and_unquoted_exp_values_read_the_same() {
+        for (raw, plain) in [
+            ("\"1\"", "1"),
+            ("'1'", "1"),
+            (" \" on \" ", "on"),
+            ("\"8\"", "8"),
+            ("1", "1"),
+            ("\"", "\""),
+            ("\"1'", "\"1'"),
+            ("''", ""),
+            ("\"a\"b\"", "a\"b"),
+        ] {
+            assert_eq!(env_value_unquoted(raw), plain, "{raw}");
+        }
+        for on in ["\"1\"", "'1'", "\"true\"", "'yes'", "\"On\""] {
+            assert!(exp_value_on(on), "{on}");
+        }
+        for off in ["\"0\"", "'off'", "\"\"", "\"1'"] {
+            assert!(!exp_value_on(off), "{off}");
+        }
+        // The field run's three flags, quoted: listed by name as on.
+        let vars = [
+            ("DAIRI_EXP_SENDPREP_CPU_BOUND", "\"1\""),
+            ("DAIRI_EXP_THIN_FAST_PROMOTE", "\"1\""),
+            ("DAIRI_EXP_THIN_SHARDS8", "'1'"),
+            ("DAIRI_EXP_DSTORAGE_SLOTS", "\"8\""),
+            ("DAIRI_EXP_OFF_QUOTED", "\"0\""),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        assert_eq!(
+            exp_flags_in(vars.into_iter()),
+            [
+                "DAIRI_EXP_DSTORAGE_SLOTS=8",
+                "DAIRI_EXP_SENDPREP_CPU_BOUND",
+                "DAIRI_EXP_THIN_FAST_PROMOTE",
+                "DAIRI_EXP_THIN_SHARDS8"
+            ]
+        );
+    }
 
     #[test]
     fn exp_flags_list_only_dairi_exp_variables_turned_on() {

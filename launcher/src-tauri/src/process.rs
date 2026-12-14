@@ -361,10 +361,20 @@ fn parse_custom_env(raw: &str) -> Vec<(String, String)> {
                 }
             });
         if valid_key && !val.contains('\0') {
-            pairs.push((key.to_owned(), val.trim().to_owned()));
+            pairs.push((key.to_owned(), unquote_env_value(val).to_owned()));
         }
     }
     pairs
+}
+
+/// A Custom Env value as meant: trimmed, and out of one pair of matching
+/// surrounding quotes, so `KEY="1"` and `KEY='1'` pass `1` as `KEY=1` does
+/// (the quotes reached dairi.exe as part of the value before).
+fn unquote_env_value(value: &str) -> &str {
+    let value = value.trim();
+    let quoted = value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"')) || (value.starts_with('\'') && value.ends_with('\'')));
+    if quoted { value[1..value.len() - 1].trim() } else { value }
 }
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
@@ -2093,6 +2103,27 @@ mod tests {
         );
         assert!(active_exp_overrides(Vec::new(), child.get_envs()).len() == 2);
         assert!(active_exp_overrides([("PATH".to_owned(), "x".to_owned())], []).is_empty());
+    }
+
+    #[test]
+    fn custom_env_strips_matching_quotes_so_quoted_and_plain_values_match() {
+        let parsed = parse_custom_env(
+            "DAIRI_EXP_SENDPREP_CPU_BOUND=\"1\"\nDAIRI_EXP_THIN_SHARDS8='1'\nDAIRI_EXP_THIN_FAST_PROMOTE = \" 1 \" \nDAIRI_EXP_DSTORAGE_SLOTS=8\nHALF=\"1\nMIXED=\"1'\nEMPTY=\"\"\nINNER=a\"b\"c\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                ("DAIRI_EXP_SENDPREP_CPU_BOUND".into(), "1".into()),
+                ("DAIRI_EXP_THIN_SHARDS8".into(), "1".into()),
+                ("DAIRI_EXP_THIN_FAST_PROMOTE".into(), "1".into()),
+                ("DAIRI_EXP_DSTORAGE_SLOTS".into(), "8".into()),
+                ("HALF".into(), "\"1".into()),
+                ("MIXED".into(), "\"1'".into()),
+                ("EMPTY".into(), "".into()),
+                ("INNER".into(), "a\"b\"c".into()),
+            ]
+        );
+        assert_eq!(unquote_env_value("\""), "\"");
     }
 
     #[test]

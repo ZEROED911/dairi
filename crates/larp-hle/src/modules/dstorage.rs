@@ -580,9 +580,10 @@ fn decode_slots(workers: usize, overridden: Option<usize>) -> usize {
     overridden.map_or(workers, |n| n.min(workers))
 }
 
-/// `DAIRI_EXP_DSTORAGE_SLOTS`'s value: a count of 1 to 16, else none.
+/// `DAIRI_EXP_DSTORAGE_SLOTS`'s value: a count of 1 to 16, quoted or not,
+/// else none.
 fn slots_override(value: Option<&str>) -> Option<usize> {
-    value?.trim().parse::<usize>().ok().filter(|n| (1..=16).contains(n))
+    larp_gpu::env_value_unquoted(value?).parse::<usize>().ok().filter(|n| (1..=16).contains(n))
 }
 
 /// A counting gate over the decodes ([`decode_slots`]).
@@ -2052,10 +2053,10 @@ mod queue_tests {
     #[test]
     fn the_dstorage_slots_experiment_sets_the_count_for_ab_runs() {
         assert_eq!(slots_override(None), None);
-        for (value, n) in [("4", 4), (" 8 ", 8), ("12", 12), ("1", 1), ("16", 16)] {
+        for (value, n) in [("4", 4), (" 8 ", 8), ("12", 12), ("1", 1), ("16", 16), ("\"8\"", 8), ("'12'", 12)] {
             assert_eq!(slots_override(Some(value)), Some(n), "{value}");
         }
-        for bad in ["0", "17", "-1", "eight", ""] {
+        for bad in ["0", "17", "-1", "eight", "", "\"\"", "\"8'"] {
             assert_eq!(slots_override(Some(bad)), None, "{bad}");
         }
         // The count asked for caps the default, within the workers.
