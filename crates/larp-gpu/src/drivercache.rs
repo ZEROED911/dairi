@@ -5,6 +5,18 @@ use std::time::{Duration, Instant};
 
 /// Looks for views, then the thread ends.
 const LOOKS: u32 = 5;
+/// Looks in a row that find no driver cache view after which the thread
+/// ends early: each look walks the whole address space (3.5 s in the field
+/// during play), and a process with no DXCache views mapped by then (a
+/// driver that does not map them, or another vendor's card) never gains one.
+const EMPTY_LOOKS_TO_STOP: u32 = 2;
+
+/// Whether the worker looks again after a look that found `views` driver
+/// cache views, `empty` counting the empty looks in a row so far.
+fn look_again(empty: &mut u32, views: usize) -> bool {
+    *empty = if views == 0 { *empty + 1 } else { 0 };
+    *empty < EMPTY_LOOKS_TO_STOP
+}
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
 
@@ -58,6 +70,7 @@ fn run(every: u64, trim: bool) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
     }
     let mut done: Vec<CacheView> = Vec::new();
+    let mut empty = 0;
     for look in 1..=LOOKS {
         std::thread::sleep(Duration::from_secs(every));
         let t0 = Instant::now();
@@ -112,6 +125,12 @@ fn run(every: u64, trim: bool) {
             skipped,
             t0.elapsed().as_millis(),
         );
+        if look < LOOKS && !look_again(&mut empty, views.len()) {
+            tracing::info!(
+                "driver shader cache (LARP_DRIVER_CACHE_TRIM): no views in {EMPTY_LOOKS_TO_STOP} looks in a row; no more looks"
+            );
+            return;
+        }
     }
 }
 
@@ -317,6 +336,24 @@ fn take_out(view: &CacheView) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_empty_looks_in_a_row_end_the_walks_early() {
+        // The field log: 0 views every look. Looks 1 and 2 run, 3-5 never do.
+        let mut empty = 0;
+        assert!(look_again(&mut empty, 0), "after look 1");
+        assert!(!look_again(&mut empty, 0), "after look 2: stop");
+        // One empty look between views goes on; views reset the count.
+        let mut empty = 0;
+        assert!(look_again(&mut empty, 3));
+        assert!(look_again(&mut empty, 0));
+        assert!(look_again(&mut empty, 2));
+        assert!(look_again(&mut empty, 0));
+        assert!(!look_again(&mut empty, 0));
+        // Views every look: all LOOKS run.
+        let mut empty = 0;
+        assert!((1..LOOKS).all(|_| look_again(&mut empty, 4)));
+    }
 
     #[test]
     fn names_the_driver_cache() {
