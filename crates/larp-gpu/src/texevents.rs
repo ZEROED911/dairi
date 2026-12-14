@@ -1299,6 +1299,15 @@ fn read_claimed(late: &Late, by_drain: bool) {
 const READERS_QUEUE_MOST: usize = 4096;
 
 #[test]
+fn the_filled_watch_looks_every_eight_frames() {
+    assert!(watch_due(8, 0));
+    assert!(!watch_due(7, 0));
+    assert!(!watch_due(107, 100));
+    assert!(watch_due(108, 100));
+    assert!(!watch_due(5, u64::MAX - 1));
+}
+
+#[test]
 fn texture_readers_are_a_pool_of_two_to_four_threads() {
     assert_eq!(texture_readers(8), 2);
     assert_eq!(texture_readers(12), 3);
@@ -1884,16 +1893,42 @@ fn filled_read(late: &Late, before: u32) {
     with_queue(|q| q.remakes.extend(slots));
 }
 
-/// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
-/// lacked levels are looked at again, and one with more levels there now
-/// is read again, as an event of the same view would ([`placed`]).
-fn filled_watch() {
+/// Whether a look at the lacking textures is due at `frame`, the last at
+/// `last`.
+fn watch_due(frame: u64, last: u64) -> bool {
+    frame >= last.saturating_add(WATCH_FRAMES)
+}
+
+/// Has [`filled_watch`] run on its own thread (`larp-textures-watch`), at
+/// a drain ([`take`]). It looked at up to [`WATCH_MOST`] textures' memory
+/// (`VirtualQuery` by 64 KiB block, `complete_from`) under the event lock
+/// the title's threads take, on the submitting thread inside the frame's
+/// preparation, every [`WATCH_FRAMES`] frames; its reads again were then
+/// read by the same drain. A look under way is not asked again. With no
+/// thread, the drain looks as before.
+fn ask_filled_watch() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
     let last = LAST.load(Relaxed);
-    if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+    if !watch_due(frame, last) || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    static WATCH: OnceLock<Option<crate::workpool::WorkPool<u64>>> = OnceLock::new();
+    let watch = WATCH.get_or_init(|| {
+        crate::workpool::WorkPool::start_with("larp-textures-watch", 1, 1, crate::host::frame_thread, filled_watch, || {})
+    });
+    match watch {
+        Some(watch) => {
+            let _ = watch.give(frame);
+        }
+        None => filled_watch(frame),
+    }
+}
+
+/// At `frame`: the entries whose last read lacked levels are looked at
+/// again, and one with more levels there now is read again, as an event of
+/// the same view would ([`placed`]).
+fn filled_watch(frame: u64) {
     let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
     let mut done = Vec::new();
     for address in addresses {
@@ -4471,9 +4506,9 @@ pub(crate) fn take() -> Option<Drained> {
     let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
-    // the texture thread has not reached, and waits for the one it is in.
+    // the texture threads have not reached, and waits for those they are in.
     if filled_on() {
-        filled_watch();
+        ask_filled_watch();
     }
     let (pending, mut mirrors, unbind, mut remakes) = loop {
         let taken = with_queue(|q| {
