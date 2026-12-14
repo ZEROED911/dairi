@@ -1358,7 +1358,7 @@ fn burst_step(level: u32, installed: u32) -> u32 {
 
 /// Spare arenas to keep made ahead at burst level `level`: [`SPARES`], and
 /// one more for each arena a frame took up recently, at most
-/// [`SPARES_MOST`] (bounded upload memory: 6 of 32 MiB).
+/// [`SPARES_MOST`] (bounded upload memory: 8 of 32 MiB).
 fn spare_target(level: u32) -> usize {
     (SPARES + level.div_ceil(8) as usize).min(SPARES_MOST)
 }
@@ -1434,12 +1434,24 @@ static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 
 /// Spare arenas kept at the least ([`Queue::spares`]): each holds 32 MiB of a
 /// heap of upload memory. Under a sustained burst more are kept
-/// ([`spare_target`]), up to [`SPARES_MOST`].
-const SPARES: usize = 2;
-const SPARES_MOST: usize = 6;
+/// ([`spare_target`]), up to [`SPARES_MOST`]. Four at the least (128 MiB):
+/// a high-speed streaming burst took both of two before the next was made.
+const SPARES: usize = 4;
+const SPARES_MOST: usize = 8;
 /// How long a cut short of room waits for another thread's arena before it
-/// makes one itself (a creation that never ends must not stop the uploads).
-const ARENA_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// makes one itself. A creation that never ends must not stop the uploads,
+/// and two seconds of waiting showed as a freeze at high driving speed.
+const ARENA_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+/// The longest one wait for another thread's arena lasts before the cut
+/// looks again.
+const ARENA_WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long the next wait for another thread's arena lasts, `waited` into the
+/// cut's wait: what is left of [`ARENA_WAIT`] (at least a millisecond), never
+/// more than [`ARENA_WAIT_SLICE`].
+fn arena_wait_slice(waited: std::time::Duration) -> std::time::Duration {
+    ARENA_WAIT.saturating_sub(waited).clamp(std::time::Duration::from_millis(1), ARENA_WAIT_SLICE)
+}
 
 /// What a cut short of arena room does ([`upload_then`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1557,8 +1569,9 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                     q.burst.installed = q.burst.installed.saturating_add(1);
                 }
                 Short::Wait => {
+                    let waited = waiting.map_or(std::time::Duration::ZERO, |at| at.elapsed());
                     g = ARENA_MADE
-                        .wait_timeout(g, std::time::Duration::from_millis(100))
+                        .wait_timeout(g, arena_wait_slice(waited))
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
                 }
@@ -5864,7 +5877,25 @@ mod filled_tests {
 
 #[cfg(test)]
 mod arena_tests {
-    use super::{ARENA, SPARES, SPARES_MOST, Short, ahead, burst_step, short, spare_target};
+    use super::{ARENA, ARENA_WAIT, SPARES, SPARES_MOST, Short, ahead, arena_wait_slice, burst_step, short, spare_target};
+
+    #[test]
+    fn a_cut_short_of_room_waits_at_most_50_ms_and_four_spares_are_kept() {
+        use std::time::Duration;
+        assert_eq!(ARENA_WAIT, Duration::from_millis(50));
+        assert_eq!((SPARES, SPARES_MOST), (4, 8));
+        // The wait is cut to what is left of the 50 ms, never a 100 ms slice.
+        assert_eq!(arena_wait_slice(Duration::ZERO), Duration::from_millis(50));
+        assert_eq!(arena_wait_slice(Duration::from_millis(30)), Duration::from_millis(20));
+        // Past it, a millisecond at most before the cut makes its own arena.
+        assert_eq!(arena_wait_slice(Duration::from_millis(50)), Duration::from_millis(1));
+        assert_eq!(arena_wait_slice(Duration::from_secs(5)), Duration::from_millis(1));
+        // Waited out: the cut makes the arena itself.
+        assert_eq!(short(0, true, true), Short::Make);
+        // Idle, four spares are kept made ahead; a burst never passes eight.
+        assert_eq!(spare_target(0), 4);
+        assert_eq!(spare_target(u32::MAX), 8);
+    }
 
     #[test]
     fn a_cut_short_of_room_takes_a_spare_then_waits_then_makes() {
@@ -5900,7 +5931,7 @@ mod arena_tests {
         // Three arenas a frame: up at once, to five spares.
         let mut level = burst_step(0, 3);
         assert_eq!(spare_target(level), SPARES + 3);
-        // A burst past the bound keeps the bound (6 x 32 MiB of upload memory).
+        // A burst past the bound keeps the bound (8 x 32 MiB of upload memory).
         assert_eq!(spare_target(burst_step(level, 40)), SPARES_MOST);
         // Quiet frames ease the target back one spare every eight frames.
         for _ in 0..8 {
