@@ -1773,6 +1773,23 @@ static SL_REARM_GRACE: AtomicU32 = AtomicU32::new(0);
 static SL_PENDING_REARM: AtomicU32 = AtomicU32::new(0);
 const SL_POST_REARM_GRACE: u32 = 5;
 
+/// When the title's last frame reached Streamline's path, and the frames
+/// whose history was dropped after a hitch ([`hitch_resets_history`]).
+static SL_LAST_FRAME: Mutex<Option<Instant>> = Mutex::new(None);
+static HITCH_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// Streamline resets its own frame timer past 100 ms between frames
+/// ("Frame rate over 100.00ms"), but still optical-flows between the frames
+/// either side of the gap: roads and objects warp. Past this the layer drops
+/// the frame before and sets the constants' reset itself.
+const HITCH_RESET_MS: f64 = 90.0;
+
+/// Whether the time from the title's frame before (`before`) to this one is
+/// a hitch DLSS-G must not generate across.
+fn hitch_resets_history(before: Option<Instant>, now: Instant) -> bool {
+    before.is_some_and(|before| now.saturating_duration_since(before).as_secs_f64() * 1e3 > HITCH_RESET_MS)
+}
+
 #[inline]
 const fn encode_pending_rearm(count: u32, grace: u32) -> u32 {
     let clamped = if count < 1 { 1 } else if count > 3 { 3 } else { count };
@@ -2093,6 +2110,9 @@ fn streamline_frame(
         return false;
     }
     TITLE_FRAMES.fetch_add(1, Relaxed);
+    let arrived = Instant::now();
+    let before = held(&SL_LAST_FRAME).replace(arrived);
+    let hitched = hitch_resets_history(before, arrived);
     let inputs = held(&SUBMITTED).take();
     let frame = crate::reflex::presenting_frame();
     let mut earlier = held(&SL_EARLIER);
@@ -2141,6 +2161,15 @@ fn streamline_frame(
     }
     if focus_regained {
         *earlier = None;
+    }
+    if hitched && earlier.take().is_some() {
+        let n = HITCH_RESETS.fetch_add(1, Relaxed) + 1;
+        let gap_ms = before.map_or(0.0, |b| arrived.saturating_duration_since(b).as_secs_f64() * 1e3);
+        if n <= 3 {
+            tracing::info!(gap_ms = format_args!("{gap_ms:.1}"), "DLSS frame generation: reset after a hitch (said 3 times)");
+        } else {
+            tracing::debug!(gap_ms = format_args!("{gap_ms:.1}"), resets = n, "DLSS frame generation: reset after a hitch");
+        }
     }
     let reset = inputs.reset || earlier.is_none();
     let before = earlier.unwrap_or(view);
@@ -2603,6 +2632,25 @@ mod tests {
             UiPrepMode::CompositeClearSdr
         );
         assert_eq!(select_ui_prep_mode(&[(3840, 2160, 28, true)], [1920, 1080], true, true, None), UiPrepMode::CompositeHdrPq);
+    }
+
+    #[test]
+    fn a_frame_gap_past_90_ms_resets_frame_generation_history() {
+        use super::hitch_resets_history;
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // The first frame has nothing to compare with: no reset of its own.
+        assert!(!hitch_resets_history(None, t0));
+        // 30 fps, 16 fps (the live 61-70 ms frames) and right at 90 ms: kept.
+        assert!(!hitch_resets_history(Some(t0), at(33)));
+        assert!(!hitch_resets_history(Some(t0), at(70)));
+        assert!(!hitch_resets_history(Some(t0), at(90)));
+        // Past 90 ms, before Streamline's own 100 ms timer reset: dropped.
+        assert!(hitch_resets_history(Some(t0), at(91)));
+        assert!(hitch_resets_history(Some(t0), at(869)));
+        // A clock read out of order never counts as a gap.
+        assert!(!hitch_resets_history(Some(at(50)), t0));
     }
 
     #[test]
