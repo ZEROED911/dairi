@@ -239,6 +239,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
+use crate::workpool::{Given, WorkPool};
 
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
@@ -858,6 +859,20 @@ fn split_drain<T>(
     pace(ops, bytes, keys, used, budget)
 }
 
+/// Host textures the drain had to make itself (`Host::mips_send`: not made
+/// ahead), since the start, in every build (the session summary's
+/// `mips_inline`): each is a texture creation inside the frame's
+/// preparation.
+static INLINE_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_inline() {
+    INLINE_TOTAL.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn inline_total() -> u64 {
+    INLINE_TOTAL.load(Relaxed)
+}
+
 /// Ops left for a later frame by the upload budget since the start, in
 /// every build (the session summary's `mips_paced`).
 static PACED_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -940,7 +955,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => {
             let h = shape.as_deref().and_then(Hosted::for_handle);
-            // Pre-create the D3D12 host texture on `larp-mips-textures` immediately
+            // Pre-create the D3D12 host texture on `larp-mips-textures-*` immediately
             // while dstorage reads + detiles (5-20 ms head start) so Host::mips_send
             // does not stall on D3D12MA::CreateResource (larpcity #3092).
             if let Some(ref hosted) = h {
@@ -1537,15 +1552,23 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
 
     // One bounded queue per helper. On a small CPU, a full queue or a
     // failed thread start, normal inline resolution covers the remainder.
-    static HELPERS: OnceLock<Vec<Ahead<Vec<Arc<Hosted>>>>> = OnceLock::new();
+    static HELPERS: OnceLock<Vec<WorkPool<Vec<Arc<Hosted>>>>> = OnceLock::new();
     let helpers = HELPERS.get_or_init(|| {
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         (0..burst_workers(cpus))
-            .filter_map(|_| Ahead::start("larp-mips-burst", 1, |batch: Vec<Arc<Hosted>>| {
-                for h in batch {
-                    let _ = h.texture(crate::texevents::Maker::Drain);
-                }
-            }))
+            .filter_map(|_| {
+                WorkPool::start(
+                    "larp-mips-burst",
+                    1,
+                    1,
+                    |batch: Vec<Arc<Hosted>>| {
+                        for h in batch {
+                            let _ = h.texture(crate::texevents::Maker::Drain);
+                        }
+                    },
+                    early_panicked,
+                )
+            })
             .collect()
     });
     let share = pending.len().div_ceil(helpers.len() + 1);
@@ -1569,13 +1592,23 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
 }
 
 /// Has `hosted`'s host texture made ahead of the drain that records its
-/// upload (`Host::mips_send`), on one dedicated thread (`Ahead`).
+/// upload (`Host::mips_send`), by a pool of threads sharing one queue
+/// ([`WorkPool`], [`texture_makers`]). One thread fell behind under driving
+/// bursts: its queue filled (`EARLY_FULL`) and the drain then made every
+/// texture it had not reached itself, inside the frame's preparation.
 fn made_ahead(hosted: &Arc<Hosted>) {
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
-    static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
+    static MAKER: OnceLock<Option<WorkPool<Arc<Hosted>>>> = OnceLock::new();
+    let maker = MAKER.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let pool = WorkPool::start("larp-mips-textures", texture_makers(cpus), EARLY_MOST as usize, make_early, early_panicked);
+        if let Some(pool) = &pool {
+            tracing::info!(threads = pool.workers(), queued_most = EARLY_MOST, "mips: host textures made ahead by a pool");
+        }
+        pool
+    });
     let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
     if given != Given::Queued {
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
@@ -1607,59 +1640,26 @@ fn make_early(hosted: Arc<Hosted>) {
     hosted.early_dealt_with();
 }
 
-const EARLY_MOST: u64 = 512;
+/// Textures queued to be made ahead, and made ahead but not drained yet,
+/// at most (twice the 512 of one thread: the pool makes them faster).
+const EARLY_MOST: u64 = 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Given {
-    Queued,
-    Full,
-    Stopped,
+/// The threads making the mip handles' textures ahead on a CPU of `cpus`
+/// logical processors ([`crate::workpool::workers_for`]: 2 to 4).
+fn texture_makers(cpus: usize) -> usize {
+    crate::workpool::workers_for(cpus)
 }
 
-struct Ahead<T> {
-    to: std::sync::mpsc::SyncSender<T>,
-    name: &'static str,
-    stop_said: std::sync::atomic::AtomicBool,
+fn early_panicked() {
+    add(EARLY_PANICKED, 1);
 }
 
-impl<T: Send + 'static> Ahead<T> {
-    fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
-        let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
-        let run = move || {
-            larp_tracy::thread_name(name);
-            let mut panics = 0u64;
-            while let Ok(thing) = from.recv() {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
-                    panics += 1;
-                    if panics == 1 {
-                        tracing::error!("{name}: its work panicked; it goes on with the next (said once; counted)");
-                    }
-                    add(EARLY_PANICKED, 1);
-                }
-            }
-        };
-        match std::thread::Builder::new().name(name.into()).spawn(run) {
-            Ok(_) => Some(Ahead { to, name, stop_said: Default::default() }),
-            Err(e) => {
-                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
-                None
-            }
-        }
-    }
-
-    fn give(&self, thing: T) -> Given {
-        match self.to.try_send(thing) {
-            Ok(()) => Given::Queued,
-            Err(std::sync::mpsc::TrySendError::Full(_)) => Given::Full,
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                if !self.stop_said.swap(true, Relaxed) {
-                    let name = self.name;
-                    tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
-                }
-                Given::Stopped
-            }
-        }
-    }
+#[test]
+fn texture_makers_are_a_pool_of_two_to_four_threads() {
+    assert_eq!(texture_makers(8), 2);
+    assert_eq!(texture_makers(16), 4);
+    assert_eq!(texture_makers(32), 4);
+    assert!(EARLY_MOST >= 1024);
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.

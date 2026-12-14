@@ -1812,7 +1812,7 @@ impl SessionStats {
     }
 
     /// The `SESSION SUMMARY` line, for A/B runs read from `launcher.log`.
-    fn line(&self, severe_hitches: u64, streaming: StreamingWaits, exp_flags: &[String]) -> String {
+    fn line(&self, severe_hitches: u64, streaming: &[(&str, u64)], exp_flags: &[String]) -> String {
         let mut sorted = self.fps.clone();
         sorted.sort_by(f32::total_cmp);
         let at = |share: f64| {
@@ -1823,7 +1823,7 @@ impl SessionStats {
         format!(
             "SESSION SUMMARY: secs={:.0} frames={} fps_avg={fps_avg:.1} fps_med={:.1} fps_p10={:.1} prep_ms={:.1} \
              thin_wait_ms={:.1} heapfeed_ms={:.1} gpu_wait_ms={:.1} draws_avg={:.0} severe_hitches={severe_hitches} \
-             mips_paced={} dstorage_waits={} dstorage_wait_ms={:.0} exp_flags=[{}]",
+             {}exp_flags=[{}]",
             self.secs,
             self.frames,
             at(0.5),
@@ -1833,22 +1833,23 @@ impl SessionStats {
             per_frame[2],
             per_frame[3],
             per_frame[4],
-            streaming.mips_paced,
-            streaming.dstorage_waits,
-            streaming.dstorage_wait_us as f64 / 1e3,
+            streaming.iter().map(|(name, n)| format!("{name}={n} ")).collect::<String>(),
             exp_flags.join(","),
         )
     }
 }
 
-/// Streaming stalls over the session, for the summary: mip uploads left for
-/// a later frame by the upload budget (`crate::mips`), and DirectStorage
-/// decodes that waited for a decode slot, with their microseconds waited.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct StreamingWaits {
-    mips_paced: u64,
-    dstorage_waits: u64,
-    dstorage_wait_us: u64,
+/// Streaming counters over the session, for the summary, in its order:
+/// mip uploads left for a later frame by the upload budget and host
+/// textures the drain made itself (`crate::mips`), and DirectStorage
+/// decodes that waited for a decode slot, with the ms waited.
+fn streaming_counters() -> Vec<(&'static str, u64)> {
+    vec![
+        ("mips_paced", crate::mips::paced_total()),
+        ("mips_inline", crate::mips::inline_total()),
+        ("dstorage_waits", DSTORAGE_WAITS[0].load(Ordering::Relaxed)),
+        ("dstorage_wait_ms", DSTORAGE_WAITS[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
+    ]
 }
 
 static DSTORAGE_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1875,11 +1876,7 @@ pub fn log_session_summary() {
             .unwrap_or_else(|e| e.into_inner())
             .line(
                 SEVERE_HITCHES.load(Ordering::Relaxed),
-                StreamingWaits {
-                    mips_paced: crate::mips::paced_total(),
-                    dstorage_waits: DSTORAGE_WAITS[0].load(Ordering::Relaxed),
-                    dstorage_wait_us: DSTORAGE_WAITS[1].load(Ordering::Relaxed),
-                },
+                &streaming_counters(),
                 &crate::exp_flags_on(),
             );
         tracing::info!("{line}");
@@ -8347,6 +8344,9 @@ impl Host {
             let key = std::sync::Arc::as_ptr(hosted) as usize;
             if let Some(&i) = seen_idx.get(&key) {
                 return Some(i);
+            }
+            if hosted.made().is_none() && !hosted.unmade() {
+                crate::mips::note_inline();
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
@@ -18113,7 +18113,7 @@ mod mips_retire_batch_tests {
     fn session_summary_line_aggregates_seconds_into_one_ab_line() {
         let mut s = super::SessionStats::new();
         // Nothing counted: zeros, never a division by zero.
-        let none = super::StreamingWaits::default();
+        let none: &[(&str, u64)] = &[("mips_paced", 0), ("dstorage_waits", 0), ("dstorage_wait_ms", 0)];
         assert_eq!(
             s.line(0, none, &[]),
             "SESSION SUMMARY: secs=0 frames=0 fps_avg=0.0 fps_med=0.0 fps_p10=0.0 prep_ms=0.0 thin_wait_ms=0.0 \
@@ -18129,7 +18129,7 @@ mod mips_retire_batch_tests {
         // A second without frames (a pause) is not counted.
         s.second(1.0, 0.0, [99.0; 5]);
         assert_eq!(s.frames, 150);
-        let streaming = super::StreamingWaits { mips_paced: 412, dstorage_waits: 37, dstorage_wait_us: 1_234_567 };
+        let streaming: &[(&str, u64)] = &[("mips_paced", 412), ("dstorage_waits", 37), ("dstorage_wait_ms", 1235)];
         let line = s.line(
             3,
             streaming,
@@ -18144,6 +18144,17 @@ mod mips_retire_batch_tests {
         // The 10th percentile reaches the slow second once it is a tenth or more.
         s.second(1.0, 6.0, [0.0; 5]);
         assert!(s.line(0, none, &[]).contains("fps_p10=6.0"));
+    }
+
+    #[test]
+    fn session_summary_names_every_streaming_counter_in_order() {
+        let names: Vec<&str> = super::streaming_counters().iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["mips_paced", "mips_inline", "dstorage_waits", "dstorage_wait_ms"]);
+        let s = super::SessionStats::new();
+        let line = s.line(0, &super::streaming_counters(), &[]);
+        for name in names {
+            assert!(line.contains(&format!(" {name}=")), "{name} missing: {line}");
+        }
     }
 
     #[test]
