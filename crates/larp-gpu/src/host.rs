@@ -1812,7 +1812,9 @@ impl SessionStats {
     }
 
     /// The `SESSION SUMMARY` line, for A/B runs read from `launcher.log`.
-    fn line(&self, severe_hitches: u64, streaming: &[(&str, u64)], exp_flags: &[String]) -> String {
+    /// `lows`: the frame rates of the slowest 1% and 0.1% of frames
+    /// ([`frame_time_lows`]).
+    fn line(&self, severe_hitches: u64, lows: [f64; 2], streaming: &[(&str, u64)], exp_flags: &[String]) -> String {
         let mut sorted = self.fps.clone();
         sorted.sort_by(f32::total_cmp);
         let at = |share: f64| {
@@ -1821,13 +1823,15 @@ impl SessionStats {
         let fps_avg = if self.secs > 0.0 { self.frames as f64 / self.secs } else { 0.0 };
         let per_frame = self.totals.map(|t| if self.frames > 0 { t / self.frames as f64 } else { 0.0 });
         format!(
-            "SESSION SUMMARY: secs={:.0} frames={} fps_avg={fps_avg:.1} fps_med={:.1} fps_p10={:.1} prep_ms={:.1} \
-             thin_wait_ms={:.1} heapfeed_ms={:.1} gpu_wait_ms={:.1} draws_avg={:.0} severe_hitches={severe_hitches} \
-             {}exp_flags=[{}]",
+            "SESSION SUMMARY: secs={:.0} frames={} fps_avg={fps_avg:.1} fps_med={:.1} fps_p10={:.1} fps_low1={:.1} \
+             fps_low01={:.1} prep_ms={:.1} thin_wait_ms={:.1} heapfeed_ms={:.1} gpu_wait_ms={:.1} draws_avg={:.0} \
+             severe_hitches={severe_hitches} {}exp_flags=[{}]",
             self.secs,
             self.frames,
             at(0.5),
             at(0.1),
+            lows[0],
+            lows[1],
             per_frame[0],
             per_frame[1],
             per_frame[2],
@@ -1872,6 +1876,48 @@ pub fn note_dstorage_slot_wait(waited: std::time::Duration) {
 }
 
 static SESSION: Mutex<SessionStats> = Mutex::new(SessionStats::new());
+
+/// Frame times after start-up, by tenths of a millisecond up to half a
+/// second (the last bucket holds every longer frame), for the session's
+/// 1% and 0.1% lows ([`frame_time_lows`]). The per-second rates the
+/// summary has besides average a second's hitches away: a 130 ms frame in a
+/// second of 20 makes it 18 fps.
+const FRAME_BUCKET_US: u64 = 100;
+const FRAME_BUCKETS: usize = 5_000;
+static FRAME_TIMES: [AtomicU32; FRAME_BUCKETS] = [const { AtomicU32::new(0) }; FRAME_BUCKETS];
+
+/// Counts a presented frame of `dt_us` microseconds in [`FRAME_TIMES`].
+fn note_frame_time(dt_us: u64) {
+    let bucket = usize::try_from(dt_us / FRAME_BUCKET_US).unwrap_or(usize::MAX).min(FRAME_BUCKETS - 1);
+    FRAME_TIMES[bucket].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The frame rate the slowest `share` of the frames in `buckets` (counts by
+/// [`FRAME_BUCKET_US`]) run at or below: one over the frame time at that
+/// percentile, from the middle of its bucket. 0 without frames.
+fn low_fps(buckets: &[u32], share: f64) -> f64 {
+    let total: u64 = buckets.iter().map(|&n| u64::from(n)).sum();
+    if total == 0 {
+        return 0.0;
+    }
+    // The slowest frames that make up `share`, one at least.
+    let slowest = ((total as f64 * share).ceil() as u64).clamp(1, total);
+    let mut seen = 0u64;
+    for (i, &n) in buckets.iter().enumerate().rev() {
+        seen += u64::from(n);
+        if seen >= slowest {
+            let us = (i as f64 + 0.5) * FRAME_BUCKET_US as f64;
+            return 1e6 / us;
+        }
+    }
+    0.0
+}
+
+/// The session's 1% and 0.1% lows, as frame rates ([`low_fps`]).
+fn frame_time_lows() -> [f64; 2] {
+    let buckets: Vec<u32> = FRAME_TIMES.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+    [low_fps(&buckets, 0.01), low_fps(&buckets, 0.001)]
+}
 /// Frames of 150 ms or more after start-up ([`SEVERE_HITCH_US`]), whatever
 /// `LARP_HITCH_MS` says.
 static SEVERE_HITCHES: AtomicU64 = AtomicU64::new(0);
@@ -1886,6 +1932,7 @@ pub fn log_session_summary() {
             .unwrap_or_else(|e| e.into_inner())
             .line(
                 SEVERE_HITCHES.load(Ordering::Relaxed),
+                frame_time_lows(),
                 &streaming_counters(),
                 &crate::exp_flags_on(),
             );
@@ -14846,7 +14893,11 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
-            if u64::from(dt_us) >= SEVERE_HITCH_US && !crate::pipeline::startup_active() {
+            let started_up = !crate::pipeline::startup_active();
+            if started_up {
+                note_frame_time(u64::from(dt_us));
+            }
+            if u64::from(dt_us) >= SEVERE_HITCH_US && started_up {
                 SEVERE_HITCHES.fetch_add(1, Ordering::Relaxed);
             }
             let thresh = hitch_threshold_us();
@@ -18125,10 +18176,10 @@ mod mips_retire_batch_tests {
         // Nothing counted: zeros, never a division by zero.
         let none: &[(&str, u64)] = &[("mips_paced", 0), ("dstorage_waits", 0), ("dstorage_wait_ms", 0)];
         assert_eq!(
-            s.line(0, none, &[]),
-            "SESSION SUMMARY: secs=0 frames=0 fps_avg=0.0 fps_med=0.0 fps_p10=0.0 prep_ms=0.0 thin_wait_ms=0.0 \
-             heapfeed_ms=0.0 gpu_wait_ms=0.0 draws_avg=0 severe_hitches=0 mips_paced=0 dstorage_waits=0 \
-             dstorage_wait_ms=0 exp_flags=[]"
+            s.line(0, [0.0; 2], none, &[]),
+            "SESSION SUMMARY: secs=0 frames=0 fps_avg=0.0 fps_med=0.0 fps_p10=0.0 fps_low1=0.0 fps_low01=0.0 \
+             prep_ms=0.0 thin_wait_ms=0.0 heapfeed_ms=0.0 gpu_wait_ms=0.0 draws_avg=0 severe_hitches=0 mips_paced=0 \
+             dstorage_waits=0 dstorage_wait_ms=0 exp_flags=[]"
         );
         // Ten seconds: nine at 16 fps and one at 6 fps; per-frame figures
         // weighted by each second's frames.
@@ -18142,18 +18193,46 @@ mod mips_retire_batch_tests {
         let streaming: &[(&str, u64)] = &[("mips_paced", 412), ("dstorage_waits", 37), ("dstorage_wait_ms", 1235)];
         let line = s.line(
             3,
+            [11.94, 7.46],
             streaming,
             &["DAIRI_EXP_DSTORAGE_SLOTS=8".to_owned(), "DAIRI_EXP_SENDPREP_CPU_BOUND".to_owned()],
         );
         assert_eq!(
             line,
-            "SESSION SUMMARY: secs=10 frames=150 fps_avg=15.0 fps_med=16.0 fps_p10=16.0 prep_ms=22.4 thin_wait_ms=36.8 \
-             heapfeed_ms=11.2 gpu_wait_ms=0.0 draws_avg=3000 severe_hitches=3 mips_paced=412 dstorage_waits=37 \
-             dstorage_wait_ms=1235 exp_flags=[DAIRI_EXP_DSTORAGE_SLOTS=8,DAIRI_EXP_SENDPREP_CPU_BOUND]"
+            "SESSION SUMMARY: secs=10 frames=150 fps_avg=15.0 fps_med=16.0 fps_p10=16.0 fps_low1=11.9 fps_low01=7.5 \
+             prep_ms=22.4 thin_wait_ms=36.8 heapfeed_ms=11.2 gpu_wait_ms=0.0 draws_avg=3000 severe_hitches=3 \
+             mips_paced=412 dstorage_waits=37 dstorage_wait_ms=1235 \
+             exp_flags=[DAIRI_EXP_DSTORAGE_SLOTS=8,DAIRI_EXP_SENDPREP_CPU_BOUND]"
         );
         // The 10th percentile reaches the slow second once it is a tenth or more.
         s.second(1.0, 6.0, [0.0; 5]);
-        assert!(s.line(0, none, &[]).contains("fps_p10=6.0"));
+        assert!(s.line(0, [0.0; 2], none, &[]).contains("fps_p10=6.0"));
+    }
+
+    #[test]
+    fn the_lows_come_from_frame_times_not_from_seconds() {
+        use super::{FRAME_BUCKET_US, FRAME_BUCKETS, low_fps};
+        let at = |ms: f64| (ms * 1000.0 / FRAME_BUCKET_US as f64) as usize;
+        let mut buckets = vec![0u32; FRAME_BUCKETS];
+        // No frames: 0, never a division by zero.
+        assert_eq!(low_fps(&buckets, 0.01), 0.0);
+        // 1,000 frames: 980 at 50 ms (20 fps), 15 at 90 ms, 5 at 130 ms.
+        // Every second still averages about 19 fps; the 1% low is the
+        // 10th-slowest frame's (90 ms), the 0.1% low the slowest's.
+        buckets[at(50.0)] += 980;
+        buckets[at(90.0)] += 15;
+        buckets[at(130.0)] += 5;
+        let low1 = low_fps(&buckets, 0.01);
+        assert!((low1 - 1e6 / 90_050.0).abs() < 1e-9, "{low1}");
+        let low01 = low_fps(&buckets, 0.001);
+        assert!((low01 - 1e6 / 130_050.0).abs() < 1e-9, "{low01}");
+        // One frame alone is its own low.
+        let mut one = vec![0u32; FRAME_BUCKETS];
+        one[at(16.0)] = 1;
+        assert!((low_fps(&one, 0.001) - 1e6 / 16_050.0).abs() < 1e-9);
+        // Frames past half a second share the last bucket.
+        super::note_frame_time(u64::MAX);
+        assert!(super::FRAME_TIMES[FRAME_BUCKETS - 1].load(std::sync::atomic::Ordering::Relaxed) >= 1);
     }
 
     #[test]
@@ -18179,7 +18258,7 @@ mod mips_retire_batch_tests {
             ]
         );
         let s = super::SessionStats::new();
-        let line = s.line(0, &super::streaming_counters(), &[]);
+        let line = s.line(0, [0.0; 2], &super::streaming_counters(), &[]);
         for name in names {
             assert!(line.contains(&format!(" {name}=")), "{name} missing: {line}");
         }
