@@ -232,7 +232,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::host::{FastMap, FastSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -679,12 +679,38 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 const UPLOAD_BUDGET_MIN: u64 = 64 << 20;
 const UPLOAD_BUDGET_MAX: u64 = 192 << 20;
 
-/// The upload bytes one frame's drains may send with `backlog` bytes queued:
-/// a quarter of the backlog, so a long one drains in a few frames, within
-/// [`UPLOAD_BUDGET_MIN`]..=[`UPLOAD_BUDGET_MAX`]. Under the minimum (every
-/// ordinary frame) all of it goes at once, as before.
-fn frame_upload_budget(backlog: u64) -> u64 {
-    (backlog / 4).clamp(UPLOAD_BUDGET_MIN, UPLOAD_BUDGET_MAX)
+/// Past this frame time (under 30 fps) a frame's drains may send more: each
+/// frame paced over is a long one, and a burst paced over 3-5 frames at
+/// ~18 fps left nearby roads and vehicles at low levels for 150-300 ms.
+const SLOW_FRAME_MS: f32 = 33.0;
+const SLOW_UPLOAD_BUDGET_MIN: u64 = 128 << 20;
+const SLOW_UPLOAD_BUDGET_MAX: u64 = 256 << 20;
+
+/// The upload bytes one frame's drains may send with `backlog` bytes queued,
+/// frames of late lasting `frame_ms`: a quarter of the backlog, so a long one
+/// drains in a few frames, within [`UPLOAD_BUDGET_MIN`]..=[`UPLOAD_BUDGET_MAX`];
+/// on slow frames ([`SLOW_FRAME_MS`]) half of it, within
+/// [`SLOW_UPLOAD_BUDGET_MIN`]..=[`SLOW_UPLOAD_BUDGET_MAX`]. Under the minimum
+/// (every ordinary frame) all of it goes at once, as before.
+fn frame_upload_budget(backlog: u64, frame_ms: f32) -> u64 {
+    if frame_ms > SLOW_FRAME_MS {
+        (backlog / 2).clamp(SLOW_UPLOAD_BUDGET_MIN, SLOW_UPLOAD_BUDGET_MAX)
+    } else {
+        (backlog / 4).clamp(UPLOAD_BUDGET_MIN, UPLOAD_BUDGET_MAX)
+    }
+}
+
+/// Uploads of at most this go first in a paced frame ([`pace`]): base and
+/// lower levels, which keep the asphalt and vehicles near the camera sharp,
+/// ahead of a burst of large top levels of distant textures.
+const SMALL_FIRST: u64 = 4 << 20;
+
+/// The title's frames of late, in ms as f32 bits (0 before the first two
+/// drains of different frames): [`frame_upload_budget`], [`kept_grace_frames`].
+static RECENT_FRAME_MS: AtomicU32 = AtomicU32::new(0);
+
+fn recent_frame_ms() -> f32 {
+    f32::from_bits(RECENT_FRAME_MS.load(Relaxed))
 }
 
 /// The bytes an op uploads from upload memory: its footprints' (card
@@ -711,39 +737,71 @@ fn op_keys(op: &Op) -> [usize; 2] {
     }
 }
 
-/// Splits `ops` (in queue order) into those sent now and those left, in
-/// their order, for the next drain: an op goes while the frame's upload
-/// bytes (`used` of `budget`) allow it, and the first upload of a frame
-/// always goes, so the queue never stalls. An op behind one left (the same
-/// texture, or the same handle's exchange) is left too, so every texture's
-/// uploads, card copies and exchange keep their order; an op that waits on
-/// nothing left goes ahead of the backlog: a change whose levels went
-/// already is shown at once (its card copy and exchange upload nothing),
-/// so textures already streamed are not held behind the burst. Returns the
-/// upload bytes sent.
+/// Splits `ops` (in queue order) into those sent now and those left, both in
+/// queue order, for the next drain, while the frame's upload bytes (`used`
+/// of `budget`) allow. An op behind one not sent (the same texture, or the
+/// same handle's exchange: [`op_keys`]) is not sent either, so every
+/// texture's uploads, card copies and exchange keep their order.
+///
+/// Two passes. First the small ones ([`SMALL_FIRST`], copies and exchanges
+/// included) that wait on no larger one before them: base and road levels
+/// are never starved behind a burst of large top levels, and a change whose
+/// levels went already is shown at once. Then the rest in order, the first
+/// of them always going in a frame's first drain (`used` 0) so a level
+/// larger than the budget still goes and the queue never stalls. Returns
+/// the upload bytes sent.
 fn pace<T>(ops: Vec<T>, bytes: impl Fn(&T) -> u64, keys: impl Fn(&T) -> [usize; 2], used: u64, budget: u64) -> (Vec<T>, Vec<T>, u64) {
+    let fits = |sent: u64, b: u64| b == 0 || used + sent + b <= budget;
+    let mut go = vec![false; ops.len()];
+    let mut sent = 0u64;
+    // Small ones first; a larger one (or one left) holds what is behind it.
+    let mut held = FastSet::default();
+    for (i, op) in ops.iter().enumerate() {
+        let k = keys(op);
+        let b = bytes(op);
+        let behind = k.iter().any(|key| *key != 0 && held.contains(key));
+        if !behind && b <= SMALL_FIRST && (used + sent == 0 || fits(sent, b)) {
+            go[i] = true;
+            sent += b;
+        } else {
+            held.extend(k.into_iter().filter(|&key| key != 0));
+        }
+    }
+    // Then the rest in order, behind what is left.
+    let mut blocked = FastSet::default();
+    let mut first = used == 0;
+    for (i, op) in ops.iter().enumerate() {
+        if go[i] {
+            continue;
+        }
+        let k = keys(op);
+        let b = bytes(op);
+        let behind = k.iter().any(|key| *key != 0 && blocked.contains(key));
+        if !behind && (first || fits(sent, b)) {
+            go[i] = true;
+            sent += b;
+            first &= b == 0;
+        } else {
+            blocked.extend(k.into_iter().filter(|&key| key != 0));
+        }
+    }
     let mut send = Vec::with_capacity(ops.len());
     let mut left = Vec::new();
-    let mut blocked = FastSet::default();
-    let mut sent = 0u64;
-    for op in ops {
-        let k = keys(&op);
-        let behind = k.iter().any(|key| *key != 0 && blocked.contains(key));
-        let b = bytes(&op);
-        let over = b > 0 && used + sent > 0 && used + sent + b > budget;
-        if behind || over {
-            blocked.extend(k.into_iter().filter(|&key| key != 0));
-            left.push(op);
-        } else {
-            sent += b;
-            send.push(op);
-        }
+    for (op, go) in ops.into_iter().zip(go) {
+        if go { send.push(op) } else { left.push(op) }
     }
     (send, left, sent)
 }
 
-/// The frame of the drains' upload bytes counted so far, and those bytes.
-static FRAME_UPLOADS: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
+/// The frame of the drains' upload bytes counted so far, those bytes, and
+/// when the first drain of that frame was (for [`RECENT_FRAME_MS`]).
+static FRAME_UPLOADS: Mutex<(u64, u64, Option<std::time::Instant>)> = Mutex::new((u64::MAX, 0, None));
+
+/// The ms per frame from a drain at frame `before` at `then` to one at frame
+/// `now` `elapsed_ms` later; `None` without a frame between them.
+fn frame_ms_between(before: u64, now: u64, elapsed_ms: f32) -> Option<f32> {
+    (before != u64::MAX && now > before).then(|| elapsed_ms / (now - before) as f32)
+}
 
 /// What waits for the submission about to start, in order: paced to the
 /// frame's upload budget ([`pace`]), the rest queued again ahead of what
@@ -755,12 +813,17 @@ pub(crate) fn take() -> Vec<Op> {
     }
     let ops = std::mem::take(&mut *q);
     let backlog: u64 = ops.iter().map(op_upload_bytes).sum();
-    let budget = frame_upload_budget(backlog);
     let mut f = FRAME_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
     let frame = crate::frame::current();
     if f.0 != frame {
-        *f = (frame, 0);
+        let now = std::time::Instant::now();
+        let elapsed_ms = f.2.map_or(0.0, |then| now.duration_since(then).as_secs_f32() * 1e3);
+        if let Some(ms) = frame_ms_between(f.0, frame, elapsed_ms).filter(|_| f.2.is_some()) {
+            RECENT_FRAME_MS.store(ms.to_bits(), Relaxed);
+        }
+        *f = (frame, 0, Some(now));
     }
+    let budget = frame_upload_budget(backlog, recent_frame_ms());
     // All of it fits the frame's budget (every ordinary frame): as before.
     if f.1 + backlog <= budget {
         f.1 += backlog;
@@ -2013,6 +2076,20 @@ const GOING_FRAMES: u64 = 3;
 /// for again moments later, and a texture dropped the frame it was kept was
 /// read, detiled and uploaded again (a thrash at driving speed).
 const KEPT_GRACE_FRAMES: u64 = 30;
+/// The grace in wall time at most: 30 frames at ~18 fps held textures
+/// behind the camera for ~1.6 s.
+const KEPT_GRACE_MS: f32 = 450.0;
+
+/// The grace's frames at frames of `frame_ms`: [`KEPT_GRACE_MS`] of them, at
+/// least one and at most [`KEPT_GRACE_FRAMES`] (all of them before a frame
+/// time is known).
+fn kept_grace_frames(frame_ms: f32) -> u64 {
+    if frame_ms > 0.0 {
+        ((KEPT_GRACE_MS / frame_ms) as u64).clamp(1, KEPT_GRACE_FRAMES)
+    } else {
+        KEPT_GRACE_FRAMES
+    }
+}
 
 /// Whether the least recently kept texture, kept in frame `kept_frame`, is
 /// spared at frame `frame` ([`KEPT_GRACE_FRAMES`]). The grace is a
@@ -2020,11 +2097,11 @@ const KEPT_GRACE_FRAMES: u64 = 30;
 /// kept bytes pass twice the ceiling, with no ceiling (no budget), and at
 /// streaming pressure level 2 or more (`crate::cardmem`: paging); emergency
 /// purges and compaction never look at it.
-fn kept_grace(kept_frame: u64, frame: u64, kept_bytes: u64, limit: u64, pressure: u32) -> bool {
+fn kept_grace(kept_frame: u64, frame: u64, kept_bytes: u64, limit: u64, pressure: u32, grace_frames: u64) -> bool {
     pressure < 2
         && limit != 0
         && kept_bytes <= limit.saturating_mul(2)
-        && frame.saturating_sub(kept_frame) < KEPT_GRACE_FRAMES
+        && frame.saturating_sub(kept_frame) < grace_frames
 }
 
 /// A texture of the store.
@@ -2188,7 +2265,8 @@ impl Store {
     fn drop_oldest_graced(&mut self, frame: u64, pressure: u32) -> Option<u64> {
         let (_, name) = self.kept.first_key_value()?;
         let kept_frame = self.by_name.get(name).map_or(0, |s| s.kept_frame);
-        if kept_grace(kept_frame, frame, self.kept_bytes, self.limit, pressure) {
+        let grace_frames = kept_grace_frames(recent_frame_ms());
+        if kept_grace(kept_frame, frame, self.kept_bytes, self.limit, pressure, grace_frames) {
             add(KEPT_GRACED, 1);
             return None;
         }
@@ -3801,9 +3879,71 @@ mod upload_pacing_tests {
 
     #[test]
     fn the_budget_scales_with_the_backlog_within_its_bounds() {
-        assert_eq!(frame_upload_budget(0), UPLOAD_BUDGET_MIN);
-        assert_eq!(frame_upload_budget(400 * MB), 100 * MB);
-        assert_eq!(frame_upload_budget(4096 * MB), UPLOAD_BUDGET_MAX);
+        for ms in [0.0, 16.7, 33.0] {
+            assert_eq!(frame_upload_budget(0, ms), UPLOAD_BUDGET_MIN);
+            assert_eq!(frame_upload_budget(400 * MB, ms), 100 * MB);
+            assert_eq!(frame_upload_budget(4096 * MB, ms), UPLOAD_BUDGET_MAX);
+        }
+    }
+
+    #[test]
+    fn slow_frames_send_half_the_backlog_within_128_and_256_mib() {
+        // ~18 fps (55 ms frames): fewer, longer frames to pace a burst over.
+        assert_eq!(frame_upload_budget(0, 55.0), 128 * MB);
+        assert_eq!(frame_upload_budget(400 * MB, 55.0), 200 * MB);
+        assert_eq!(frame_upload_budget(4096 * MB, 55.0), 256 * MB);
+        assert_eq!(frame_upload_budget(400 * MB, 33.1), 200 * MB);
+        // The frame time between drains of different frames.
+        assert_eq!(frame_ms_between(10, 13, 165.0), Some(55.0));
+        assert_eq!(frame_ms_between(10, 10, 5.0), None);
+        assert_eq!(frame_ms_between(u64::MAX, 3, 5.0), None);
+    }
+
+    #[test]
+    fn grace_frames_follow_frame_time_up_to_thirty() {
+        assert_eq!(kept_grace_frames(0.0), KEPT_GRACE_FRAMES, "no frame time yet: as before");
+        assert_eq!(kept_grace_frames(f32::NAN), KEPT_GRACE_FRAMES);
+        assert_eq!(kept_grace_frames(8.3), KEPT_GRACE_FRAMES, "120 fps: 30 frames are ~250 ms");
+        assert_eq!(kept_grace_frames(16.7), 26);
+        assert_eq!(kept_grace_frames(55.0), 8);
+        assert_eq!(kept_grace_frames(1000.0), 1);
+    }
+
+    #[test]
+    fn base_and_road_levels_are_never_starved_behind_a_burst_of_large_levels() {
+        // Four 64 MB top levels of distant textures queued ahead of ten 2 MB
+        // base levels of nearby road and vehicle textures.
+        let mut ops: Vec<T> = (1..=4).map(|t| (t, 0, 64 * MB)).collect();
+        ops.extend((10..20).map(|t| (t, 0, 2 * MB)));
+        let (send, left, sent) = run(ops, 0, 128 * MB);
+        // Every small one goes, and the burst still moves: its first level too.
+        for t in 10..20 {
+            assert!(send.contains(&(t, 0, 2 * MB)), "base level {t} starved");
+        }
+        assert!(send.contains(&(1, 0, 64 * MB)));
+        assert_eq!(sent, 20 * MB + 64 * MB);
+        assert_eq!(left, vec![(2, 0, 64 * MB), (3, 0, 64 * MB), (4, 0, 64 * MB)]);
+        // Before, the first two large ones took the frame and the smalls waited.
+    }
+
+    #[test]
+    fn small_first_keeps_every_texture_and_handle_in_order() {
+        let ops = vec![
+            (5, 0, 100 * MB), // a large level of texture 5
+            (5, 0, 1 * MB),   // then a small one of the same texture: stays behind it
+            (5, 1005, 0),     // and its exchange
+            (6, 0, 1 * MB),   // a small one of another texture: goes first
+            (7, 1005, 0),     // the same handle's next exchange: behind 5's
+            (8, 5, 0),        // a copy out of texture 5: behind it
+        ];
+        // Budget spent by earlier drains of the frame: only small ones fit.
+        let (send, left, _) = run(ops.clone(), 60 * MB, 64 * MB);
+        assert_eq!(send, vec![(6, 0, 1 * MB)]);
+        assert_eq!(left, vec![(5, 0, 100 * MB), (5, 0, 1 * MB), (5, 1005, 0), (7, 1005, 0), (8, 5, 0)]);
+        // The frame's first drain: the large one goes, then everything behind it.
+        let (send, left, _) = run(ops, 0, 128 * MB);
+        assert!(left.is_empty());
+        assert_eq!(send, vec![(5, 0, 100 * MB), (5, 0, 1 * MB), (5, 1005, 0), (6, 0, 1 * MB), (7, 1005, 0), (8, 5, 0)]);
     }
 
     #[test]
@@ -3874,12 +4014,18 @@ mod kept_grace_tests {
     #[test]
     fn the_grace_is_a_hysteresis_band_that_pressure_and_no_budget_end() {
         let mb = 1 << 20;
-        assert!(kept_grace(100, 100, 150 * mb, 100 * mb, 0), "just kept");
-        assert!(kept_grace(100, 100 + KEPT_GRACE_FRAMES - 1, 150 * mb, 100 * mb, 1));
-        assert!(!kept_grace(100, 100 + KEPT_GRACE_FRAMES, 150 * mb, 100 * mb, 0), "grace over");
-        assert!(!kept_grace(100, 100, 201 * mb, 100 * mb, 0), "past twice the ceiling");
-        assert!(!kept_grace(100, 100, 150 * mb, 100 * mb, 2), "paging");
-        assert!(!kept_grace(100, 100, 150 * mb, 0, 0), "no budget: nothing kept");
+        let g = KEPT_GRACE_FRAMES;
+        assert!(kept_grace(100, 100, 150 * mb, 100 * mb, 0, g), "just kept");
+        assert!(kept_grace(100, 100 + KEPT_GRACE_FRAMES - 1, 150 * mb, 100 * mb, 1, g));
+        assert!(!kept_grace(100, 100 + KEPT_GRACE_FRAMES, 150 * mb, 100 * mb, 0, g), "grace over");
+        assert!(!kept_grace(100, 100, 201 * mb, 100 * mb, 0, g), "past twice the ceiling");
+        assert!(!kept_grace(100, 100, 150 * mb, 100 * mb, 2, g), "paging");
+        assert!(!kept_grace(100, 100, 150 * mb, 0, 0, g), "no budget: nothing kept");
+        // At ~18 fps the grace is 8 frames (~450 ms), not 30 (~1.6 s).
+        let slow = kept_grace_frames(55.0);
+        assert_eq!(slow, 8);
+        assert!(kept_grace(100, 107, 150 * mb, 100 * mb, 0, slow));
+        assert!(!kept_grace(100, 108, 150 * mb, 100 * mb, 0, slow), "grace over at ~450 ms");
     }
 
     #[test]
