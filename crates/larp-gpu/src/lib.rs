@@ -146,7 +146,7 @@ pub use host::{
     FastHash, FastMap, FastSet, alt_enter, ask_display_mode, display_mode_status,
     on_background_thread, on_every_report, on_failure, on_frame_thread,
     on_latency_critical_thread, private_commit, set_frame_threads, set_offline_probe,
-    trim_working_set, on_report, on_window_input, window_input,
+    trim_working_set, on_report, on_window_input, window_input, log_session_summary,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,6 +317,30 @@ pub fn env_var(name: &str) -> Result<String, std::env::VarError> {
     }
 }
 
+/// Whether a `DAIRI_EXP_*` value turns its experiment on.
+fn exp_value_on(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+/// Whether the default-off experiment `DAIRI_EXP_<name>` is on ("1", "on",
+/// "true" or "yes"). Callers read it once.
+pub fn exp_flag(name: &str) -> bool {
+    std::env::var(format!("DAIRI_EXP_{name}")).is_ok_and(|v| exp_value_on(&v))
+}
+
+/// The `DAIRI_EXP_*` experiments turned on, by name and sorted, for the
+/// session summary.
+pub fn exp_flags_on() -> Vec<String> {
+    exp_flags_in(std::env::vars())
+}
+
+fn exp_flags_in(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    let mut on: Vec<String> =
+        vars.filter(|(k, v)| k.to_ascii_uppercase().starts_with("DAIRI_EXP_") && exp_value_on(v)).map(|(k, _)| k).collect();
+    on.sort();
+    on
+}
+
 fn enabled_by_default(name: &str) -> bool {
     !env_var(name).is_ok_and(|value| {
         let value = value.trim();
@@ -327,6 +351,26 @@ fn enabled_by_default(name: &str) -> bool {
 #[cfg(test)]
 mod env_var_tests {
     use super::*;
+
+    #[test]
+    fn exp_flags_list_only_dairi_exp_variables_turned_on() {
+        let vars = [
+            ("DAIRI_EXP_THIN_SHARDS8", "1"),
+            ("DAIRI_EXP_SENDPREP_CPU_BOUND", "on"),
+            ("DAIRI_EXP_THIN_FAST_PROMOTE", "0"),
+            ("DAIRI_EXP_EMPTY", ""),
+            ("DAIRI_HITCH_MS", "1"),
+            ("LARP_EXP_OLD", "1"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        assert_eq!(exp_flags_in(vars.into_iter()), ["DAIRI_EXP_SENDPREP_CPU_BOUND", "DAIRI_EXP_THIN_SHARDS8"]);
+        for on in ["1", " yes ", "TRUE", "On"] {
+            assert!(exp_value_on(on), "{on}");
+        }
+        for off in ["0", "", "off", "false", "2"] {
+            assert!(!exp_value_on(off), "{off}");
+        }
+    }
 
     #[test]
     fn env_var_resolves_prefixed_and_unprefixed_suffixes_with_dairi_precedence() {

@@ -240,6 +240,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     super::gameinput::shutdown();
     super::xgamesave::flush_pending_saves();
     larp_gpu::pipeline::save_pipeline_cache();
+    larp_gpu::log_session_summary();
     host::exit(code)
 }
 
@@ -254,6 +255,7 @@ pub fn save_pipelines_on_console_close() {
         // CTRL_C_EVENT, CTRL_BREAK_EVENT, or CTRL_CLOSE_EVENT.
         if event <= 2 {
             larp_gpu::pipeline::save_pipeline_cache();
+            larp_gpu::log_session_summary();
         }
         0
     }
@@ -343,6 +345,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
         super::xgamesave::flush_pending_saves();
+        larp_gpu::log_session_summary();
     }
     host::terminate_process(process, code)
 }

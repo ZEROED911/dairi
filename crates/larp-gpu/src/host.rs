@@ -1774,6 +1774,88 @@ const SEVERE_HITCH_US: u64 = 150_000;
 const SEVERE_HITCH_RATE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 const HITCH_SUMMARY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The session so far, from the meter's one-second figures (never per
+/// frame), for the one line logged at exit ([`log_session_summary`]).
+#[derive(Debug, Default, PartialEq)]
+struct SessionStats {
+    secs: f64,
+    frames: u64,
+    /// Each second's frame rate, for the median and the 10th percentile.
+    fps: Vec<f32>,
+    /// Sums over frames of prep, thin-list wait, heap-feed wait and GPU
+    /// wait ms, and of draws.
+    totals: [f64; 5],
+}
+
+/// A day of seconds: past this the rates are not kept (the sums are).
+const SESSION_SECONDS_KEPT: usize = 86_400;
+
+impl SessionStats {
+    const fn new() -> SessionStats {
+        SessionStats { secs: 0.0, frames: 0, fps: Vec::new(), totals: [0.0; 5] }
+    }
+
+    /// One second of the meter: `frames` frames over `secs`, and per frame
+    /// `[prep_ms, thin_wait_ms, heapfeed_ms, gpu_wait_ms, draws]`.
+    fn second(&mut self, secs: f64, frames: f64, per_frame: [f64; 5]) {
+        if frames <= 0.0 || secs <= 0.0 {
+            return;
+        }
+        self.secs += secs;
+        self.frames += frames as u64;
+        if self.fps.len() < SESSION_SECONDS_KEPT {
+            self.fps.push((frames / secs) as f32);
+        }
+        for (total, v) in self.totals.iter_mut().zip(per_frame) {
+            *total += v * frames;
+        }
+    }
+
+    /// The `SESSION SUMMARY` line, for A/B runs read from `launcher.log`.
+    fn line(&self, severe_hitches: u64, exp_flags: &[String]) -> String {
+        let mut sorted = self.fps.clone();
+        sorted.sort_by(f32::total_cmp);
+        let at = |share: f64| {
+            if sorted.is_empty() { 0.0 } else { sorted[((sorted.len() - 1) as f64 * share).round() as usize] }
+        };
+        let fps_avg = if self.secs > 0.0 { self.frames as f64 / self.secs } else { 0.0 };
+        let per_frame = self.totals.map(|t| if self.frames > 0 { t / self.frames as f64 } else { 0.0 });
+        format!(
+            "SESSION SUMMARY: secs={:.0} frames={} fps_avg={fps_avg:.1} fps_med={:.1} fps_p10={:.1} prep_ms={:.1} \
+             thin_wait_ms={:.1} heapfeed_ms={:.1} gpu_wait_ms={:.1} draws_avg={:.0} severe_hitches={severe_hitches} \
+             exp_flags=[{}]",
+            self.secs,
+            self.frames,
+            at(0.5),
+            at(0.1),
+            per_frame[0],
+            per_frame[1],
+            per_frame[2],
+            per_frame[3],
+            per_frame[4],
+            exp_flags.join(","),
+        )
+    }
+}
+
+static SESSION: Mutex<SessionStats> = Mutex::new(SessionStats::new());
+/// Frames of 150 ms or more after start-up ([`SEVERE_HITCH_US`]), whatever
+/// `LARP_HITCH_MS` says.
+static SEVERE_HITCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Logs the session's one-line summary (`SESSION SUMMARY: ...`), once,
+/// whichever way the title ends.
+pub fn log_session_summary() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let line = SESSION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .line(SEVERE_HITCHES.load(Ordering::Relaxed), &crate::exp_flags_on());
+        tracing::info!("{line}");
+    });
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct HitchSample {
     dt_us: u64,
@@ -14724,6 +14806,9 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            if u64::from(dt_us) >= SEVERE_HITCH_US && !crate::pipeline::startup_active() {
+                SEVERE_HITCHES.fetch_add(1, Ordering::Relaxed);
+            }
             let thresh = hitch_threshold_us();
             let log_all = hitch_log_all();
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
@@ -14915,6 +15000,11 @@ impl Meter {
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb, cpu, gpu);
         let [thin_wait_ms, heapfeed_ms] = std::mem::take(&mut self.waits_us).map(|us| us as f64 / 1e3 / frames);
         crate::overlay::perf::waits_second(thin_wait_ms, heapfeed_ms);
+        SESSION.lock().unwrap_or_else(|e| e.into_inner()).second(
+            elapsed.as_secs_f64(),
+            frames,
+            [cpu, thin_wait_ms, heapfeed_ms, gpu, draws],
+        );
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);
@@ -17986,6 +18076,35 @@ mod mips_retire_batch_tests {
         assert_eq!(parse_dred_mode(Some("HW"), false, false), DredMode::Hw);
         assert_eq!(parse_dred_mode(Some("1"), false, false), DredMode::Full);
         assert_eq!(parse_dred_mode(Some("full"), true, false), DredMode::Full);
+    }
+
+    #[test]
+    fn session_summary_line_aggregates_seconds_into_one_ab_line() {
+        let mut s = super::SessionStats::new();
+        // Nothing counted: zeros, never a division by zero.
+        assert_eq!(
+            s.line(0, &[]),
+            "SESSION SUMMARY: secs=0 frames=0 fps_avg=0.0 fps_med=0.0 fps_p10=0.0 prep_ms=0.0 thin_wait_ms=0.0 \
+             heapfeed_ms=0.0 gpu_wait_ms=0.0 draws_avg=0 severe_hitches=0 exp_flags=[]"
+        );
+        // Ten seconds: nine at 16 fps and one at 6 fps; per-frame figures
+        // weighted by each second's frames.
+        for _ in 0..9 {
+            s.second(1.0, 16.0, [20.0, 30.0, 10.0, 0.0, 3000.0]);
+        }
+        s.second(1.0, 6.0, [80.0, 200.0, 40.0, 0.0, 3000.0]);
+        // A second without frames (a pause) is not counted.
+        s.second(1.0, 0.0, [99.0; 5]);
+        assert_eq!(s.frames, 150);
+        let line = s.line(3, &["DAIRI_EXP_SENDPREP_CPU_BOUND".to_owned()]);
+        assert_eq!(
+            line,
+            "SESSION SUMMARY: secs=10 frames=150 fps_avg=15.0 fps_med=16.0 fps_p10=16.0 prep_ms=22.4 thin_wait_ms=36.8 \
+             heapfeed_ms=11.2 gpu_wait_ms=0.0 draws_avg=3000 severe_hitches=3 exp_flags=[DAIRI_EXP_SENDPREP_CPU_BOUND]"
+        );
+        // The 10th percentile reaches the slow second once it is a tenth or more.
+        s.second(1.0, 6.0, [0.0; 5]);
+        assert!(s.line(0, &[]).contains("fps_p10=6.0"));
     }
 
     #[test]
