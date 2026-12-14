@@ -1174,19 +1174,28 @@ impl Late {
 
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
-/// `by_drain`: a drain reads what the texture thread has not reached; the
+/// `by_drain`: a drain reads what the texture threads have not reached; a
 /// texture thread leaves an upload over the upload bound to the drain.
-fn read_late(late: &Late, by_drain: bool) {
+/// Returns whether this call read them.
+fn read_late(late: &Late, by_drain: bool) -> bool {
     {
         let mut state = late.state();
         while by_drain && matches!(*state, Bytes::Reading) {
             state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         if !matches!(*state, Bytes::Waiting) {
-            return;
+            return false;
         }
         *state = Bytes::Reading;
     }
+    read_claimed(late, by_drain);
+    true
+}
+
+/// [`read_late`] once `late` is this caller's to read (`Bytes::Reading`).
+/// Several texture threads read at once: each holds its own read buffer
+/// (`READ`), and a claim is taken under `late`'s lock.
+fn read_claimed(late: &Late, by_drain: bool) {
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -1285,28 +1294,61 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Uploads queued for the texture threads at most; past it (or with no
+/// thread) the drain reads them.
+const READERS_QUEUE_MOST: usize = 4096;
+
+#[test]
+fn texture_readers_are_a_pool_of_two_to_four_threads() {
+    assert_eq!(texture_readers(8), 2);
+    assert_eq!(texture_readers(12), 3);
+    assert_eq!(texture_readers(16), 4);
+    assert!(READERS_QUEUE_MOST >= 1024);
+}
+
+/// Texture reads the drain did itself (none of the texture threads had
+/// reached them), since the start: the session summary's `tex_inline`.
+/// Each is a read and detile inside the frame's preparation.
+static DRAIN_READS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn drain_reads() -> u64 {
+    DRAIN_READS.load(Relaxed)
+}
+
+/// The texture threads for a CPU of `cpus` logical processors (2 to 4,
+/// [`crate::workpool::workers_for`]). One thread read and detiled every
+/// registry texture; what it had not reached by a submission was read by
+/// the drain on the submitting thread (`take`), inside the frame's
+/// preparation, serially.
+fn texture_readers(cpus: usize) -> usize {
+    crate::workpool::workers_for(cpus)
+}
+
+/// Hands `late` to the texture threads, started at the first one. Without
+/// them, or with their queue full, the drain reads it.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
-            }
+    static READERS: OnceLock<Option<crate::workpool::WorkPool<Arc<Late>>>> = OnceLock::new();
+    let readers = READERS.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let pool = crate::workpool::WorkPool::start_with(
+            "larp-textures",
+            texture_readers(cpus),
+            READERS_QUEUE_MOST,
+            crate::host::frame_thread,
+            |late: Arc<Late>| {
+                let _ = read_late(&late, false);
+            },
+            // The pool says a panic once; the texture stays for the drain.
+            || {},
+        );
+        match &pool {
+            Some(pool) => tracing::info!(threads = pool.workers(), "texture events: textures read by a pool of threads"),
+            None => tracing::warn!("texture events: no texture thread, the drains read the textures' bytes"),
         }
+        pool
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(readers) = readers {
+        let _ = readers.give(late.clone());
     }
 }
 
@@ -4457,7 +4499,9 @@ pub(crate) fn take() -> Option<Drained> {
             Ok(taken) => break taken?,
             Err(unread) => {
                 for late in &unread {
-                    read_late(late, true);
+                    if read_late(late, true) {
+                        DRAIN_READS.fetch_add(1, Relaxed);
+                    }
                 }
             }
         }

@@ -38,6 +38,19 @@ impl<T: Send + 'static> WorkPool<T> {
         work: impl Fn(T) + Send + Sync + 'static,
         panicked: fn(),
     ) -> Option<WorkPool<T>> {
+        Self::start_with(name, workers, most, || {}, work, panicked)
+    }
+
+    /// [`WorkPool::start`], each thread first running `init` (its
+    /// placement, say).
+    pub(crate) fn start_with(
+        name: &'static str,
+        workers: usize,
+        most: usize,
+        init: fn(),
+        work: impl Fn(T) + Send + Sync + 'static,
+        panicked: fn(),
+    ) -> Option<WorkPool<T>> {
         let (to, from) = sync_channel::<T>(most.max(1));
         let from = Arc::new(Mutex::new(from));
         let work = Arc::new(work);
@@ -48,6 +61,7 @@ impl<T: Send + 'static> WorkPool<T> {
             let work = work.clone();
             let run = move || {
                 larp_tracy::thread_name(name);
+                init();
                 let mut said = false;
                 loop {
                     // One thread waits in the queue at a time; the lock is

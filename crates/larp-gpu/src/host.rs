@@ -1847,6 +1847,7 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
     vec![
         ("mips_paced", crate::mips::paced_total()),
         ("mips_inline", crate::mips::inline_total()),
+        ("tex_inline", crate::texevents::drain_reads()),
         ("dstorage_waits", DSTORAGE_WAITS[0].load(Ordering::Relaxed)),
         ("dstorage_wait_ms", DSTORAGE_WAITS[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("gpu_detiles", crate::detile_gpu::totals()[0]),
@@ -18159,6 +18160,7 @@ mod mips_retire_batch_tests {
             [
                 "mips_paced",
                 "mips_inline",
+                "tex_inline",
                 "dstorage_waits",
                 "dstorage_wait_ms",
                 "gpu_detiles",
