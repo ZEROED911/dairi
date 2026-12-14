@@ -333,16 +333,32 @@ fn exp_value_on(value: &str) -> bool {
     matches!(env_value_unquoted(value).to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
+/// Whether a `DAIRI_EXP_*` value turns its experiment off.
+fn exp_value_off(value: &str) -> bool {
+    matches!(env_value_unquoted(value).to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
 /// Whether the default-off experiment `DAIRI_EXP_<name>` is on ("1", "on",
 /// "true" or "yes"). Callers read it once.
 pub fn exp_flag(name: &str) -> bool {
     std::env::var(format!("DAIRI_EXP_{name}")).is_ok_and(|v| exp_value_on(&v))
 }
 
-/// The `DAIRI_EXP_*` experiments set, sorted, for the session summary: by
-/// name when on ("1", "on", "true", "yes"), as `NAME=value` when set to a
-/// value of their own (a count such as `DAIRI_EXP_DSTORAGE_SLOTS=8`); not
-/// when off or empty.
+/// Whether the default-on experiment `DAIRI_EXP_<name>` is on: unless set
+/// to "0", "off", "false" or "no" (quoted or not) for an A/B run. Callers
+/// read it once.
+pub fn exp_flag_default_on(name: &str) -> bool {
+    exp_default_on(std::env::var(format!("DAIRI_EXP_{name}")).ok().as_deref())
+}
+
+fn exp_default_on(value: Option<&str>) -> bool {
+    !value.is_some_and(exp_value_off)
+}
+
+/// The `DAIRI_EXP_*` variables set, sorted, for the session summary: by
+/// name when on ("1", "on", "true", "yes"), else as `NAME=value` (a count
+/// such as `DAIRI_EXP_DSTORAGE_SLOTS=8`, or `DAIRI_EXP_THIN_SHARDS8=0`
+/// turning a default-on experiment off); not when empty.
 pub fn exp_flags_on() -> Vec<String> {
     exp_flags_in(std::env::vars())
 }
@@ -354,7 +370,7 @@ fn exp_flags_in(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
             let value = env_value_unquoted(&v);
             if exp_value_on(value) {
                 Some(k)
-            } else if value.is_empty() || matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+            } else if value.is_empty() {
                 None
             } else {
                 Some(format!("{k}={value}"))
@@ -410,6 +426,7 @@ mod env_var_tests {
             exp_flags_in(vars.into_iter()),
             [
                 "DAIRI_EXP_DSTORAGE_SLOTS=8",
+                "DAIRI_EXP_OFF_QUOTED=0",
                 "DAIRI_EXP_SENDPREP_CPU_BOUND",
                 "DAIRI_EXP_THIN_FAST_PROMOTE",
                 "DAIRI_EXP_THIN_SHARDS8"
@@ -418,7 +435,26 @@ mod env_var_tests {
     }
 
     #[test]
-    fn exp_flags_list_only_dairi_exp_variables_turned_on() {
+    fn default_on_experiments_stay_on_unless_explicitly_turned_off() {
+        // Unset, empty, on or any other value: on.
+        for value in [None, Some(""), Some("1"), Some("\"1\""), Some("yes"), Some("8")] {
+            assert!(exp_default_on(value), "{value:?}");
+        }
+        // An explicit off, quoted or not: off, for A/B runs.
+        for value in ["0", "off", "FALSE", "no", " 0 ", "\"0\"", "'off'"] {
+            assert!(!exp_default_on(Some(value)), "{value}");
+        }
+        // The three flipped experiments read so (none set in this test run).
+        for name in ["SENDPREP_CPU_BOUND", "THIN_SHARDS8", "THIN_FAST_PROMOTE"] {
+            if std::env::var_os(format!("DAIRI_EXP_{name}")).is_none() {
+                assert!(exp_flag_default_on(name), "{name} is on by default");
+                assert!(!exp_flag(name), "a default-off read of {name} stays off");
+            }
+        }
+    }
+
+    #[test]
+    fn exp_flags_list_every_dairi_exp_variable_set() {
         let vars = [
             ("DAIRI_EXP_THIN_SHARDS8", "1"),
             ("DAIRI_EXP_SENDPREP_CPU_BOUND", "on"),
@@ -430,9 +466,16 @@ mod env_var_tests {
             ("LARP_EXP_OLD", "1"),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        // An explicit off is listed too: it turns a default-on experiment off.
         assert_eq!(
             exp_flags_in(vars.into_iter()),
-            ["DAIRI_EXP_DSTORAGE_SLOTS=8", "DAIRI_EXP_SENDPREP_CPU_BOUND", "DAIRI_EXP_THIN_SHARDS8"]
+            [
+                "DAIRI_EXP_DSTORAGE_SLOTS=8",
+                "DAIRI_EXP_OFF_WORD=off",
+                "DAIRI_EXP_SENDPREP_CPU_BOUND",
+                "DAIRI_EXP_THIN_FAST_PROMOTE=0",
+                "DAIRI_EXP_THIN_SHARDS8"
+            ]
         );
         for on in ["1", " yes ", "TRUE", "On"] {
             assert!(exp_value_on(on), "{on}");

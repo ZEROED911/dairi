@@ -13,10 +13,11 @@
 //! `LARP_SEND_AS_PREPARED_PARTS` allows two or three groups. The default three
 //! target a quarter, a quarter and a half of the batch's preparation weight.
 //!
-//! Experiment, default off: `DAIRI_EXP_SENDPREP_CPU_BOUND=1` sends calls
-//! whole while the last second was CPU-bound ([`cpu_bound_bypass`]): each
-//! extra group costs submission overhead, and with the CPU not waiting for
-//! the GPU there is no GPU idle time for an early group to fill.
+//! On by default since v1.6.0 (`DAIRI_EXP_SENDPREP_CPU_BOUND=0` turns it
+//! off): calls go whole while the last second was CPU-bound
+//! ([`cpu_bound_bypass`]): each extra group costs submission overhead, and
+//! with the CPU not waiting for the GPU there is no GPU idle time for an
+//! early group to fill.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -45,16 +46,18 @@ fn min_weight() -> u64 {
     })
 }
 
-/// `DAIRI_EXP_SENDPREP_CPU_BOUND`, read once (default off).
+/// `DAIRI_EXP_SENDPREP_CPU_BOUND`, read once (default on).
 fn cpu_bound_exp() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::exp_flag("SENDPREP_CPU_BOUND");
+        let on = crate::exp_flag_default_on("SENDPREP_CPU_BOUND");
         if on {
             tracing::info!(
-                "send as prepared: DAIRI_EXP_SENDPREP_CPU_BOUND=1, calls go whole while a second's GPU wait is under \
-                 {CPU_BOUND_GPU_WAIT_MS} ms and its prep over {CPU_BOUND_PREP_MS} ms a frame"
+                "send as prepared: calls go whole while a second's GPU wait is under {CPU_BOUND_GPU_WAIT_MS} ms and its \
+                 prep over {CPU_BOUND_PREP_MS} ms a frame (DAIRI_EXP_SENDPREP_CPU_BOUND=0 turns this off)"
             );
+        } else {
+            tracing::info!("send as prepared: CPU-bound bypass off (DAIRI_EXP_SENDPREP_CPU_BOUND=0)");
         }
         on
     })
@@ -845,8 +848,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cpu_bound_bypass_is_off_by_default_and_only_on_cpu_bound_seconds() {
-        // Flag off (the default): never, whatever the second was.
+    fn cpu_bound_bypass_is_on_by_default_and_only_on_cpu_bound_seconds() {
+        // On by default: unset in this test run, the experiment reads on.
+        if std::env::var_os("DAIRI_EXP_SENDPREP_CPU_BOUND").is_none() {
+            assert!(cpu_bound_exp());
+        }
+        // Flag turned off (=0): never, whatever the second was.
         for (prep, gpu) in [(20.5f32, 0.0f32), (84.2, 0.0), (3.0, 12.0), (f32::NAN, f32::NAN)] {
             assert!(!cpu_bound_bypass(false, prep, gpu));
         }

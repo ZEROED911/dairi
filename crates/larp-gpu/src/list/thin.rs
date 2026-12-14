@@ -539,15 +539,16 @@ struct ReadyShard {
     len: std::sync::atomic::AtomicUsize,
 }
 
-/// The ready queues' experiments, read once; none by default.
+/// The ready queues' experiments, read once; both on by default since
+/// v1.6.0, each turned off by its `DAIRI_EXP_*=0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadyMode {
-    /// `DAIRI_EXP_THIN_SHARDS8=1`: 8 shards instead of 4, empty shards passed
+    /// `DAIRI_EXP_THIN_SHARDS8` (default on): 8 shards instead of 4, empty shards passed
     /// by their atomic length, and Acquire/Release on the queued count with
     /// SeqCst fences where a worker parks and a push wakes it (in place of
     /// SeqCst on every count change).
     shards8: bool,
-    /// `DAIRI_EXP_THIN_FAST_PROMOTE=1`: a blocking submission's promotion
+    /// `DAIRI_EXP_THIN_FAST_PROMOTE` (default on): a blocking submission's promotion
     /// ([`ReadyQueues::promote_batch`]) takes no shard lock when every
     /// recording it waits for is already done, and passes empty shards by
     /// their atomic length before taking their mutex.
@@ -555,15 +556,18 @@ struct ReadyMode {
 }
 
 impl ReadyMode {
-    const DEFAULT: ReadyMode = ReadyMode { shards8: false, fast_promote: false };
+    const DEFAULT: ReadyMode = ReadyMode { shards8: true, fast_promote: true };
+    /// Both turned off: the four shards up to v1.5.0.
+    #[cfg(test)]
+    const OFF: ReadyMode = ReadyMode { shards8: false, fast_promote: false };
 
     fn from_env() -> ReadyMode {
         let mode = ReadyMode {
-            shards8: crate::exp_flag("THIN_SHARDS8"),
-            fast_promote: crate::exp_flag("THIN_FAST_PROMOTE"),
+            shards8: crate::exp_flag_default_on("THIN_SHARDS8"),
+            fast_promote: crate::exp_flag_default_on("THIN_FAST_PROMOTE"),
         };
         if mode != ReadyMode::DEFAULT {
-            tracing::info!(?mode, shards = mode.shards(), "thin lists: ready queue experiments on");
+            tracing::info!(?mode, shards = mode.shards(), "thin lists: ready queue defaults turned off by DAIRI_EXP_*=0");
         }
         mode
     }
@@ -2754,7 +2758,7 @@ mod upload_tests {
 
     #[test]
     fn multi_queue_stealing_drains_urgent_first_and_requeues_remaining_chunks() {
-        stealing_round(super::ReadyMode::DEFAULT);
+        stealing_round(super::ReadyMode::OFF);
     }
 
     #[test]
@@ -2772,7 +2776,7 @@ mod upload_tests {
     fn fast_promote_takes_no_shard_lock_when_the_batch_is_done() {
         use std::sync::Arc;
         use std::sync::atomic::Ordering;
-        for mode in [super::ReadyMode::DEFAULT, super::ReadyMode { shards8: false, fast_promote: true }] {
+        for mode in [super::ReadyMode::OFF, super::ReadyMode { shards8: false, fast_promote: true }] {
             let queues = super::ReadyQueues::new();
             queues.mode.set(mode).expect("a fresh queue's mode");
             let queued = Arc::new(super::Recording::new(0));
@@ -2805,9 +2809,12 @@ mod upload_tests {
     }
 
     #[test]
-    fn ready_modes_default_to_four_shards_and_eight_only_by_experiment() {
+    fn ready_modes_default_to_eight_shards_and_fast_promote_and_turn_off_by_flag() {
         let default = super::ReadyMode::DEFAULT;
-        assert_eq!((default.shards(), default.track_len()), (4, false));
+        assert_eq!(default, super::ReadyMode { shards8: true, fast_promote: true });
+        assert_eq!((default.shards(), default.track_len()), (8, true));
+        let off = super::ReadyMode::OFF;
+        assert_eq!((off.shards(), off.track_len()), (4, false));
         let eight = super::ReadyMode { shards8: true, fast_promote: false };
         assert_eq!((eight.shards(), eight.track_len()), (8, true));
         let fast = super::ReadyMode { shards8: false, fast_promote: true };
@@ -2861,7 +2868,7 @@ mod upload_tests {
 
     #[test]
     fn parked_workers_never_miss_a_push_in_either_mode() {
-        producers_and_parked_workers(super::ReadyMode::DEFAULT);
+        producers_and_parked_workers(super::ReadyMode::OFF);
         producers_and_parked_workers(super::ReadyMode { shards8: true, fast_promote: false });
         producers_and_parked_workers(super::ReadyMode { shards8: true, fast_promote: true });
     }
