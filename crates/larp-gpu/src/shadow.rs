@@ -2608,19 +2608,17 @@ impl Shadow {
     /// left null. Loose windows carry a heap of their own with the same
     /// alias lines ([`window_mirror`], issue #266). Any other copy without
     /// one is a buffer of its own with no heap to place in: its views off
-    /// its elements are left null. Unordered views off an element are not
-    /// made here at all (`crate::descriptor::host` `buffer_uav`).
+    /// its elements are left null. Unordered views off an element are made
+    /// on these too (`crate::descriptor::host` `buffer_uav`): their writes
+    /// land in the copy's own bytes, and the title's barriers are global.
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
         if element == 0 {
             return None;
         }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        // 65,536 mod `element` repeats within `element` lines; line 0 is the
-        // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
-        let from = k * line;
+        let k = grid_line(offset, element)?;
+        let from = k * GRID_LINE;
         if from >= lines.bytes {
             return None;
         }
@@ -5864,6 +5862,29 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
     Some((buffer, data.cast::<u8>(), Some(lines)))
 }
 
+/// The bytes by which each alias buffer of [`Shadow::on_element`] begins
+/// after the one before it: a placed buffer's alignment.
+const GRID_LINE: u64 = 1 << 16;
+
+/// The line (1 or more) from whose start `offset` bytes of a copy lie a whole
+/// number of `element`s in, for a view off the copy's own grid
+/// ([`Shadow::on_element`]); `None` if no line below `offset` has it (a view
+/// in the first lines, or an element whose size divides 65,536, whose grid
+/// no line moves). 65,536 mod `element` repeats within `element` lines;
+/// line 0 is the copy's own buffer.
+fn grid_line(offset: u64, element: u64) -> Option<u64> {
+    // No view has elements past D3D12's largest structure stride: the
+    // search below is at most that many lines.
+    const ELEMENT_MOST: u64 = 2048;
+    if !(2..=ELEMENT_MOST).contains(&element) {
+        return None;
+    }
+    // Only the lines that begin at or below `offset` (and so no product
+    // that overflows), at most `element` - 1 of them.
+    let lines = element.min(offset / GRID_LINE + 1);
+    (1..lines).find(|&k| (offset - k * GRID_LINE).is_multiple_of(element))
+}
+
 fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mut spilled = false;
@@ -6969,5 +6990,50 @@ mod wide_chunk_tests {
         assert_eq!(runs, vec![(start + 2 * PAGE, start + 3 * PAGE)]);
         assert_eq!((walked2, passed2), (4, 0));
         assert_eq!(runs.as_ptr() as usize, ptr_before);
+    }
+}
+
+#[cfg(test)]
+mod grid_line_tests {
+    use super::{GRID_LINE, grid_line};
+
+    #[test]
+    fn a_view_off_its_copys_elements_finds_the_alias_line_that_puts_it_on_one() {
+        // 12-byte elements (R32G32B32, the entity boxes on 16 bytes): a view
+        // 4 or 8 bytes off the copy's grid past its first lines.
+        for (offset, element, line) in [
+            (8 + 5 * GRID_LINE, 12, 1),
+            (4 + 100 * GRID_LINE, 12, 2),
+            (4 + 3 * GRID_LINE, 12, 1),
+            (8 + 2 * GRID_LINE, 24, 1),
+            (4 + 3 * GRID_LINE, 6, 1),
+        ] {
+            assert_ne!(offset % element, 0);
+            let k = grid_line(offset, element).expect("a line puts the view on an element");
+            assert_eq!(k, line, "offset {offset} element {element}");
+            assert_eq!((offset - k * GRID_LINE) % element, 0);
+        }
+    }
+
+    #[test]
+    fn no_line_where_none_can_help_and_no_overflow() {
+        // In the copy's first lines (the live `offset=70688 element=12` view,
+        // which byte-offset views take instead) no line below helps.
+        assert_eq!(grid_line(70_688, 12), None);
+        assert_eq!(grid_line(8, 12), None);
+        assert_eq!(grid_line(GRID_LINE - 4, 12), None);
+        // Sizes that divide 65,536: every line has the same grid.
+        for (element, off) in [(4u64, 2u64), (8, 4), (16, 4), (32, 12)] {
+            assert_eq!(grid_line(10 * GRID_LINE + off, element), None, "{element}");
+        }
+        // Zero and one-byte elements, and the far end of the address space:
+        // only the lines below the offset are tried, no product overflows.
+        assert_eq!(grid_line(GRID_LINE * 3, 0), None);
+        assert_eq!(grid_line(GRID_LINE * 3, 1), None);
+        assert_eq!(grid_line(u64::MAX - 7, 12), Some(2));
+        assert_eq!(grid_line(u64::MAX - 11, 12), Some(1));
+        assert_eq!(grid_line(0, u64::MAX), None);
+        assert_eq!(grid_line(u64::MAX, u64::MAX), None);
+        assert_eq!(grid_line(u64::MAX, 4096), None);
     }
 }

@@ -3404,22 +3404,36 @@ fn buffer_uav(
     };
     let window = raw_window(offset, buffer.FirstElement, buffer.NumElements, untyped);
     let shift = window.map_or(0, |w| w.2);
+    // The host buffer a typed view off its copy's elements is made on: one
+    // of the same bytes on the element's grid where the copy has one
+    // (`Shadow::on_element`), with its bytes, as `buffer_srv_on` does for
+    // shader views. What shaders write through it lands in the copy's own
+    // bytes (the same heap memory); the title's barriers are global ones.
+    let mut on_grid: Option<(ID3D12Resource, u64)> = None;
     if let Some((first, count, _)) = window {
         buffer.FirstElement = first;
         buffer.NumElements = count;
         buffer.StructureByteStride = 0;
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     } else {
+        let mut start = offset;
         if element == 0 || offset % element != 0 {
-            once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
-            left_null(w::OFF_ELEMENT, true, address, len, element, buffer.FirstElement);
-            null_buffer(w::OFF_ELEMENT);
-            return None;
+            let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
+            let Some((grid, at, bytes)) = grid else {
+                once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
+                let why = if element > 0 && shadow.has_grids() { w::OFF_ELEMENT_NO_ALIAS } else { w::OFF_ELEMENT };
+                left_null(why, true, address, len, element, buffer.FirstElement);
+                null_buffer(why);
+                return None;
+            };
+            UAVS_ON_GRID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            start = at;
+            on_grid = Some((grid, bytes));
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement += start / element;
     }
     buffer.CounterOffsetInBytes = 0;
-    let width = shadow.host_shape().0;
+    let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
     if window.is_none() {
         buffer.NumElements = with_slack(buffer.NumElements, unit);
@@ -3449,12 +3463,13 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
+    let made_on = on_grid.as_ref().map_or(&shadow.buffer, |g| &g.0);
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
+            .CreateUnorderedAccessView(made_on, None::<&ID3D12Resource>, Some(&desc), at)
     };
-    crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
+    crate::shows::wrote(at, Some(made_on), "as an unordered buffer view");
     #[cfg(feature = "diagnostics")]
     made_how(
         true,
@@ -3463,8 +3478,18 @@ fn buffer_uav(
         window.map(|w| w.2),
         offset,
     );
-    let kept = shadow.buffer.clone();
+    let kept = on_grid.map_or_else(|| shadow.buffer.clone(), |g| g.0);
     Some((Some(kept), shift, Some((shadow, address, len))))
+}
+
+/// Typed unordered buffer views off their copy's element grid made on a
+/// buffer of the same bytes on the element's grid ([`buffer_uav`]), since
+/// the start: each was left null before.
+static UAVS_ON_GRID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`UAVS_ON_GRID`], for the session summary.
+pub(crate) fn uavs_on_grid() -> u64 {
+    UAVS_ON_GRID.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether the mips and slices a view names are ones `texture` has.
