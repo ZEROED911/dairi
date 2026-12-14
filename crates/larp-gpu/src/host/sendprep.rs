@@ -12,9 +12,14 @@
 //! splitting, or `report` to time proposed cuts in a single submission.
 //! `LARP_SEND_AS_PREPARED_PARTS` allows two or three groups. The default three
 //! target a quarter, a quarter and a half of the batch's preparation weight.
+//!
+//! Experiment, default off: `DAIRI_EXP_SENDPREP_CPU_BOUND=1` sends calls
+//! whole while the last second was CPU-bound ([`cpu_bound_bypass`]): each
+//! extra group costs submission overhead, and with the CPU not waiting for
+//! the GPU there is no GPU idle time for an early group to fill.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -38,6 +43,61 @@ fn min_weight() -> u64 {
                 if logical <= 12 { 512 } else { 256 }
             })
     })
+}
+
+/// `DAIRI_EXP_SENDPREP_CPU_BOUND`, read once (default off).
+fn cpu_bound_exp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::exp_flag("SENDPREP_CPU_BOUND");
+        if on {
+            tracing::info!(
+                "send as prepared: DAIRI_EXP_SENDPREP_CPU_BOUND=1, calls go whole while a second's GPU wait is under \
+                 {CPU_BOUND_GPU_WAIT_MS} ms and its prep over {CPU_BOUND_PREP_MS} ms a frame"
+            );
+        }
+        on
+    })
+}
+
+/// The host meter's last second, per frame: submission prep ms and the CPU's
+/// wait for the GPU ms (`SUBMISSION_US`), as f32 bits (NaN before the first).
+static LAST_PREP_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+static LAST_GPU_WAIT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Whether calls go whole now (the experiment, CPU-bound).
+static BYPASSING: AtomicBool = AtomicBool::new(false);
+/// Calls sent whole by the experiment, since the start.
+static BYPASSED: AtomicU64 = AtomicU64::new(0);
+
+/// CPU-bound: the CPU waited under this for the GPU a frame...
+const CPU_BOUND_GPU_WAIT_MS: f32 = 0.5;
+/// ...while preparing submissions took over this.
+const CPU_BOUND_PREP_MS: f32 = 10.0;
+
+/// Whether a call goes whole: the experiment on and the last second
+/// CPU-bound. NaN (no second yet) never is.
+fn cpu_bound_bypass(exp_on: bool, prep_ms: f32, gpu_wait_ms: f32) -> bool {
+    exp_on && gpu_wait_ms < CPU_BOUND_GPU_WAIT_MS && prep_ms > CPU_BOUND_PREP_MS
+}
+
+/// The host meter's second (`host`'s `Meter`): per-frame prep and GPU-wait
+/// ms. With the experiment on, says when calls start or stop going whole.
+pub(crate) fn second(prep_ms: f64, gpu_wait_ms: f64) {
+    LAST_PREP_MS.store((prep_ms as f32).to_bits(), Relaxed);
+    LAST_GPU_WAIT_MS.store((gpu_wait_ms as f32).to_bits(), Relaxed);
+    if !cpu_bound_exp() {
+        return;
+    }
+    let now = cpu_bound_bypass(true, prep_ms as f32, gpu_wait_ms as f32);
+    if BYPASSING.swap(now, Relaxed) != now {
+        tracing::info!(
+            prep_ms = format_args!("{prep_ms:.1}"),
+            gpu_wait_ms = format_args!("{gpu_wait_ms:.1}"),
+            sent_whole = BYPASSED.load(Relaxed),
+            "send as prepared (DAIRI_EXP_SENDPREP_CPU_BOUND): {}",
+            if now { "CPU-bound, calls go whole" } else { "not CPU-bound, calls split again" }
+        );
+    }
 }
 
 /// Boundaries looked at and found not closed, at most, in one call.
@@ -512,6 +572,13 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
+    if cpu_bound_exp() {
+        let last = |v: &AtomicU32| f32::from_bits(v.load(Relaxed));
+        if cpu_bound_bypass(true, last(&LAST_PREP_MS), last(&LAST_GPU_WAIT_MS)) {
+            BYPASSED.fetch_add(1, Relaxed);
+            return false;
+        }
+    }
     let threshold = min_weight();
     let probe = quick_probe(lists, threshold);
     if !can_ever_split(probe, parts(), threshold) {
@@ -776,6 +843,25 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_bound_bypass_is_off_by_default_and_only_on_cpu_bound_seconds() {
+        // Flag off (the default): never, whatever the second was.
+        for (prep, gpu) in [(20.5f32, 0.0f32), (84.2, 0.0), (3.0, 12.0), (f32::NAN, f32::NAN)] {
+            assert!(!cpu_bound_bypass(false, prep, gpu));
+        }
+        // Flag on: the live CPU-bound second (prep 20.5 ms, GPU wait 0.0 ms) goes whole.
+        assert!(cpu_bound_bypass(true, 20.5, 0.0));
+        assert!(cpu_bound_bypass(true, 10.1, 0.49));
+        // Waiting for the GPU, or light prep: split as before.
+        assert!(!cpu_bound_bypass(true, 20.5, 0.5));
+        assert!(!cpu_bound_bypass(true, 20.5, 6.0));
+        assert!(!cpu_bound_bypass(true, 10.0, 0.0));
+        assert!(!cpu_bound_bypass(true, 4.0, 0.0));
+        // No second measured yet: split as before.
+        assert!(!cpu_bound_bypass(true, f32::NAN, 0.0));
+        assert!(!cpu_bound_bypass(true, 20.0, f32::NAN));
+    }
 
     #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {

@@ -14998,6 +14998,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb, cpu, gpu);
+        sendprep::second(cpu, gpu);
         let [thin_wait_ms, heapfeed_ms] = std::mem::take(&mut self.waits_us).map(|us| us as f64 / 1e3 / frames);
         crate::overlay::perf::waits_second(thin_wait_ms, heapfeed_ms);
         SESSION.lock().unwrap_or_else(|e| e.into_inner()).second(
