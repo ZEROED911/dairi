@@ -1003,6 +1003,14 @@ const REFUSAL_SPIN_THRESHOLD: u32 = 16;
 /// Past a streak, the most `yield_now`s one refused call gives
 /// ([`backoff_refusal`]).
 const REFUSAL_YIELDS: u32 = 8;
+/// Refusals in a row, with no memory of the kind freed, past which each
+/// further refusal also sleeps [`REFUSAL_SLEEP`] once: a streaming loop
+/// stuck on a pool that never frees must not keep a core busy yielding,
+/// which starved the title's traffic and AI threads (vehicles stopping
+/// mid-road). Short streaks, where memory comes back within a few
+/// retries, never sleep.
+const REFUSAL_SLEEP_STREAK: u32 = 64;
+const REFUSAL_SLEEP: std::time::Duration = std::time::Duration::from_millis(1);
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1040,34 +1048,42 @@ fn reset_refusal_spin() {
 
 /// Whether this thread's refusals of `kind` are past a streak (more than
 /// [`REFUSAL_SPIN_THRESHOLD`] since memory of its kind was last freed).
-fn past_streak(kind: RefusalKind, epoch: u64) -> bool {
+fn refusal_streak(kind: RefusalKind, epoch: u64) -> u32 {
     let idx = kind.spin_index();
-    let past = REFUSAL_SPIN.with(|cell| {
+    let streak = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[idx];
         if spin.streak == 0 || spin.epoch != epoch {
             spin.epoch = epoch;
             spin.streak = 1;
-            false
         } else {
             spin.streak = spin.streak.saturating_add(1);
-            spin.streak > REFUSAL_SPIN_THRESHOLD
         }
+        spin.streak
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    past
+    streak
 }
 
 /// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
 /// the pool budget or arena room is exhausted. Must be called AFTER dropping
 /// [`Locked`] and [`state()`]. Past a streak the title's thread yields its
 /// time slice at most [`REFUSAL_YIELDS`] times, ending early once memory of
-/// the kind is freed; it never parks on a timeout. Parking the title's
-/// streaming thread a millisecond per retry froze the title for seconds at
-/// high driving speed (`larpcity/larp#6659`). Returns the yields given.
+/// the kind is freed; it never parks on a condition variable's timeout.
+/// Parking the title's streaming thread a millisecond per retry from the
+/// start of a streak froze the title for seconds at high driving speed
+/// (`larpcity/larp#6659`). Only a streak past [`REFUSAL_SLEEP_STREAK`]
+/// with nothing freed sleeps [`REFUSAL_SLEEP`] once per refusal, so a
+/// stuck loop cannot pin a core. Returns the yields given.
 fn backoff_refusal(kind: RefusalKind) -> u32 {
+    backoff_refusal_with(kind, std::thread::sleep)
+}
+
+/// [`backoff_refusal`], sleeping with `sleep`.
+fn backoff_refusal_with(kind: RefusalKind, sleep: impl FnOnce(std::time::Duration)) -> u32 {
     let epoch = kind.epoch();
-    if !past_streak(kind, epoch) {
+    let streak = refusal_streak(kind, epoch);
+    if streak <= REFUSAL_SPIN_THRESHOLD {
         return 0;
     }
     for given in 0..REFUSAL_YIELDS {
@@ -1075,6 +1091,9 @@ fn backoff_refusal(kind: RefusalKind) -> u32 {
             return given;
         }
         std::thread::yield_now();
+    }
+    if streak > REFUSAL_SLEEP_STREAK && kind.epoch() == epoch {
+        sleep(REFUSAL_SLEEP);
     }
     REFUSAL_YIELDS
 }
@@ -1962,14 +1981,16 @@ mod tests {
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
             assert_eq!(backoff_refusal(RefusalKind::Budget), 0);
         }
-        // Past the streak: a few yields per refusal, never a millisecond's
-        // park (200 refusals parked at least 200 ms before).
+        // Past the streak: a few yields per refusal, no sleep up to the
+        // long-streak mark (refusals 17..=64 parked a millisecond each before).
         let t0 = std::time::Instant::now();
-        for _ in 0..200 {
-            assert_eq!(backoff_refusal(RefusalKind::Budget), REFUSAL_YIELDS);
+        let mut slept = Vec::new();
+        for _ in REFUSAL_SPIN_THRESHOLD..REFUSAL_SLEEP_STREAK {
+            assert_eq!(backoff_refusal_with(RefusalKind::Budget, |d| slept.push(d)), REFUSAL_YIELDS);
         }
         let took = t0.elapsed();
-        assert!(took < Duration::from_millis(100), "200 refusals past the streak took {took:?}");
+        assert!(slept.is_empty(), "a short streak slept: {slept:?}");
+        assert!(took < Duration::from_millis(100), "refusals past the streak took {took:?}");
         // `reset_refusal_spin` (a hand-out) restores the burst budget.
         reset_refusal_spin();
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
@@ -1981,6 +2002,36 @@ mod tests {
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
             assert_eq!(backoff_refusal(RefusalKind::Budget), 0);
         }
+        reset_refusal_spin();
+    }
+
+    #[test]
+    fn an_extended_refusal_streak_sleeps_a_millisecond_instead_of_pinning_a_core() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset_refusal_spin();
+        let mut slept = Vec::new();
+        for _ in 0..REFUSAL_SLEEP_STREAK {
+            backoff_refusal_with(RefusalKind::Budget, |d| slept.push(d));
+        }
+        assert!(slept.is_empty(), "no sleep within {REFUSAL_SLEEP_STREAK} refusals");
+        // Every refusal past it, with nothing freed, sleeps once, 1 ms.
+        for _ in 0..10 {
+            assert_eq!(backoff_refusal_with(RefusalKind::Budget, |d| slept.push(d)), REFUSAL_YIELDS);
+        }
+        assert_eq!(slept, vec![REFUSAL_SLEEP; 10]);
+        assert_eq!(REFUSAL_SLEEP, Duration::from_millis(1));
+        // A free of the kind ends the streak: fast again, no sleep.
+        notify_freed(true, FreedSlots::default());
+        slept.clear();
+        for _ in 0..REFUSAL_SLEEP_STREAK {
+            backoff_refusal_with(RefusalKind::Budget, |d| slept.push(d));
+        }
+        assert!(slept.is_empty());
+        // The real sleep is bounded: one refusal past the mark takes about 1 ms.
+        let t0 = std::time::Instant::now();
+        assert_eq!(backoff_refusal(RefusalKind::Budget), REFUSAL_YIELDS);
+        assert!(t0.elapsed() >= Duration::from_millis(1));
+        assert!(t0.elapsed() < Duration::from_millis(100));
         reset_refusal_spin();
     }
 
