@@ -655,6 +655,61 @@ mod sampler {
         }
     }
 
+    /// A thin line across the panel between its groups (frame times,
+    /// upscaling and streaming, the processors and the card, memory,
+    /// pipelines).
+    fn rule() -> Row {
+        Row { band: Band::Rule, spans: Vec::new() }
+    }
+
+    /// The share of `times` (the last frames, in ms) within 8% of their
+    /// median, and at least 1 ms either side: how evenly the frames come,
+    /// whatever the rate. `None` under 30 frames.
+    fn evenness(times: &[f32]) -> Option<f32> {
+        let mut sorted: Vec<f32> = times.iter().copied().filter(|t| t.is_finite() && *t > 0.0).collect();
+        if sorted.len() < 30 {
+            return None;
+        }
+        sorted.sort_unstable_by(f32::total_cmp);
+        let median = sorted[sorted.len() / 2];
+        let near = (median * 0.08).max(1.0);
+        let even = sorted.iter().filter(|t| (**t - median).abs() <= near).count();
+        Some(100.0 * even as f32 / sorted.len() as f32)
+    }
+
+    /// The pacing row of [`evenness`]: green from 90%, amber below 75%.
+    fn evenness_row(even: Option<f32>) -> Option<(&'static str, String, Tone)> {
+        let even = even?;
+        let tone = if even >= 90.0 {
+            Tone::Rgb(super::super::ok_rgb())
+        } else if even < 75.0 {
+            Tone::Rgb(AMBER_RGB)
+        } else {
+            Tone::Value
+        };
+        Some(("pacing", format!("{even:.0}% even"), tone))
+    }
+
+    /// The upscaler answering (`crate::dlss::upscaler`) and the frame
+    /// generator running, if one is.
+    fn upscale_row(upscaler: u32, generator: Option<&str>) -> (&'static str, String, Tone) {
+        let name = match upscaler {
+            crate::dlss::DLSS => "DLSS",
+            crate::dlss::FSR => "FSR",
+            _ => "native",
+        };
+        match generator {
+            Some(g) => ("upscale", format!("{name} + {g} FG"), Tone::Value),
+            None => ("upscale", name.to_owned(), if upscaler == crate::dlss::OWN { Tone::Dim } else { Tone::Value }),
+        }
+    }
+
+    /// The RAM row's value: the private memory in physical memory and the
+    /// process's commit charge (what a 16 GB PC runs out of first).
+    fn ram_value(resident: u64, commit: u64) -> String {
+        format!("{:.1} GB  commit {:.1}", gb(resident), gb(commit))
+    }
+
     /// A frame time as the rate it makes and itself, in the columns every
     /// such row shares: "<rate> fps  <time> ms", the time with a decimal
     /// under 100 ms.
@@ -836,11 +891,15 @@ mod sampler {
             // with 16.7 ms (60 FPS) and 33.3 ms (30 FPS) horizontal reference guides.
             let recent: Vec<f32> = self.times.iter().copied().collect();
             let (samples, guides, top_ms) = build_frametime_sparkline(&recent);
+            rows.push(rule());
             rows.push(line("frametime", format!("16.7 / 33.3 ms (top {top_ms:.0})"), Tone::Dim));
             rows.push(Row {
                 band: Band::Sparkline { samples, guides },
                 spans: Vec::new(),
             });
+            if let Some((label, value, tone)) = evenness_row(evenness(&recent)) {
+                rows.push(line(label, value, tone));
+            }
             // The last minute's frames: the slowest hundredth and the
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
@@ -859,6 +918,14 @@ mod sampler {
             ) {
                 rows.push(line(label, value, tone));
             }
+            rows.push(rule());
+            {
+                let (label, value, tone) = upscale_row(
+                    crate::dlss::upscaler(),
+                    crate::dlssfg::running().map(crate::dlssfg::Generator::name),
+                );
+                rows.push(line(label, value, tone));
+            }
             for (label, value, tone) in streaming_status_rows(
                 crate::cardmem::pressure_level(),
                 crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss),
@@ -867,6 +934,7 @@ mod sampler {
                 rows.push(line(label, value, tone));
             }
             // The card's last second, from the frame line, plus CPU prep vs GPU wait bottleneck.
+            rows.push(rule());
             let [busy, copied, cpu_prep, gpu_wait] = [&BUSY, &COPIED, &CPU_PREP_MS, &GPU_WAIT_MS]
                 .map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             if let Some(pacing) = pacing_rows(cpu_prep, gpu_wait) {
@@ -898,7 +966,8 @@ mod sampler {
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            rows.push(rule());
+            rows.push(line("RAM", ram_value(crate::host::private_resident(), crate::host::private_commit()), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let target = crate::cardmem::figures().map(|f| f.target());
                 rows.extend(vram_rows(g[0][1], target, g[0][0]));
@@ -918,6 +987,7 @@ mod sampler {
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            rows.push(rule());
             rows.push(line("pipelines", format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
                 rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
@@ -1175,6 +1245,40 @@ mod sampler {
                 assert!(label.len() + 1 + value.len() <= COLUMNS as usize, "row too wide: {label} {value}");
             }
             assert_eq!(compact_pacing_row(20.5, 0.0).unwrap().0, "Prep/GWt");
+        }
+
+        #[test]
+        fn evenness_counts_frames_near_the_median_at_any_rate() {
+            assert_eq!(evenness(&[16.7; 29]), None, "too few frames");
+            assert_eq!(evenness(&[16.7; 120]), Some(100.0));
+            assert_eq!(evenness(&[6.9; 120]), Some(100.0), "high rates keep a 1 ms band");
+            // Every fourth frame a hitch: three in four even.
+            let hitchy: Vec<f32> = (0..120).map(|i| if i % 4 == 3 { 40.0 } else { 16.7 }).collect();
+            assert_eq!(evenness(&hitchy), Some(75.0));
+            // Alternating 10 / 30 ms: the median is one of them, half even.
+            let judder: Vec<f32> = (0..120).map(|i| if i % 2 == 0 { 10.0 } else { 30.0 }).collect();
+            assert_eq!(evenness(&judder), Some(50.0));
+            // Not-a-number and zero frames are left out.
+            let mut odd = vec![16.7; 40];
+            odd.extend([f32::NAN, 0.0, f32::INFINITY]);
+            assert_eq!(evenness(&odd), Some(100.0));
+            assert_eq!(evenness_row(Some(96.0)).unwrap().2, Tone::Rgb(crate::overlay::ok_rgb()));
+            assert_eq!(evenness_row(Some(80.0)).unwrap().2, Tone::Value);
+            assert_eq!(evenness_row(Some(50.0)).unwrap().2, Tone::Rgb(AMBER_RGB));
+            assert!(evenness_row(None).is_none());
+        }
+
+        #[test]
+        fn upscale_and_ram_rows_name_what_runs_and_fit_columns() {
+            assert_eq!(upscale_row(crate::dlss::OWN, None).1, "native");
+            assert_eq!(upscale_row(crate::dlss::DLSS, Some("DLSS")).1, "DLSS + DLSS FG");
+            assert_eq!(upscale_row(crate::dlss::FSR, Some("FSR")).1, "FSR + FSR FG");
+            for (u, g) in [(crate::dlss::DLSS, Some("DLSS")), (crate::dlss::FSR, None), (crate::dlss::OWN, Some("FSR"))] {
+                let (label, value, _) = upscale_row(u, g);
+                assert!(label.len() + 1 + value.chars().count() <= usize::from(COLUMNS));
+            }
+            assert_eq!(ram_value(3 << 30, 10 << 30), "3.0 GB  commit 10.0");
+            assert!("RAM".len() + 1 + ram_value(99 << 30, 199 << 30).len() <= usize::from(COLUMNS));
         }
 
         #[test]
