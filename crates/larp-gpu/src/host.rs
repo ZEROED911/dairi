@@ -8492,6 +8492,21 @@ impl Host {
                         list.ResourceBarrier(barriers);
                         barriers.clear();
                     }
+                    // The wave's GPU detiles first, together: they touch no
+                    // texture, only their outputs, which the copies below read.
+                    let detiles: Vec<&crate::detile_gpu::Prepared> = wave_ops
+                        .iter()
+                        .filter_map(|rop| match rop {
+                            ResolvedOp::GpuUpload { op_idx, .. } => match &ops[*op_idx] {
+                                Op::GpuUpload { prepared, .. } => Some(prepared),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .collect();
+                    // SAFETY: the list is open; `buffers` and `gpu_holds` keep
+                    // every prepared's resources until the submission finishes.
+                    crate::detile_gpu::record_all(&list, &detiles);
                     for rop in wave_ops.drain(..) {
                         match rop {
                             ResolvedOp::Upload { op_idx, into } => {
@@ -8513,9 +8528,7 @@ impl Host {
                             }
                             ResolvedOp::GpuUpload { op_idx, into } => {
                                 if let Op::GpuUpload { prepared, subresource, .. } = &ops[op_idx] {
-                                    // SAFETY: the list is open and buffers/gpu_holds retain
-                                    // prepared resources through submission.
-                                    crate::detile_gpu::record(&list, prepared);
+                                    // Its detile was recorded with the wave's above.
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[into].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -8527,13 +8540,6 @@ impl Host {
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
                                     };
                                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    // The arena can hold another mip in this list or a
-                                    // later submission; each segment starts in common.
-                                    list.ResourceBarrier(&[transition(
-                                        &prepared.output,
-                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        D3D12_RESOURCE_STATE_COMMON,
-                                    )]);
                                 }
                             }
                             ResolvedOp::Copy { op_idx, from: f, into: i } => {
@@ -8555,6 +8561,9 @@ impl Host {
                             }
                         }
                     }
+                    // The arena can hold another mip in this list or a later
+                    // submission; each segment starts in common.
+                    crate::detile_gpu::all_to_common(&list, &detiles);
                 };
                 for rop in resolved {
                     match rop {

@@ -313,48 +313,97 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
     Some(params)
 }
 
-/// Records one dispatch and leaves its output ready for CopyTextureRegion.
-/// prepare() established the pipeline and valid resource sizes first.
+/// Records the detiles of a wave of `prepared` together, for copies from
+/// their outputs that follow in the list: each output buffer taken to
+/// unordered access once, the pass bound once, the dispatches one after
+/// another, then each buffer taken to copy source once. [`record`] for
+/// each took three barrier calls, a root signature and a pipeline bind,
+/// and its dispatch waited on the one before (each buffer's transitions
+/// lay between them). The dispatches write disjoint ranges of their
+/// buffers (each prepared holds its own range of its arena until its
+/// submission has finished: `output_buffer_in`), so none needs to wait on
+/// another. The outputs go back to common with [`all_to_common`] after the
+/// copies.
 ///
 /// # Safety
-///
-/// The caller must provide an open graphics command list and keep `prepared`'s
-/// resources alive until the GPU finishes executing the submission.
-// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
-pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+/// The list is open, and every prepared's resources live until its
+/// execution has finished.
+pub(crate) unsafe fn record_all(list: &ID3D12GraphicsCommandList, prepared: &[&Prepared]) {
+    if prepared.is_empty() {
+        return;
+    }
     let Some(pass) = pass() else { return };
-    // SAFETY: the caller owns an open list and live resources.
-    unsafe { record_with(pass, list, prepared) };
+    // SAFETY: the caller's.
+    unsafe { record_all_with(pass, list, prepared) };
 }
 
-// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
-unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
-    // SAFETY: the list is open, the resources live through the submission, and
-    // prepare established row, source, and output bounds.
+/// [`record_all`] with `pass`.
+///
+/// # Safety
+/// As [`record_all`].
+unsafe fn record_all_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &[&Prepared]) {
+    let outputs = unique_by(prepared, |p| windows::core::Interface::as_raw(&p.output) as usize);
+    // SAFETY: the caller's open list and live resources; prepare
+    // established each dispatch's row, source and output bounds.
     unsafe {
-        list.ResourceBarrier(&[crate::host::transition(
-            &prepared.output,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )]);
+        transitions(list, &outputs, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         list.SetComputeRootSignature(&pass.root);
         list.SetPipelineState(&pass.pipeline);
-        list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
-        list.SetComputeRootShaderResourceView(
-            1,
-            prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
-        );
-        list.SetComputeRootUnorderedAccessView(
-            2,
-            prepared.output.GetGPUVirtualAddress() + prepared.output_at,
-        );
-        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
-        list.ResourceBarrier(&[crate::host::transition(
-            &prepared.output,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        )]);
+        for p in prepared {
+            list.SetComputeRoot32BitConstants(0, 24, p.params.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, p.raw.GetGPUVirtualAddress() + p.raw_at);
+            list.SetComputeRootUnorderedAccessView(2, p.output.GetGPUVirtualAddress() + p.output_at);
+            list.Dispatch(p.params[0].div_ceil(64), p.params[1], 1);
+        }
+        transitions(list, &outputs, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     }
+}
+
+/// After the copies of a wave recorded with [`record_all`]: each output
+/// buffer back to common once, as every arena segment starts there.
+///
+/// # Safety
+/// As [`record_all`].
+pub(crate) unsafe fn all_to_common(list: &ID3D12GraphicsCommandList, prepared: &[&Prepared]) {
+    let outputs = unique_by(prepared, |p| windows::core::Interface::as_raw(&p.output) as usize);
+    // SAFETY: the caller's open list and live resources.
+    unsafe {
+        transitions(list, &outputs, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    }
+}
+
+/// One barrier call taking every resource of `of` from `before` to
+/// `after`.
+///
+/// # Safety
+/// An open list and live resources.
+unsafe fn transitions(
+    list: &ID3D12GraphicsCommandList,
+    of: &[&Prepared],
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) {
+    if of.is_empty() {
+        return;
+    }
+    let barriers: Vec<D3D12_RESOURCE_BARRIER> =
+        of.iter().map(|p| crate::host::transition(&p.output, before, after)).collect();
+    // SAFETY: the caller's open list; the barriers name live resources.
+    unsafe { list.ResourceBarrier(&barriers) };
+}
+
+/// The first of `items` for each key, in order.
+fn unique_by<'a, T>(items: &[&'a T], key: impl Fn(&T) -> usize) -> Vec<&'a T> {
+    let mut seen = Vec::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for &item in items {
+        let k = key(item);
+        if !seen.contains(&k) {
+            seen.push(k);
+            out.push(item);
+        }
+    }
+    out
 }
 
 /// Only layouts whose addresses the format library can calculate are eligible.
@@ -382,6 +431,15 @@ pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
 mod tests {
     use super::*;
     use larp_formats::texture::Desc;
+
+    #[test]
+    fn each_output_buffer_is_taken_once_in_order() {
+        let items = [3usize, 1, 3, 2, 1, 3];
+        let refs: Vec<&usize> = items.iter().collect();
+        let unique: Vec<usize> = unique_by(&refs, |&k| k).into_iter().copied().collect();
+        assert_eq!(unique, [3, 1, 2]);
+        assert!(unique_by::<usize>(&[], |&k| k).is_empty());
+    }
 
     #[test]
     fn scratch_pool_bounds_bursts_and_reuses_only_retired_space() {
@@ -760,13 +818,9 @@ mod tests {
                 let texture_location = copy_location(&texture, None);
                 let output_location = copy_location(&prepared.output, Some(prepared.footprint));
                 let readback_location = copy_location(&readback, Some(footprint));
-                record_with(&pass, &list, &prepared);
+                record_all_with(&pass, &list, &[&prepared]);
                 list.CopyTextureRegion(&texture_location, 0, 0, 0, &output_location, None);
-                list.ResourceBarrier(&[crate::host::transition(
-                    &prepared.output,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COMMON,
-                )]);
+                all_to_common(&list, &[&prepared]);
                 list.ResourceBarrier(&[crate::host::transition(
                     &texture,
                     D3D12_RESOURCE_STATE_COPY_DEST,
