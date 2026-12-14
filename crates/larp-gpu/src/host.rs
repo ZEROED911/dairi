@@ -1858,6 +1858,7 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("byteview_by_element", crate::byteviews::refused_totals()[0]),
         ("byteview_null", crate::byteviews::refused_totals()[1]),
         ("uav_on_grid", crate::descriptor::host::uavs_on_grid()),
+        ("views_clamped", crate::descriptor::host::views_clamped()),
     ]
 }
 
@@ -18173,7 +18174,8 @@ mod mips_retire_batch_tests {
                 "residency_cpu_waits",
                 "byteview_by_element",
                 "byteview_null",
-                "uav_on_grid"
+                "uav_on_grid",
+                "views_clamped"
             ]
         );
         let s = super::SessionStats::new();

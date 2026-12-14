@@ -3508,31 +3508,9 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
 }
 
 fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unordered: bool) -> bool {
-    let mips = u32::from(d.MipLevels).max(1);
-    let depth = u32::from(d.DepthOrArraySize).max(1);
-    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
-    let dimension = words[1];
-    let ok = if unordered {
-        let mip = words[at];
-        match dimension {
-            // Texture1D, Texture2D.
-            2 | 4 => mip < mips,
-            // Their arrays.
-            3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
-            // Texture3D: slices of the mip.
-            8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
-            _ => true,
-        }
-    } else {
-        match dimension {
-            // Texture1D, Texture2D, Texture3D, a cube.
-            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
-            // Texture1D and Texture2D arrays.
-            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
-            _ => true,
-        }
-    };
-    if !ok {
+    let mut words = *words;
+    let fit = fit_words(d, &mut words, at, unordered);
+    if fit == ViewFit::Outside {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
             tracing::warn!(
@@ -3547,7 +3525,119 @@ fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unorde
             );
         }
     }
-    ok
+    fit == ViewFit::Inside
+}
+
+/// What [`fit_words`] found of a texture view's mips and slices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewFit {
+    /// The texture has every mip and slice the view names.
+    Inside,
+    /// It has the view's first mip and slice, not all it counts from there:
+    /// the counts were cut to what it has.
+    Clamped,
+    /// It lacks the view's first mip or slice (or the view counts none).
+    Outside,
+}
+
+/// [`in_texture_desc`]'s check, cutting the counts of a view whose first
+/// mip and slice the texture has to what it has from there (`words` in
+/// place). The console's view of more levels or slices than its texture
+/// reads on into memory past it; a null view reads zero (black), and the
+/// host's view as asked reads memory that is not the texture's. A view cut
+/// to the texture reads its last level or slice for those past it.
+fn fit_words(d: &D3D12_RESOURCE_DESC, words: &mut [u32; 10], at: usize, unordered: bool) -> ViewFit {
+    let mips = u32::from(d.MipLevels).max(1);
+    let depth = u32::from(d.DepthOrArraySize).max(1);
+    let mut clamped = false;
+    // The range of `of` from `words[i]`, `words[i + 1]` of them (u32::MAX:
+    // all from the first), its count cut to `of`; false if outside.
+    let mut range = |words: &mut [u32; 10], i: usize, of: u32| -> bool {
+        let (first, count) = (words[i], words[i + 1]);
+        if first >= of || count == 0 {
+            return false;
+        }
+        if count != u32::MAX && count > of - first {
+            words[i + 1] = of - first;
+            clamped = true;
+        }
+        true
+    };
+    let dimension = words[1];
+    let ok = if unordered {
+        let mip = words[at];
+        match dimension {
+            // Texture1D, Texture2D.
+            2 | 4 => mip < mips,
+            // Their arrays.
+            3 | 5 => mip < mips && range(words, at + 1, depth),
+            // Texture3D: slices of the mip.
+            8 => mip < mips && range(words, at + 1, (depth >> mip.min(31)).max(1)),
+            _ => true,
+        }
+    } else {
+        match dimension {
+            // Texture1D, Texture2D, Texture3D.
+            2 | 4 | 8 => range(words, at, mips),
+            // A cube: six faces.
+            9 => depth >= 6 && range(words, at, mips),
+            // Texture1D and Texture2D arrays.
+            3 | 5 => range(words, at, mips) && range(words, at + 2, depth),
+            // A multisampled array: slices alone.
+            7 => range(words, at, depth),
+            // A cube array: its first face, and whole cubes of six from it
+            // (counted as a range of cubes from 0).
+            10 => {
+                let whole = depth.checked_sub(words[at + 2]).map_or(0, |left| left / 6);
+                let mut cubes = [0, 0, 0, words[at + 3], 0, 0, 0, 0, 0, 0];
+                let ok = range(&mut cubes, 2, whole) && range(words, at, mips);
+                words[at + 3] = cubes[3];
+                ok
+            }
+            _ => true,
+        }
+    };
+    match (ok, clamped) {
+        (false, _) => ViewFit::Outside,
+        (true, true) => ViewFit::Clamped,
+        (true, false) => ViewFit::Inside,
+    }
+}
+
+/// Texture views whose mip or slice count was cut to their texture
+/// ([`fit_view`]) since the start: each was left null before.
+static VIEWS_CLAMPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`VIEWS_CLAMPED`], for the session summary.
+pub(crate) fn views_clamped() -> u64 {
+    VIEWS_CLAMPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A texture view's description `desc` (a shader view's, `at` 4, or an
+/// unordered one's, `at` 2) checked against `texture` and cut to its mips
+/// and slices where it names its first ones and counts past them
+/// ([`fit_words`]); false (a null view) where the texture lacks its first.
+fn fit_view<T: Copy>(texture: &D3D12_RESOURCE_DESC, desc: &mut T, at: usize, unordered: bool) -> bool {
+    const { assert!(std::mem::size_of::<T>() <= 40) };
+    let mut words = view_words(desc);
+    match fit_words(texture, &mut words, at, unordered) {
+        ViewFit::Inside => true,
+        ViewFit::Clamped => {
+            // SAFETY: `T` is a view description of plain integers (at most
+            // 40 bytes, asserted above); its bytes are rewritten from the
+            // same dwords `view_words` read, two counts cut.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    words.as_ptr().cast::<u8>(),
+                    std::ptr::from_mut(desc).cast::<u8>(),
+                    std::mem::size_of::<T>(),
+                )
+            };
+            VIEWS_CLAMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        ViewFit::Outside => in_texture_desc(texture, &words, at, unordered),
+    }
 }
 
 /// A view's description as dwords.
@@ -3853,8 +3943,8 @@ fn make_inner(
                 if !fits(&shape, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return None;
                 }
-                if let Some(d) = &desc
-                    && !in_texture_desc(&shape, &view_words(d), 4, false)
+                if let Some(d) = &mut desc
+                    && !fit_view(&shape, d, 4, false)
                 {
                     return None;
                 }
@@ -3925,8 +4015,8 @@ fn make_inner(
             if !fits(&shape, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;
             }
-            if let Some(d) = &desc
-                && !in_texture_desc(&shape, &view_words(d), 2, true)
+            if let Some(d) = &mut desc
+                && !fit_view(&shape, d, 2, true)
             {
                 return None;
             }
@@ -4045,7 +4135,7 @@ fn make_event_found(
     let mut desc = srv_desc(&words);
     // SAFETY: the hosted texture stays live through descriptor construction.
     let shape = unsafe { texture.GetDesc() };
-    if !fits(&shape, Some(&mut desc.Format), false, &[]) || !in_texture_desc(&shape, &view_words(&desc), 4, false) {
+    if !fits(&shape, Some(&mut desc.Format), false, &[]) || !fit_view(&shape, &mut desc, 4, false) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -4569,6 +4659,107 @@ mod tests {
         assert!(!in_texture_desc(&shape, &uav, 2, true));
         shape.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
         assert!(!fits(&shape, Some(&mut format), false, &[]));
+    }
+
+    #[test]
+    fn a_view_counting_past_its_texture_is_cut_to_it_not_left_null() {
+        let shape = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, MipLevels: 4, DepthOrArraySize: 3, ..Default::default() };
+        // A 2D array view of mips 2.. counting 3 (the texture has 2 from
+        // there) and slices 1.. counting 5 (it has 2): cut, not null.
+        let mut srv = [0; 10];
+        srv[1] = D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32;
+        srv[4..8].copy_from_slice(&[2, 3, 1, 5]);
+        assert_eq!(fit_words(&shape, &mut srv, 4, false), ViewFit::Clamped);
+        assert_eq!(&srv[4..8], &[2, 2, 1, 2]);
+        // Cut once, it is inside; "all" (u32::MAX) is left as it is.
+        assert_eq!(fit_words(&shape, &mut srv, 4, false), ViewFit::Inside);
+        srv[5] = u32::MAX;
+        assert_eq!(fit_words(&shape, &mut srv, 4, false), ViewFit::Inside);
+        assert_eq!(srv[5], u32::MAX);
+        // A first mip or slice the texture lacks, or a count of none: null
+        // as before, and nothing written.
+        for (i, v) in [(4, 4), (6, 3), (5, 0), (7, 0)] {
+            let mut bad = [0, D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32, 0, 0, 0, 1, 0, 1, 0, 0];
+            bad[i] = v;
+            let before = bad;
+            assert_eq!(fit_words(&shape, &mut bad, 4, false), ViewFit::Outside, "word {i} = {v}");
+            assert!(!in_texture_desc(&shape, &before, 4, false));
+        }
+        // The strict check RTVs rely on never counts a cut view as inside.
+        let mut over = [0, D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32, 0, 0, 1, 9, 0, 0, 0, 0];
+        assert!(!in_texture_desc(&shape, &over, 4, false));
+        assert_eq!(fit_words(&shape, &mut over, 4, false), ViewFit::Clamped);
+        assert_eq!(over[5], 3);
+        // An unordered 3D view: its slices of the mip are cut.
+        let volume = D3D12_RESOURCE_DESC { MipLevels: 2, DepthOrArraySize: 8, ..shape };
+        let mut uav = [0, D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32, 1, 2, 9, 0, 0, 0, 0, 0];
+        assert_eq!(fit_words(&volume, &mut uav, 2, true), ViewFit::Clamped);
+        assert_eq!(uav[4], 2, "mip 1 of 8 slices has 4; from slice 2, 2");
+        uav[2] = 2;
+        assert_eq!(fit_words(&volume, &mut uav, 2, true), ViewFit::Outside);
+    }
+
+    #[test]
+    fn cubes_and_multisampled_arrays_are_checked_too() {
+        let cubes = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, MipLevels: 3, DepthOrArraySize: 12, ..Default::default() };
+        let cube_array = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32;
+        // Two cubes from face 0: inside. Four asked from face 0: cut to two;
+        // from face 6, one whole cube is left.
+        let mut v = [0, cube_array, 0, 0, 0, 3, 0, 2, 0, 0];
+        assert_eq!(fit_words(&cubes, &mut v, 4, false), ViewFit::Inside);
+        v[7] = 4;
+        assert_eq!(fit_words(&cubes, &mut v, 4, false), ViewFit::Clamped);
+        assert_eq!(v[7], 2);
+        v[6] = 6;
+        v[7] = 2;
+        assert_eq!(fit_words(&cubes, &mut v, 4, false), ViewFit::Clamped);
+        assert_eq!(v[7], 1);
+        // From face 7 no whole cube is left; mips past the texture's: null
+        // (these went unchecked to the host before).
+        v[6] = 7;
+        assert_eq!(fit_words(&cubes, &mut v, 4, false), ViewFit::Outside);
+        let mut mips = [0, cube_array, 0, 0, 3, 1, 0, 1, 0, 0];
+        assert_eq!(fit_words(&cubes, &mut mips, 4, false), ViewFit::Outside);
+        // A cube view of a texture of fewer than six slices: null.
+        let flat = D3D12_RESOURCE_DESC { DepthOrArraySize: 4, ..cubes };
+        let mut cube = [0, D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32, 0, 0, 0, 1, 0, 0, 0, 0];
+        assert_eq!(fit_words(&flat, &mut cube, 4, false), ViewFit::Outside);
+        assert_eq!(fit_words(&cubes, &mut cube, 4, false), ViewFit::Inside);
+        // A multisampled array: its slices.
+        let mut ms = [0, D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY.0 as u32, 0, 0, 10, 5, 0, 0, 0, 0];
+        assert_eq!(fit_words(&cubes, &mut ms, 4, false), ViewFit::Clamped);
+        assert_eq!(ms[5], 2);
+        ms[4] = 12;
+        assert_eq!(fit_words(&cubes, &mut ms, 4, false), ViewFit::Outside);
+    }
+
+    #[test]
+    fn a_cut_view_description_is_written_back_whole() {
+        let shape = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, MipLevels: 4, DepthOrArraySize: 3, ..Default::default() };
+        let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 1,
+                    MipLevels: 8,
+                    FirstArraySlice: 0,
+                    ArraySize: 3,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.5,
+                },
+            },
+        };
+        let before = VIEWS_CLAMPED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(fit_view(&shape, &mut desc, 4, false));
+        // SAFETY: the union member written above.
+        let array = unsafe { desc.Anonymous.Texture2DArray };
+        assert_eq!((array.MostDetailedMip, array.MipLevels, array.ArraySize), (1, 3, 3));
+        assert_eq!(array.ResourceMinLODClamp, 0.5);
+        assert_eq!(desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(desc.Shader4ComponentMapping, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        assert!(VIEWS_CLAMPED.load(std::sync::atomic::Ordering::Relaxed) > before);
     }
 
     #[test]
