@@ -1819,7 +1819,7 @@ pub(crate) struct Marks {
     /// The layout the title's barriers in this list last stated of each
     /// texture they named ([`stated`]): of the whole texture, or none where
     /// its last entry named a range of subresources.
-    stated: std::collections::HashMap<usize, Option<u32>>,
+    stated: crate::FastMap<usize, Option<u32>>,
     /// The uses in this list of textures no barrier of the list had named,
     /// each its texture, the host state the use needs and the use's place
     /// in the code: counted when the list is submitted ([`submitted`]).
@@ -2075,7 +2075,7 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
 
 #[cfg(feature = "diagnostics")]
 pub(crate) mod stats {
-    use std::collections::HashMap;
+    use crate::FastMap as HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 

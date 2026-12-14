@@ -50,6 +50,7 @@ import {
 } from './palette'
 import type {
   AutoCenterMode,
+  AutoTuneResult,
   BackdropMode,
   BenchmarkHistory,
   Bindings,
@@ -73,6 +74,7 @@ import type {
   PromptStyle,
   RuntimeProgress,
   SaveSource,
+  SessionAnalysis,
   SetupCheck,
   SettingsTab,
   ShaderStats,
@@ -144,6 +146,9 @@ let modsStatus: ModsStatus = { count: 0, disabledCount: 0, hasNighthawk: false, 
 let benchmarkHistory: BenchmarkHistory = { runs: [], delta: null, benchmarkCardText: '', portwatchMarkdown: '' }
 let storageInfo: StorageInfo | null = null
 let storageBusy = false
+let autoTuneResult: AutoTuneResult | null = null
+let sessionAnalysis: SessionAnalysis | null = null
+let sessionBusy = false
 let customBackdropDataUri: string | null = null
 let values: Values = {}
 let definitions = new Map<string, Definition>()
@@ -1516,7 +1521,7 @@ function renderHeroHeaderInner(): string {
         <div class="hero-eyebrow">
           <span class="hero-eyebrow-dot"></span>
           <span>${tx('Standalone D3D12 Edition')}</span>
-          <span class="hero-version-tag">v${esc(boot?.appVersion || '1.3.0')}</span>
+          <span class="hero-version-tag">v${esc(boot?.appVersion || '1.4.0')}</span>
         </div>
         <h1 class="hero-title">${getPageTitleHtml()}</h1>
         <div class="hero-pills">
@@ -1573,11 +1578,18 @@ function renderModConflictsBanner(onModsTab = false): string {
               <span class="conflict-banner-detail">${esc(backendText(conflict.detail))}</span>
             </div>
           </div>
-          ${
-            onModsTab
-              ? `<button type="button" class="btn sm" data-action="open-mods-folder">${icons.folder}<span>${tx('Open mods folder')}</span></button>`
-              : `<button type="button" class="btn sm" data-nav-tab="Mods">${icons.mods}<span>${tx('Review Mods')}</span></button>`
-          }
+          <div class="quick-actions-group">
+            ${
+              conflict.culpritFile
+                ? `<button type="button" class="btn sm primary" data-quarantine-dll="${esc(conflict.culpritFile)}">${icons.shieldCheck}<span>${tx('Quarantine')}</span></button>`
+                : ''
+            }
+            ${
+              onModsTab
+                ? `<button type="button" class="btn sm" data-action="open-mods-folder">${icons.folder}<span>${tx('Open mods folder')}</span></button>`
+                : `<button type="button" class="btn sm" data-nav-tab="Mods">${icons.mods}<span>${tx('Review Mods')}</span></button>`
+            }
+          </div>
         </div>`,
         )
         .join('')}
@@ -1588,14 +1600,84 @@ function renderQuickActionsBar(): string {
   return `
     <section class="quick-actions-bar" aria-label="${tx('Quick Actions')}">
       <div class="quick-actions-group">
+        <button type="button" class="btn sm primary" data-action="auto-tune-pc">${icons.spark}<span>${tx('Auto-Tune for My PC')}</span></button>
+        <button type="button" class="btn sm" data-action="analyze-session"${sessionBusy ? ' disabled' : ''}>${icons.info}<span>${tx('Analyze Last Session')}</span></button>
+      </div>
+      <div class="quick-actions-group">
         <button type="button" class="btn sm ghost" data-open-quick="logs">${icons.folder}<span>${tx('Logs')}</span></button>
         <button type="button" class="btn sm ghost" data-open-quick="saves">${icons.folder}<span>${tx('Saves')}</span></button>
         <button type="button" class="btn sm ghost" data-open-quick="cache">${icons.folder}<span>${tx('Shader Cache')}</span></button>
+        <button type="button" class="btn sm ghost" data-open-quick="root">${icons.folder}<span>${tx('Open DAIRI Folder')}</span></button>
       </div>
       <div class="quick-actions-group">
         <button type="button" class="btn sm" data-action="export-profile">${icons.upload}<span>${tx('Export Profile')}</span></button>
         <button type="button" class="btn sm" data-action="import-profile">${icons.download}<span>${tx('Import Profile')}</span></button>
       </div>
+    </section>`
+}
+
+function renderAutoTuneBanner(): string {
+  if (!autoTuneResult) return ''
+  const reasonsHtml = autoTuneResult.reasons
+    .map(reason => `<li class="bench-meta-line">${esc(backendText(reason))}</li>`)
+    .join('')
+  return `
+    <section class="bench-card is-compact" aria-label="${tx('Auto-Tune for My PC')}">
+      <div class="glass-card-head">
+        <h2 class="glass-card-title">${tx('Auto-Tune Applied')} · ${esc(hardware?.gpuArch || 'D3D12')}</h2>
+        <button type="button" class="btn sm ghost" data-action="dismiss-auto-tune" aria-label="${tx('Dismiss')}">${icons.close}</button>
+      </div>
+      <ul style="margin:6px 0 0 18px;padding:0;display:grid;gap:4px">${reasonsHtml}</ul>
+    </section>`
+}
+
+function renderSessionAnalysisSection(compact = false): string {
+  const s = sessionAnalysis
+  if (!s || !s.found) {
+    if (!compact) return ''
+    return `
+      <section class="bench-card is-compact" aria-label="${tx('Session Log Analyzer')}">
+        <div class="glass-card-head">
+          <h2 class="glass-card-title">${tx('Session Log Analyzer')}</h2>
+          <button type="button" class="btn sm" data-action="analyze-session"${sessionBusy ? ' disabled' : ''}>${icons.refresh}<span>${tx('Analyze Last Session')}</span></button>
+        </div>
+        <p class="bench-meta-line">${tx('Inspect launcher.log for FPS percentiles, frame-prep latency, VRAM peak, and configuration warnings.')}</p>
+      </section>`
+  }
+  const hintsHtml = s.hints.map(h => `<li class="bench-meta-line">${esc(backendText(h))}</li>`).join('')
+  return `
+    <section class="bench-card${compact ? ' is-compact' : ''}" aria-label="${tx('Session Log Analyzer')}">
+      <div class="glass-card-head">
+        <h2 class="glass-card-title">${tx('Session Log Analyzer')}</h2>
+        <button type="button" class="btn sm ghost" data-action="analyze-session"${sessionBusy ? ' disabled' : ''}>${icons.refresh}<span>${tx('Refresh')}</span></button>
+      </div>
+      <div class="bench-metrics-grid">
+        <div class="bench-metric">
+          <span class="bench-metric-label">${tx('Median FPS')}</span>
+          <span class="bench-metric-val">${s.sampleCount ? s.medianFps.toFixed(1) : '—'}</span>
+        </div>
+        <div class="bench-metric">
+          <span class="bench-metric-label">${tx('p95 FPS')}</span>
+          <span class="bench-metric-val">${s.sampleCount ? s.p95Fps.toFixed(1) : '—'}</span>
+        </div>
+        <div class="bench-metric">
+          <span class="bench-metric-label">${tx('CPU prep')}</span>
+          <span class="bench-metric-val">${s.avgPrepMs > 0 ? `${s.avgPrepMs.toFixed(1)} ms` : '—'}</span>
+        </div>
+        <div class="bench-metric">
+          <span class="bench-metric-label">${tx('Max thin_wait')}</span>
+          <span class="bench-metric-val">${s.maxThinWaitMs > 0 ? `${s.maxThinWaitMs.toFixed(1)} ms` : '—'}</span>
+        </div>
+        <div class="bench-metric">
+          <span class="bench-metric-label">${tx('VRAM Peak')}</span>
+          <span class="bench-metric-val">${s.peakVramMb ? `${s.peakVramMb} MB` : '—'}</span>
+        </div>
+        <div class="bench-metric">
+          <span class="bench-metric-label">${tx('Warnings / Watchdog')}</span>
+          <span class="bench-metric-val">${s.warnCount + s.errorCount} / ${s.watchdogAlerts}</span>
+        </div>
+      </div>
+      ${hintsHtml ? `<ul style="margin:8px 0 0 18px;padding:0;display:grid;gap:4px">${hintsHtml}</ul>` : ''}
     </section>`
 }
 
@@ -1722,6 +1804,8 @@ function renderPlay(): string {
       </section>
 
       ${renderQuickActionsBar()}
+      ${renderAutoTuneBanner()}
+      ${renderSessionAnalysisSection(false)}
       ${renderModConflictsBanner(false)}
 
       <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>
@@ -2338,6 +2422,7 @@ function renderCrashDoctor(): void {
         <div class="crash-doctor-badges">
           <span class="crash-doctor-tag">${tx('Crash Doctor')}</span>
           <span class="crash-doctor-cat">${esc(crashReport.category)}</span>
+          ${crashReport.culpritModule ? `<span class="crash-doctor-cat">${tx('Culprit: {0}', crashReport.culpritModule)}</span>` : ''}
           <span class="crash-doctor-code">${tx('Exit code {0}', crashReport.exitCode)}</span>
         </div>
         <button type="button" class="btn sm ghost" data-action="dismiss-crash-report" aria-label="${tx('Dismiss')}">
@@ -3124,6 +3209,9 @@ function renderMods(): string {
           <button type="button" class="btn sm" data-action="refresh-mods">
             ${icons.refresh}<span>${tx('Refresh')}</span>
           </button>
+          <button type="button" class="btn sm" data-open-quick="root">
+            ${icons.folder}<span>${tx('Open DAIRI Folder')}</span>
+          </button>
           <button type="button" class="btn sm primary" data-action="open-mods-folder">
             ${icons.folder}<span>${tx('Open mods folder')}</span>
           </button>
@@ -3344,6 +3432,7 @@ function renderConsole(): string {
   const counts = logFilterCounts()
   return `
     <div class="console-shell">
+      ${renderSessionAnalysisSection(true)}
       ${benchmarkHistory.runs.length ? renderBenchmarkSection(true) : ''}
       <div class="console-toolbar">
         <div class="pill-bar" role="group" aria-label="${tx('Console output filter')}">
@@ -4677,6 +4766,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'clear-stale-temp':
       await clearStaleTempFiles()
       break
+    case 'auto-tune-pc':
+      await runAutoTuneForPc()
+      break
+    case 'dismiss-auto-tune':
+      autoTuneResult = null
+      renderPane()
+      break
+    case 'analyze-session':
+      await runAnalyzeLastSession()
+      break
   }
 }
 
@@ -4685,7 +4784,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * ============================================================================ */
 
 function drawUpdateUi(): void {
-  const version = boot?.appVersion || '1.3.0'
+  const version = boot?.appVersion || '1.4.0'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -4878,6 +4977,8 @@ function wireEvents(): void {
         await invoke<void>('open_quick_folder', { config, target: button.dataset.openQuick })
       } else if (button.dataset.toggleMod) {
         await toggleModFile(button.dataset.toggleMod)
+      } else if (button.dataset.quarantineDll) {
+        await quarantineRuntimeDll(button.dataset.quarantineDll)
       } else if (button.dataset.openRuntimeFolder !== undefined) {
         await openRuntimeFolderDialog(button.dataset.openRuntimeFolder)
       } else if (button.dataset.segKind && button.dataset.segKey && button.dataset.segValue !== undefined) {
@@ -5294,7 +5395,7 @@ function mountShell(): void {
             <span class="brand-logo" data-tauri-drag-region>${icons.brand}</span>
             <span class="brand-wordmark" data-tauri-drag-region>DAIRI</span>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates')}">
-              <span class="rail-update-ver">v${esc(boot?.appVersion || '1.3.0')}</span>
+              <span class="rail-update-ver">v${esc(boot?.appVersion || '1.4.0')}</span>
             </button>
           </div>
 
@@ -5666,6 +5767,47 @@ async function refreshMods(): Promise<void> {
     updateChrome()
   } catch {
     // Non-fatal if mods folder cannot be read yet.
+  }
+}
+
+async function quarantineRuntimeDll(fileName: string): Promise<void> {
+  try {
+    modsStatus = await invoke<ModsStatus>('quarantine_runtime_dll', {
+      larpExe: config.paths.larpExe,
+      fileName,
+    })
+    setNotice(t('Quarantined {0} safely.', fileName))
+    renderPane()
+  } catch (error) {
+    setNotice(error, true)
+  }
+}
+
+async function runAutoTuneForPc(): Promise<void> {
+  try {
+    const result = await invoke<AutoTuneResult>('auto_tune_hardware', { config })
+    config.launch = result.launch
+    autoTuneResult = result
+    await saveConfig(t('Auto-Tune applied cleanly for your PC.'))
+    renderPane()
+  } catch (error) {
+    setNotice(error, true)
+  }
+}
+
+async function runAnalyzeLastSession(): Promise<void> {
+  sessionBusy = true
+  renderPane()
+  try {
+    sessionAnalysis = await invoke<SessionAnalysis>('analyze_last_session', { config })
+    if (!sessionAnalysis.found) {
+      setNotice(t('No launcher.log found to analyze yet.'))
+    }
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    sessionBusy = false
+    renderPane()
   }
 }
 

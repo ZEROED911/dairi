@@ -204,9 +204,14 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'submitAhead',
-    label: 'Async Submit-Ahead (CPU Boost)',
-    description: 'Offloads D3D12 queue submissions onto a dedicated thread to reduce CPU frame-time spikes. Default off; disable if you encounter stability issues.',
-    control: 'toggle',
+    label: 'Async Submit-Ahead',
+    description: 'Auto enables on 12C+/20T+ CPUs and stays Off on 4C–8C hosts to prevent single-thread stalls.',
+    control: 'segmented',
+    choices: [
+      ['auto', 'Auto (12C+)'],
+      ['on', 'On'],
+      ['off', 'Off'],
+    ],
   },
   {
     key: 'lazyPipelines',
@@ -217,9 +222,9 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'subrenderWorkers',
     label: 'Rendering threads',
-    description: 'CPU threads used for rendering. Choose 5 to 16.',
+    description: 'Auto scales rendering threads to your CPU topology (or choose 5 to 16).',
     control: 'select',
-    choices: pairChoices('5', '6', '7', '8', '10', '12', '16'),
+    choices: [['0', 'Auto (Recommended)'], ...pairChoices('5', '6', '7', '8', '10', '12', '16')],
   },
   {
     key: 'keepMeshPipelines',
@@ -469,6 +474,8 @@ export const graphicsTabFields: string[] = [
   'reflex',
   'upscaler_sharpener',
   'texture_detail',
+  'first_person',
+  'first_person_fov',
   'gamma',
   'perfOverlay',
   'hidePipelineBanner',
@@ -544,6 +551,8 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
   reflex: 'Reduces the delay between input and what you see.',
   texture_detail: 'Lower this if you run out of video memory.',
+  first_person: 'Switches to the character perspective on foot and while driving (F7 toggles live).',
+  first_person_fov: 'Adjusts the camera field of view while in first-person perspective.',
   motion_blur: 'Blurs movement to make it look smoother.',
   depth_of_field: 'Blurs objects outside the focus area.',
   vignette: 'Darkens the corners of the screen.',

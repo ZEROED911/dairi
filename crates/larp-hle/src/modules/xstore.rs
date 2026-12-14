@@ -360,7 +360,7 @@ extern "system" fn unregister(_: This, _: Handle, _token: u64, _wait: bool) -> b
     true
 }
 
-static VTABLE: Methods<76> = Methods([
+static VTABLE: Methods<77> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -397,7 +397,7 @@ static VTABLE: Methods<76> = Methods([
     consumable_balance_async as *const (),   // 0x108
     status as *const (),                     // 0x110
     report_fulfillment_async as *const (),   // 0x118
-    missing::<36> as *const (),              // 0x120
+    status as *const (),                     // 0x120 report fulfillment result
     user_id_async as *const (),              // 0x128 collections id
     size_status as *const (),                // 0x130
     string_status as *const (),              // 0x138
@@ -411,11 +411,11 @@ static VTABLE: Methods<76> = Methods([
     missing::<47> as *const (),              // 0x178
     missing::<48> as *const (),              // 0x180
     purchase_ui_async as *const (),          // 0x188
-    missing::<50> as *const (),              // 0x190
+    status as *const (),                     // 0x190 purchase UI result
     missing::<51> as *const (),              // 0x198 rate and review
     missing::<52> as *const (),              // 0x1a0
     redeem_ui_async as *const (),            // 0x1a8
-    missing::<54> as *const (),              // 0x1b0
+    status as *const (),                     // 0x1b0 redeem UI result
     updates_async as *const (),              // 0x1b8
     count_status as *const (),               // 0x1c0
     array_status as *const (),               // 0x1c8
@@ -437,4 +437,5 @@ static VTABLE: Methods<76> = Methods([
     missing::<73> as *const (),              // 0x248 associated products page
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
+    status as *const (),                     // 0x260 product page UI result
 ]);

@@ -57,6 +57,8 @@ pub enum Target {
     TextureDetail,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
+    /// First-person camera field-of-view in degrees (0 = game default, 70..110).
+    FirstPersonFov,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -96,6 +98,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
+            Target::FirstPersonFov => Some("default"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
@@ -119,6 +122,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
@@ -554,6 +558,27 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "Camera field-of-view scale in first-person view (default keeps the game's FOV). Game build 1.0.2.1 only.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("default", 0.0),
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_FOV"),
     },
     Setting {
         key: "vignette",

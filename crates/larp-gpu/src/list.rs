@@ -2979,9 +2979,9 @@ pub(crate) fn thin_on() -> bool {
 }
 
 /// A frame the title presented (`LARP_DEFER_LISTS=auto` chooses who
-/// translates from them).
-pub(crate) fn thin_frame(now: std::time::Instant) {
-    thin::frame(now);
+/// translates from them, and feeds the EMA frame-pacer chunk governor).
+pub(crate) fn thin_frame(now: std::time::Instant, prep_us: u64, thin_wait_us: u64) {
+    thin::frame(now, prep_us, thin_wait_us);
 }
 
 /// The lists to run for a submission of the title's `lists`: with calls

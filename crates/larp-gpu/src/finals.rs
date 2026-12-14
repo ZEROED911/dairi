@@ -609,10 +609,10 @@ pub(crate) fn remapped(at: usize, len: usize) {
 /// generation and the parts of it copied at that generation, in order and
 /// apart.
 #[derive(Default)]
-pub(crate) struct Held(Mutex<BTreeMap<usize, (u64, Vec<(usize, usize)>)>>);
+pub(crate) struct Held(Mutex<crate::FastMap<usize, (u64, Vec<(usize, usize)>)>>);
 
 impl Held {
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<usize, (u64, Vec<(usize, usize)>)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, crate::FastMap<usize, (u64, Vec<(usize, usize)>)>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 

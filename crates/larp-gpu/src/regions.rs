@@ -536,7 +536,7 @@ static EVER_TAKEN: AtomicBool = AtomicBool::new(false);
 static TAKEN_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The frame each taken buffer was taken in, by start: said with what met
 /// the buffer ([`taken_met`]). Locked after [`OWNED`], never before it.
-static TAKEN_FRAME: std::sync::Mutex<BTreeMap<usize, u64>> = std::sync::Mutex::new(BTreeMap::new());
+static TAKEN_FRAME: std::sync::RwLock<Option<crate::FastMap<usize, u64>>> = std::sync::RwLock::new(None);
 
 /// The taken buffers sharing a byte with `[at, at + len)`, for a log line:
 /// of each its start, its length and the frame it was taken in.
@@ -546,13 +546,13 @@ fn taken_met(at: usize, len: usize) -> String {
     const MAX_SHOWN: usize = 8;
     let end = at.saturating_add(len.max(1));
     let owned = owned_map();
-    let frames = TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    let frames = TAKEN_FRAME.read().unwrap_or_else(|e| e.into_inner());
     let mut total = 0usize;
     let mut met: Vec<String> = Vec::with_capacity(MAX_SHOWN);
     for r in meeting(&owned.map, at, end).filter(|r| r.2 == Owner::Taken) {
         total += 1;
         if met.len() < MAX_SHOWN {
-            let entry = match frames.get(&r.0) {
+            let entry = match frames.as_ref().and_then(|m| m.get(&r.0)) {
                 Some(frame) => format!("{:#x}+{:#x} taken in frame {frame}", r.0, r.1 - r.0),
                 None => format!("{:#x}+{:#x}", r.0, r.1 - r.0),
             };
@@ -941,7 +941,11 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
     if !owned.insert_taken(start, end) {
         return false;
     }
-    TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
+    TAKEN_FRAME
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(start, crate::frame::current());
     TAKEN_NOW[0].fetch_add(1, Relaxed);
     TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
     OWNED.fast.publish(&owned);
@@ -954,7 +958,9 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
 pub(crate) fn untake(start: usize) -> bool {
     let mut owned = OWNED.write();
     let Some(end) = owned.remove_taken(start) else { return false };
-    TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
+    if let Some(frames) = TAKEN_FRAME.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        frames.remove(&start);
+    }
     TAKEN_NOW[0].fetch_sub(1, Relaxed);
     TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
     OWNED.fast.publish(&owned);

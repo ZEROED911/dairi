@@ -28,8 +28,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -52,6 +55,8 @@ const FACTORY: Guid = Guid::new(
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
+const E_ABORT: HRESULT = 0x8000_4004_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
@@ -218,15 +223,25 @@ extern "system" fn create_queue(
     let Some(scheduler) = scheduler() else {
         return E_OUTOFMEMORY;
     };
+    let error_event = Arc::new(AtomicUsize::new(0));
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
-    let lane = Lane::new(desc.priority, desc.capacity);
+    let lane = Lane::with_desc(
+        desc.source_type,
+        desc.priority,
+        desc.capacity,
+        desc.unknown,
+        Arc::clone(&error_event),
+    );
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(
+            Object::new("dstorage queue", &QUEUE_VTABLE),
+            Queue { id, error_event },
+        ),
     )
 }
 
@@ -366,11 +381,41 @@ static STATUS_VTABLE: Methods<5> = Methods([
 /// A queue object: its lane in the scheduler.
 struct Queue {
     id: u64,
+    error_event: Arc<AtomicUsize>,
 }
 
 impl Drop for Queue {
     fn drop(&mut self) {
         close_lane(self.id);
+        let h = self.error_event.swap(0, Ordering::AcqRel);
+        if h != 0 {
+            // SAFETY: Win32 event created by `CreateEventW` on this queue and owned until `Drop`.
+            unsafe { CloseHandle(h as HANDLE) };
+        }
+    }
+}
+
+/// Retained title D3D12 fence to signal once earlier DirectStorage requests complete.
+struct FenceSignal {
+    retained: usize,
+    value: u64,
+}
+
+impl FenceSignal {
+    fn signal(mut self) {
+        let retained = std::mem::replace(&mut self.retained, 0);
+        if retained != 0 {
+            larp_gpu::fence::signal_title_fence(retained, self.value);
+        }
+    }
+}
+
+impl Drop for FenceSignal {
+    fn drop(&mut self) {
+        if self.retained != 0 {
+            larp_gpu::fence::release_title_fence(self.retained);
+            self.retained = 0;
+        }
     }
 }
 
@@ -423,6 +468,9 @@ struct Lanes {
 
 /// A queue's requests in the scheduler.
 struct Lane {
+    desc_source_type: u64,
+    desc_priority: i8,
+    desc_unknown: u64,
     class: usize,
     capacity: usize,
     /// Bytes started, for round robin among the lanes of a class.
@@ -431,13 +479,17 @@ struct Lane {
     unsubmitted: Vec<Command>,
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
-    /// entries not written, reads running, and failures not yet reported.
+    /// entries not written, fence signals, reads running, and failures not yet reported.
     reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
+    signals: VecDeque<(u64, FenceSignal)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
     running: BTreeMap<u64, Option<(usize, usize)>>,
     failures: BTreeMap<u64, HRESULT>,
+    error_event: Arc<AtomicUsize>,
+    error_count: u32,
+    first_error: HRESULT,
     closed: bool,
 }
 
@@ -604,35 +656,56 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
-        // Release source staging budget before synchronous mip landing so another
-        // queued read can enter staging without waiting on GPU upload scheduling.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
-            let mut lanes = scheduler.lock();
-            lanes.release_staging(&mut job);
-            if std::mem::take(&mut lanes.starved) {
-                scheduler.work.notify_all();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = execute(&job.request, job.into.as_ref());
+            // Release source staging budget before synchronous mip landing so another
+            // queued read can enter staging without waiting on GPU upload scheduling.
+            if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+                let mut lanes = scheduler.lock();
+                lanes.release_staging(&mut job);
+                if std::mem::take(&mut lanes.starved) {
+                    scheduler.work.notify_all();
+                }
             }
-        }
-        // A read into a mip handle's transient buffer: its bytes are in
-        // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
-        if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
-        }
+            // A read into a mip handle's transient buffer: its bytes are in
+            // (or failed), and the buffer it completes is detiled and its copy
+            // queued here, before the status entry after it is written
+            // (`Lanes::finish`): a view the title writes after the status never
+            // names a level whose copy is not queued. Its hold on the buffer's
+            // memory goes with it.
+            if let Some(into) = job.into.take() {
+                larp_gpu::mips::landed(into, result.is_ok());
+            }
+            result
+        }));
+        let result = match caught {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::error!("dstorage: worker panicked executing request; failing with E_FAIL");
+                if let Some(into) = job.into.take() {
+                    larp_gpu::mips::landed(into, false);
+                }
+                Err(E_FAIL)
+            }
+        };
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
+        let mut ready_signals: Vec<FenceSignal> = Vec::new();
         lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
+        lanes.finish_with_signals(&job, result.map(drop), &mut ready_signals);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        if !ready_signals.is_empty() {
+            drop(lanes);
+            for sig in ready_signals {
+                sig.signal();
+            }
+            lanes = scheduler.lock();
+        }
     }
 }
 
@@ -736,20 +809,32 @@ impl Lanes {
         self.staged -= std::mem::take(&mut job.staging);
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+    fn finish_with_signals(
+        &mut self,
+        job: &Job,
+        result: Result<(), HRESULT>,
+        ready_signals: &mut Vec<FenceSignal>,
+    ) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
+                lane.record_error(hr);
             }
-            lane.flush();
+            lane.flush(ready_signals);
         }
+    }
+
+    #[cfg(test)]
+    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        let mut ready = Vec::new();
+        self.finish_with_signals(job, result, &mut ready);
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
     /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    fn submit_with_signals(&mut self, id: u64, ready_signals: &mut Vec<FenceSignal>) {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return;
         };
@@ -778,16 +863,37 @@ impl Lanes {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
                 }
+                Command::Signal(sig) => lane.signals.push_back((seq, sig)),
             }
         }
-        lane.flush();
+        lane.flush(ready_signals);
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+    }
+
+    #[cfg(test)]
+    fn submit(&mut self, id: u64) {
+        let mut ready = Vec::new();
+        self.submit_with_signals(id, &mut ready);
     }
 }
 
 impl Lane {
+    #[cfg(test)]
     fn new(priority: i8, capacity: u16) -> Lane {
+        Self::with_desc(0, priority, capacity, 0, Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn with_desc(
+        desc_source_type: u64,
+        priority: i8,
+        capacity: u16,
+        desc_unknown: u64,
+        error_event: Arc<AtomicUsize>,
+    ) -> Lane {
         Lane {
+            desc_source_type,
+            desc_priority: priority,
+            desc_unknown,
             // 4 priority classes: -1=Low(0), 0=Normal(1), 1=High(2), 2=Realtime(3) (larpcity #4014).
             class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
@@ -795,35 +901,76 @@ impl Lane {
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
+            signals: VecDeque::new(),
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
+            error_event,
+            error_count: 0,
+            first_error: S_OK,
             closed: false,
         }
     }
 
-    /// Requests and status entries held, submitted or not.
-    fn entries(&self) -> usize {
-        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+    fn record_error(&mut self, hr: HRESULT) {
+        if self.error_count == 0 {
+            self.first_error = hr;
+        }
+        self.error_count = self.error_count.saturating_add(1);
+        let h = self.error_event.load(Ordering::Acquire);
+        if h != 0 {
+            // SAFETY: Win32 event handle owned by `Queue` until `Queue::drop` after `close_lane`.
+            unsafe { SetEvent(h as HANDLE) };
+        }
     }
 
-    /// Writes the status entries whose earlier reads have all finished.
-    fn flush(&mut self) {
-        while let Some(&(seq, _)) = self.statuses.front() {
-            let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
-                return;
+    /// Requests, status entries, and signals held, submitted or not.
+    fn entries(&self) -> usize {
+        self.unsubmitted.len()
+            + self.reads.len()
+            + self.statuses.len()
+            + self.signals.len()
+            + self.running.len()
+    }
+
+    fn has_earlier_read(&self, seq: u64) -> bool {
+        let waiting = self.reads.front().map(|r| r.0);
+        waiting
+            .into_iter()
+            .chain(self.running.first_key_value().map(|r| *r.0))
+            .any(|s| s < seq)
+    }
+
+    /// Writes the status entries and collects fence signals whose earlier reads have all finished.
+    fn flush(&mut self, ready_signals: &mut Vec<FenceSignal>) {
+        loop {
+            let mut progressed = false;
+            if let Some(&(seq, _)) = self.statuses.front()
+                && !self.has_earlier_read(seq)
+            {
+                let Some((_, status)) = self.statuses.pop_front() else {
+                    break;
+                };
+                let later = self.failures.split_off(&seq);
+                let first = std::mem::replace(&mut self.failures, later)
+                    .into_values()
+                    .next();
+                status
+                    .entry()
+                    .store(first.unwrap_or(S_OK), Ordering::Release);
+                stats::status_written(status.submitted);
+                progressed = true;
             }
-            let Some((_, status)) = self.statuses.pop_front() else {
-                return;
-            };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
-            stats::status_written(status.submitted);
+            if let Some(&(seq, _)) = self.signals.front()
+                && !self.has_earlier_read(seq)
+            {
+                if let Some((_, sig)) = self.signals.pop_front() {
+                    ready_signals.push(sig);
+                }
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
         }
     }
 }
@@ -844,30 +991,42 @@ fn staging_bytes(request: &Request) -> u64 {
 /// so its buffer and open mip-change counter are released. Must be called
 /// without holding the scheduler lock.
 fn drop_unrun(command: Command) {
-    if let Command::Read(_, Some(into)) = command {
-        larp_gpu::mips::landed(into, false);
+    match command {
+        Command::Read(_, Some(into)) => larp_gpu::mips::landed(into, false),
+        Command::Read(_, None) => {}
+        Command::Status(status) => {
+            status.entry().store(E_ABORT, Ordering::Release);
+        }
+        Command::Signal(sig) => drop(sig),
     }
 }
 
-/// Ends a queue: what was not started is dropped, and this waits for the
-/// reads already running (they write title memory).
+/// Ends a queue: what was not started is dropped (transitioning pending statuses
+/// to `E_ABORT` so pollers never hang), and this waits for the reads already running.
 fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
     };
     let mut dropped = Vec::new();
     let mut dropped_requests = Vec::new();
+    let mut dropped_signals = Vec::new();
     let mut lanes = scheduler.lock();
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
     lane.closed = true;
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, into) = command {
-            dropped_requests.push(r);
-            if let Some(into) = into {
-                dropped.push(into);
+        match command {
+            Command::Read(r, into) => {
+                dropped_requests.push(r);
+                if let Some(into) = into {
+                    dropped.push(into);
+                }
             }
+            Command::Status(status) => {
+                status.entry().store(E_ABORT, Ordering::Release);
+            }
+            Command::Signal(sig) => dropped_signals.push(sig),
         }
     }
     for (_, r, _, into) in lane.reads.drain(..) {
@@ -876,16 +1035,28 @@ fn close_lane(id: u64) {
             dropped.push(into);
         }
     }
-    lane.statuses.clear(); // releases their arrays
+    for (_, status) in lane.statuses.drain(..) {
+        status.entry().store(E_ABORT, Ordering::Release);
+    }
+    for (_, sig) in lane.signals.drain(..) {
+        dropped_signals.push(sig);
+    }
+    let mut watchdog = crate::watchdog::StallScope::new("DStorage");
+    let wait_since = std::time::Instant::now();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
+        let (next, res) = scheduler
             .finished
-            .wait(lanes)
+            .wait_timeout(lanes, std::time::Duration::from_secs(1))
             .unwrap_or_else(|e| e.into_inner());
+        lanes = next;
+        if res.timed_out() && wait_since.elapsed() >= crate::watchdog::STALL_THRESHOLD {
+            watchdog.note_stall("close_lane", wait_since.elapsed());
+        }
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
     drop(lanes);
+    drop(dropped_signals);
     drop(dropped_requests);
     for into in dropped {
         larp_gpu::mips::landed(into, false);
@@ -1010,6 +1181,7 @@ enum Command {
     /// unrun (a queue closed).
     Read(QueuedRequest, Option<Destination>),
     Status(Status),
+    Signal(FenceSignal),
 }
 
 
@@ -1097,10 +1269,16 @@ fn queue(this: QueueRef, command: Command) {
         drop_unrun(command);
         return;
     };
+    let mut ready_signals: Vec<FenceSignal> = Vec::new();
     let mut lanes = scheduler.lock();
+    let mut watchdog = crate::watchdog::StallScope::new("DStorage");
+    let wait_since = std::time::Instant::now();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             drop(lanes);
+            for sig in ready_signals {
+                sig.signal();
+            }
             drop_unrun(command);
             return; // closed: dropped (a status releases its array; mip reads land failed)
         };
@@ -1111,21 +1289,202 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
+            lanes.submit_with_signals(id, &mut ready_signals);
             scheduler.work.notify_all();
             continue;
         }
-        lanes = scheduler
+        let (next, res) = scheduler
             .finished
-            .wait(lanes)
+            .wait_timeout(lanes, std::time::Duration::from_secs(1))
             .unwrap_or_else(|e| e.into_inner());
+        lanes = next;
+        if res.timed_out() && wait_since.elapsed() >= crate::watchdog::STALL_THRESHOLD {
+            watchdog.note_stall("queue_full", wait_since.elapsed());
+        }
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         drop(lanes);
+        for sig in ready_signals {
+            sig.signal();
+        }
         drop_unrun(command);
         return;
     };
     lane.unsubmitted.push(command);
+    drop(lanes);
+    for sig in ready_signals {
+        sig.signal();
+    }
+}
+
+extern "system" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64) {
+    let Some(retained) = larp_gpu::fence::retain_title_fence(fence) else {
+        tracing::warn!("dstorage: EnqueueSignal ignored non-fence or null pointer");
+        return;
+    };
+    queue(this, Command::Signal(FenceSignal { retained, value }));
+}
+
+extern "system" fn cancel_requests_with_tag(this: QueueRef, mask: u64, value: u64) {
+    // SAFETY: a queue we created and the title still holds.
+    let id = unsafe { &*this }.state.id;
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let mut dropped = Vec::new();
+    let mut dropped_requests = Vec::new();
+    let mut ready_signals: Vec<FenceSignal> = Vec::new();
+    let mut lanes = scheduler.lock();
+    if let Some(lane) = lanes.lanes.get_mut(&id) {
+        let unsub = std::mem::take(&mut lane.unsubmitted);
+        for cmd in unsub {
+            match cmd {
+                Command::Read(r, into) if (r.tag & mask) == value => {
+                    dropped_requests.push(r);
+                    if let Some(into) = into {
+                        dropped.push(into);
+                    }
+                }
+                other => lane.unsubmitted.push(other),
+            }
+        }
+        let mut kept = VecDeque::with_capacity(lane.reads.len());
+        while let Some(item) = lane.reads.pop_front() {
+            if (item.1.tag & mask) == value {
+                dropped_requests.push(item.1);
+                if let Some(into) = item.3 {
+                    dropped.push(into);
+                }
+            } else {
+                kept.push_back(item);
+            }
+        }
+        lane.reads = kept;
+        lane.flush(&mut ready_signals);
+    }
+    scheduler.finished.notify_all();
+    drop(lanes);
+    drop(dropped_requests);
+    for into in dropped {
+        larp_gpu::mips::landed(into, false);
+    }
+    for sig in ready_signals {
+        sig.signal();
+    }
+}
+
+extern "system" fn get_error_event(this: QueueRef) -> *mut c_void {
+    if this.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: queue created by `create_queue`.
+    let error_event = &unsafe { &*this }.state.error_event;
+    let existing = error_event.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing as *mut c_void;
+    }
+    // SAFETY: plain Win32 manual-reset event.
+    let created = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if created.is_null() {
+        return std::ptr::null_mut();
+    }
+    match error_event.compare_exchange(0, created as usize, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {
+            if let Some(scheduler) = scheduler() {
+                let id = unsafe { &*this }.state.id;
+                let lanes = scheduler.lock();
+                if lanes.lanes.get(&id).is_some_and(|l| l.error_count > 0) {
+                    // SAFETY: event just installed above.
+                    unsafe { SetEvent(created) };
+                }
+            }
+            created
+        }
+        Err(winner) => {
+            // SAFETY: losing handle never exposed.
+            unsafe { CloseHandle(created) };
+            winner as *mut c_void
+        }
+    }
+}
+
+#[repr(C)]
+struct ErrorRecordHeader {
+    failure_count: u32,
+    first_failure_hr: HRESULT,
+}
+
+extern "system" fn retrieve_error_record(this: QueueRef, record: *mut c_void) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: queue created by `create_queue`.
+    let q = unsafe { &*this };
+    let (count, hr) = if let Some(scheduler) = scheduler() {
+        let mut lanes = scheduler.lock();
+        if let Some(lane) = lanes.lanes.get_mut(&q.state.id) {
+            let count = std::mem::take(&mut lane.error_count);
+            let hr = std::mem::replace(&mut lane.first_error, S_OK);
+            (count, hr)
+        } else {
+            (0, S_OK)
+        }
+    } else {
+        (0, S_OK)
+    };
+    let h = q.state.error_event.load(Ordering::Acquire);
+    if h != 0 {
+        // SAFETY: manual-reset Win32 event owned by `Queue`.
+        unsafe { ResetEvent(h as HANDLE) };
+    }
+    if !record.is_null() {
+        // SAFETY: title provides `DSTORAGE_ERROR_RECORD` whose leading fields are `FailureCount` + `FirstFailure.HResult`.
+        unsafe {
+            record
+                .cast::<ErrorRecordHeader>()
+                .write_unaligned(ErrorRecordHeader {
+                    failure_count: count,
+                    first_failure_hr: hr,
+                });
+        }
+    }
+}
+
+#[repr(C)]
+struct QueueInfoSnapshot {
+    desc: QueueDesc,
+    empty_slot_count: u16,
+    request_count_until_auto_submit: u16,
+}
+
+extern "system" fn query(this: QueueRef, info: *mut c_void) {
+    if this.is_null() || info.is_null() {
+        return;
+    }
+    // SAFETY: queue created by `create_queue`.
+    let id = unsafe { &*this }.state.id;
+    let snapshot = scheduler().and_then(|s| {
+        let lanes = s.lock();
+        lanes.lanes.get(&id).map(|l| {
+            let cap = l.capacity.min(usize::from(u16::MAX));
+            let empty = cap.saturating_sub(l.entries() + 1) as u16;
+            QueueInfoSnapshot {
+                desc: QueueDesc {
+                    source_type: l.desc_source_type,
+                    capacity: cap as u16,
+                    priority: l.desc_priority,
+                    name: std::ptr::null(),
+                    unknown: l.desc_unknown,
+                },
+                empty_slot_count: empty,
+                request_count_until_auto_submit: empty,
+            }
+        })
+    });
+    if let Some(snapshot) = snapshot {
+        // SAFETY: caller passes writable `DSTORAGE_QUEUE_INFO*`.
+        unsafe { info.cast::<QueueInfoSnapshot>().write_unaligned(snapshot) };
+    }
 }
 
 extern "system" fn submit(this: QueueRef) {
@@ -1135,11 +1494,16 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    let mut ready_signals: Vec<FenceSignal> = Vec::new();
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
+    lanes.submit_with_signals(id, &mut ready_signals);
     scheduler.work.notify_all();
+    drop(lanes);
+    for sig in ready_signals {
+        sig.signal();
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1545,15 +1909,15 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
-    enqueue_request as *const (), // 0x18
-    enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
-    submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
-    close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    enqueue_request as *const (),          // 0x18
+    enqueue_status as *const (),           // 0x20
+    enqueue_signal as *const (),           // 0x28 (2020: fence signal)
+    submit as *const (),                   // 0x30
+    cancel_requests_with_tag as *const (), // 0x38 (2020: cancel by tag)
+    close as *const (),                    // 0x40
+    get_error_event as *const (),          // 0x48 (2020: error event)
+    retrieve_error_record as *const (),    // 0x50 (2020: error record)
+    query as *const (),                    // 0x58 (2020: queue info)
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1808,5 +2172,79 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+
+    #[test]
+    fn enqueue_signal_orders_behind_preceding_reads_and_closes_aborted_statuses() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 16));
+        push_read(&mut lanes, 1, 1024);
+        let read_job = lanes.start().expect("read starts");
+
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Signal(FenceSignal {
+            retained: 0,
+            value: 42,
+        }));
+        let mut ready = Vec::new();
+        lanes.submit_with_signals(1, &mut ready);
+        assert!(ready.is_empty(), "signal must wait until preceding read finishes");
+
+        lanes.finish_with_signals(&read_job, Ok(()), &mut ready);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].value, 42);
+    }
+
+    #[test]
+    fn close_lane_aborts_pending_status_entries_instead_of_leaving_pending() {
+        let scheduler = scheduler().expect("scheduler");
+        let error_event = Arc::new(AtomicUsize::new(0));
+        let entries = vec![AtomicI32::new(E_PENDING)].into_boxed_slice();
+        let array: Array = Instance::create(
+            Object::new("test status", &STATUS_VTABLE),
+            StatusArray { entries },
+        )
+        .cast();
+        let id = {
+            let mut lanes = scheduler.lock();
+            let id = lanes.next_id;
+            lanes.next_id += 1;
+            let mut lane = Lane::with_desc(0, 0, 16, 0, Arc::clone(&error_event));
+            add_ref_instance(array);
+            lane.unsubmitted.push(Command::Status(Status {
+                array,
+                index: 0,
+                submitted: Stamp::now(),
+            }));
+            lanes.lanes.insert(id, lane);
+            id
+        };
+        assert_eq!(status_result(array, 0), E_PENDING);
+        close_lane(id);
+        assert_eq!(status_result(array, 0), E_ABORT);
+        assert!(is_complete(array, 0));
+        release(array);
+    }
+
+    #[test]
+    fn get_error_event_returns_valid_win32_handle() {
+        let q: *mut Instance<Queue> = Instance::create(
+            Object::new("dstorage queue", &QUEUE_VTABLE),
+            Queue {
+                id: u64::MAX,
+                error_event: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .cast();
+        let h = get_error_event(q);
+        assert!(!h.is_null(), "GetErrorEvent must return a valid Win32 event handle");
+        assert_eq!(get_error_event(q), h, "subsequent GetErrorEvent calls reuse the same handle");
+        let mut rec = ErrorRecordHeader {
+            failure_count: 99,
+            first_failure_hr: E_FAIL,
+        };
+        retrieve_error_record(q, (&raw mut rec).cast());
+        assert_eq!(rec.failure_count, 0);
+        assert_eq!(rec.first_failure_hr, S_OK);
+        release(q);
     }
 }

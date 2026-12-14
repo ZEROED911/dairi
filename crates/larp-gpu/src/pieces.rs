@@ -110,7 +110,8 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use crate::FastMap as HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 

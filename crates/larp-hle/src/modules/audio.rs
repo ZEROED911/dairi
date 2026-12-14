@@ -616,18 +616,23 @@ impl Context {
         unsafe { self.0.add(word).read_volatile() }
     }
 
-    fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
-    }
-
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
         (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
-        let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        let mask = if bits >= 32 {
+            u32::MAX
+        } else {
+            ((1u32 << bits) - 1) << shift
+        };
+        let bits_val = (value << shift) & mask;
+        // SAFETY: inside the context array (`64`-byte aligned slots); atomic RMW
+        // preserves concurrent title writes to sibling bits (e.g. VALID bits 20..21).
+        let atomic = unsafe { AtomicU32::from_ptr(self.0.add(word)) };
+        let _ = atomic.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            Some((cur & !mask) | bits_val)
+        });
     }
 
     fn channels(self) -> usize {
@@ -1058,13 +1063,19 @@ fn wake_decoder_slot(index: u32) {
                     }
                     let mut busy = Vec::new();
                     loop {
-                        let _active = xma().pump_partition(&mut busy, worker, workers);
+                        let active = xma().pump_partition(&mut busy, worker, workers);
                         #[cfg(feature = "diagnostics")]
                         let rested = Instant::now();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(Duration::from_millis(2));
+                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono; poll at 1 ms
+                        // while any XMA context is active so voice dialogue & cutscenes drain cleanly.
+                        let rest = if active > 0 {
+                            Duration::from_millis(1)
+                        } else {
+                            Duration::from_millis(2)
+                        };
+                        std::thread::park_timeout(rest);
                         #[cfg(feature = "diagnostics")]
-                        if _active > 0 {
+                        if active > 0 {
                             count::REST_US.fetch_max(rested.elapsed().as_micros() as u64, Ordering::Relaxed);
                         }
                     }
@@ -1154,7 +1165,18 @@ impl State {
         }
         if self.messages.len() >= self.capacity {
             self.dropped = self.dropped.saturating_add(1);
-            tracing::trace!(kind, dropped = self.dropped, "audio coprocessor: message dropped");
+            static WARNED: AtomicU32 = AtomicU32::new(0);
+            let n = WARNED.fetch_add(1, Ordering::Relaxed);
+            if n < 3 {
+                tracing::warn!(
+                    kind,
+                    capacity = self.capacity,
+                    dropped = self.dropped,
+                    "audio coprocessor: message queue full, message dropped"
+                );
+            } else {
+                tracing::trace!(kind, dropped = self.dropped, "audio coprocessor: message dropped");
+            }
             return;
         }
         let mut message = Message {
@@ -1163,7 +1185,8 @@ impl State {
             usec: self.usec() as u32,
             data: [0; 16],
         };
-        message.data[..data.len()].copy_from_slice(data);
+        let copy_len = data.len().min(message.data.len());
+        message.data[..copy_len].copy_from_slice(&data[..copy_len]);
         self.messages.push_back(message);
     }
 }
@@ -1206,7 +1229,7 @@ extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HRES
     }
     let mut state = state(this);
     state.connected = true;
-    state.capacity = messages as usize;
+    state.capacity = (messages as usize).max(64);
     S_OK
 }
 

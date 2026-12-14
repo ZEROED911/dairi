@@ -242,8 +242,47 @@ fn open_mods_folder(state: State<'_, Launcher>, larp_exe: PathBuf) -> Reply<()> 
 }
 
 #[tauri::command]
+fn quarantine_runtime_dll(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    file_name: String,
+) -> Reply<ModsStatus> {
+    reply((|| {
+        ensure!(
+            !state.runner.busy(),
+            "Stop DAIRI before quarantining proxy DLLs."
+        );
+        let root = process::runtime_dir(&larp_exe).unwrap_or_else(|_| state.base.clone());
+        power::quarantine_proxy_dll(&root, &file_name)?;
+        let dir = resolve_mods_dir(&state, &larp_exe);
+        Ok(scan_mods_dir(&dir, &root))
+    })())
+}
+
+#[tauri::command]
 fn hardware_info() -> hardware::Hardware {
     hardware::detect()
+}
+
+#[tauri::command]
+fn auto_tune_hardware(config: Config) -> power::AutoTuneResult {
+    let hw = hardware::detect();
+    power::compute_auto_tune(&hw, &config)
+}
+
+#[tauri::command]
+fn analyze_last_session(state: State<'_, Launcher>, config: Config) -> power::SessionAnalysis {
+    let hw = hardware::detect();
+    let log_path = state.base.join("logs").join("launcher.log");
+    let raw = fs::read_to_string(log_path).unwrap_or_default();
+    let username = std::env::var("USERNAME").ok();
+    power::analyze_session_log(
+        &raw,
+        &hw,
+        &config.launch.submit_ahead,
+        config.launch.subrender_workers,
+        username.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -518,6 +557,7 @@ fn open_quick_folder(state: State<'_, Launcher>, config: Config, target: String)
             "logs" => state.base.join("logs"),
             "saves" => config.paths.data_dir.join("7952987A"),
             "cache" => config.paths.cache_dir.clone(),
+            "root" => process::runtime_dir(&config.paths.larp_exe).unwrap_or_else(|_| state.base.clone()),
             _ => anyhow::bail!("Unknown folder target"),
         };
         fs::create_dir_all(&dir).with_context(|| format!("Creating {}", dir.display()))?;
@@ -631,8 +671,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             hardware_info,
+            auto_tune_hardware,
+            analyze_last_session,
             mods_status,
             toggle_mod,
+            quarantine_runtime_dll,
             open_mods_folder,
             check_path,
             save_config,

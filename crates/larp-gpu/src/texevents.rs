@@ -93,9 +93,9 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1740,12 +1740,13 @@ const WATCH_FRAMES: u64 = 8;
 const WATCH_MOST: usize = 256;
 
 /// The starts of the entries whose last read lacked levels ([`filled_watch`]).
-static LACKING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+static LACKING: LazyLock<Mutex<crate::FastSet<u64>>> =
+    LazyLock::new(|| Mutex::new(crate::FastSet::default()));
 /// Since the start: reads that lacked levels, slots made again for a change
 /// of the first level with bytes, reads again for levels come since.
 static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-fn lacking() -> std::sync::MutexGuard<'static, BTreeSet<u64>> {
+fn lacking() -> std::sync::MutexGuard<'static, crate::FastSet<u64>> {
     LACKING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -2377,7 +2378,8 @@ impl Held {
     }
 }
 
-static HELD: Mutex<BTreeMap<u64, Held>> = Mutex::new(BTreeMap::new());
+static HELD: LazyLock<RwLock<crate::FastMap<u64, Held>>> =
+    LazyLock::new(|| RwLock::new(crate::FastMap::default()));
 /// How many [`HELD`] has: with none, a making does not take its lock.
 static HOLDING: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics, since the last line: the most submissions and frames a
@@ -2385,8 +2387,12 @@ static HOLDING: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static HELD_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
+fn held_read() -> std::sync::RwLockReadGuard<'static, crate::FastMap<u64, Held>> {
+    HELD.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn held() -> std::sync::RwLockWriteGuard<'static, crate::FastMap<u64, Held>> {
+    HELD.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// What [`hold`] decided for a making of a registry record.
@@ -2579,7 +2585,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
     if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().get(&handle)
+        && let Some(h) = held_read().get(&handle)
         && h.key == key
         && !h.due
     {
@@ -2848,12 +2854,12 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return Vec::new();
     }
     let frame = crate::frame::current();
-    let holding = (HOLDING.load(Relaxed) > 0).then(held);
+    let holding = (HOLDING.load(Relaxed) > 0).then(held_read);
     let mut over = Vec::new();
     {
         let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
         // A freed slot held on it stays until its hold ends ([`freed_held`]).
-        let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
+        let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed_read);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
         while i < all.len() {
@@ -2900,8 +2906,8 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
 pub(crate) fn linger_over(handle: u64) -> bool {
     with_registry(|r| {
         !r.by_handle.contains_key(&handle)
-            && !(HOLDING.load(Relaxed) > 0 && held().contains_key(&handle))
-            && !(FREED_COUNT.load(Relaxed) > 0 && freed().contains_key(&handle))
+            && !(HOLDING.load(Relaxed) > 0 && held_read().contains_key(&handle))
+            && !(FREED_COUNT.load(Relaxed) > 0 && freed_read().contains_key(&handle))
     })
 }
 
@@ -3058,7 +3064,8 @@ struct Freed {
 
 /// By title slot. Lock order: the registry's lock, and [`HELD`]'s and
 /// [`LINGER`]'s, before this one; none of the layer's is taken under it.
-static FREED: Mutex<BTreeMap<u64, Freed>> = Mutex::new(BTreeMap::new());
+static FREED: LazyLock<RwLock<crate::FastMap<u64, Freed>>> =
+    LazyLock::new(|| RwLock::new(crate::FastMap::default()));
 /// How many [`FREED`] has: with none, a making does not take its lock.
 static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics, since the last line: the most submissions and frames a
@@ -3066,8 +3073,12 @@ static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static FREED_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
-    FREED.lock().unwrap_or_else(|e| e.into_inner())
+fn freed_read() -> std::sync::RwLockReadGuard<'static, crate::FastMap<u64, Freed>> {
+    FREED.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn freed() -> std::sync::RwLockWriteGuard<'static, crate::FastMap<u64, Freed>> {
+    FREED.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether the host slot of the title slot at `handle` keeps showing what
@@ -3086,20 +3097,24 @@ pub(crate) fn freed_held(handle: u64, view: Option<&View>, for_draw: bool) -> bo
     if FREED_COUNT.load(Relaxed) == 0 {
         return false;
     }
+    if view.is_none() {
+        let all = freed_read();
+        if !all.contains_key(&handle) {
+            return false;
+        }
+        if for_draw {
+            add(FREED_BINDS, 1);
+        }
+        return true;
+    }
     let mut all = freed();
     if !all.contains_key(&handle) {
         return false;
     }
-    if view.is_some() {
-        all.remove(&handle);
-        FREED_COUNT.fetch_sub(1, Relaxed);
-        add(FREED_WRITTEN, 1);
-        return false;
-    }
-    if for_draw {
-        add(FREED_BINDS, 1);
-    }
-    true
+    all.remove(&handle);
+    FREED_COUNT.fetch_sub(1, Relaxed);
+    add(FREED_WRITTEN, 1);
+    false
 }
 
 /// The mip handle `handle` was released (`crate::mips::release`): its
@@ -4995,7 +5010,7 @@ pub(crate) fn report(frames: f64) {
     );
     let ended = c[FREED_ENDED].max(1) as f64;
     let freed_most = FREED_MOST.each_ref().map(|n| n.swap(0, Relaxed));
-    let freed_held_now = freed().len();
+    let freed_held_now = freed_read().len();
     tracing::debug!(
         "  texture events per frame, view slots the title freed while they showed a texture of the registry or a \
          released one (shown nothing of it from there on: the next record there is another view's) {:.2}; slots \

@@ -23,6 +23,7 @@ pub mod runtime;
 pub mod settings;
 pub mod trainer_interop;
 pub mod vehicle;
+pub mod watchdog;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

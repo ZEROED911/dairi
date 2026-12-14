@@ -44,6 +44,7 @@ pub struct CrashReport {
     pub suggestion: String,
     pub exit_code: String,
     pub sanitized_report: String,
+    pub culprit_module: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -282,6 +283,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
     "LARP_SUBMIT_AHEAD",
+    "LARP_FIRST_PERSON_FOV",
 ];
 
 /// A `LARP_*` or `DAIRI_*` variable (its name in upper case) the launcher owns: cleared
@@ -518,14 +520,17 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_OWNED", owned.join(","));
     }
 
+    let workers_str = if launch.subrender_workers == 0 {
+        "auto".to_owned()
+    } else {
+        launch.subrender_workers.to_string()
+    };
     let rt_val = if launch.rt == "off" { "off" } else { "hardware" };
     child
         .env("LARP_RT", rt_val)
         .env("DAIRI_RT", rt_val)
-        .env(
-            "LARP_SUBRENDER_WORKERS",
-            launch.subrender_workers.to_string(),
-        )
+        .env("LARP_SUBRENDER_WORKERS", &workers_str)
+        .env("DAIRI_SUBRENDER_WORKERS", &workers_str)
         .env(
             "LARP_LAZY_PIPELINES",
             if launch.lazy_pipelines { "1" } else { "0" },
@@ -585,8 +590,21 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
         _ => {}
     }
-    if launch.submit_ahead {
-        child.env("DAIRI_SUBMIT_AHEAD", "1");
+    match launch.submit_ahead.as_str() {
+        "on" => {
+            child.env("DAIRI_SUBMIT_AHEAD", "1");
+        }
+        "off" => {
+            child.env("DAIRI_SUBMIT_AHEAD", "0");
+        }
+        _ => {
+            child.env("DAIRI_SUBMIT_AHEAD", "auto");
+        }
+    }
+    if let Some(fov) = launch.first_person_fov {
+        let deg = fov.clamp(60, 110).to_string();
+        child.env("DAIRI_FIRST_PERSON_FOV", &deg);
+        child.env("LARP_FIRST_PERSON_FOV", &deg);
     }
     if let Some(pct) = launch.custom_upscaler_scale {
         let scale = format!("{:.2}", f64::from(pct.clamp(33, 100)) / 100.0);
@@ -1425,6 +1443,7 @@ pub(crate) fn analyze_crash_doctor(
     };
     let combined = format!("{diag_summary}\n{crash_tail}\n{log_tail}").to_ascii_lowercase();
     let proxy_or_mod = detect_proxy_or_mod_stack_module(crash_tail, log_tail);
+    let culprit_module = proxy_or_mod.as_ref().map(|(m, _)| m.clone());
     let (category, title, suggestion): (String, String, String) = if matches!(hex, Some(0x887A_0005..=0x887A_0007))
         || combined.contains("dred")
         || combined.contains("aftermath")
@@ -1543,6 +1562,7 @@ pub(crate) fn analyze_crash_doctor(
         suggestion: suggestion.into(),
         exit_code,
         sanitized_report: sanitize_bug_report(&raw_report, username),
+        culprit_module,
     }
 }
 
@@ -2048,6 +2068,7 @@ mod tests {
         );
         assert_eq!(dxgi_report.category, "External Mod / Proxy DLL Crash");
         assert!(dxgi_report.title.contains("dxgi.dll"));
+        assert_eq!(dxgi_report.culprit_module.as_deref(), Some("dxgi.dll"));
         assert!(dxgi_report.suggestion.contains("version.dll"));
         assert!(!dxgi_report.suggestion.contains("MFG-Unlocker"));
 
@@ -2096,7 +2117,7 @@ mod tests {
             ..Default::default()
         };
         config.launch.rt = "off".into();
-        config.launch.submit_ahead = true;
+        config.launch.submit_ahead = "on".into();
         let saved_before = config.clone();
 
         let mut cmd = prepare_command(&config, &root, Kind::Play).unwrap();

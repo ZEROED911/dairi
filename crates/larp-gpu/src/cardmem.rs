@@ -417,6 +417,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     if let Some(f) = figures() {
         crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
         overflow_tick(f);
+        pre_overflow_tick(f);
     }
 }
 
@@ -542,6 +543,102 @@ fn overflow_tick(f: Figures) {
     if trigger {
         execute_emergency_purge(Some(f), "overflow");
     }
+}
+
+const PRE_OVERFLOW_TRIGGER_PCT: u128 = 90;
+const PRE_OVERFLOW_CLEAR_PCT: u128 = 82;
+const PRE_OVERFLOW_MIP_PCT: u128 = 93;
+const PRE_OVERFLOW_TRIGGER_FRAMES: u32 = 30;
+const PRE_OVERFLOW_COOLDOWN_FRAMES: u32 = 600;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PreOverflowGuard {
+    streak: u32,
+    cooldown: u32,
+    armed: bool,
+}
+
+impl PreOverflowGuard {
+    fn step(&mut self, used: u64, budget: u64) -> Option<bool> {
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+        }
+        if budget == 0 {
+            self.streak = 0;
+            return None;
+        }
+        let used_128 = u128::from(used);
+        let budget_128 = u128::from(budget);
+        if used_128 * 100 <= budget_128 * PRE_OVERFLOW_CLEAR_PCT {
+            self.armed = false;
+            self.streak = 0;
+            return None;
+        }
+        if used <= budget && used_128 * 100 >= budget_128 * PRE_OVERFLOW_TRIGGER_PCT {
+            self.streak = self.streak.saturating_add(1);
+            if !self.armed && self.cooldown == 0 && self.streak >= PRE_OVERFLOW_TRIGGER_FRAMES {
+                self.armed = true;
+                self.streak = 0;
+                self.cooldown = PRE_OVERFLOW_COOLDOWN_FRAMES;
+                let trim_mips = used_128 * 100 >= budget_128 * PRE_OVERFLOW_MIP_PCT;
+                return Some(trim_mips);
+            }
+        } else {
+            self.streak = 0;
+        }
+        None
+    }
+}
+
+static PRE_OVERFLOW: Mutex<PreOverflowGuard> = Mutex::new(PreOverflowGuard {
+    streak: 0,
+    cooldown: 0,
+    armed: false,
+});
+
+fn auto_vram_rescue_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::env_var("AUTO_VRAM_RESCUE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn pre_overflow_tick(f: Figures) {
+    if !auto_vram_rescue_enabled() {
+        return;
+    }
+    let Some(trim_mips) = PRE_OVERFLOW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .step(f.used, f.budget)
+    else {
+        return;
+    };
+    let dropped_mips = if trim_mips { crate::mips::emergency_trim() } else { 0 };
+    let trimmed_heaps = crate::heaps::trim_all_idle_card_spares();
+    let trimmed_scratch = crate::host::trim_card_spare_chunks();
+    crate::shadow::let_go_idle();
+    crate::shadow::trim_uploads(crate::host::finished(), crate::host::now_ms());
+    let summary_text = format!(
+        "Auto-rescue (>=90%): {} MB mips, {} idle heaps, {} MB scratch",
+        dropped_mips >> 20,
+        trimmed_heaps,
+        trimmed_scratch >> 20,
+    );
+    *LAST_PURGE_SUMMARY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(summary_text);
+    tracing::info!(
+        used_mb = f.used >> 20,
+        budget_mb = f.budget >> 20,
+        trim_mips,
+        dropped_mips_mb = dropped_mips >> 20,
+        trimmed_heaps,
+        trimmed_scratch_mb = trimmed_scratch >> 20,
+        "card memory: executed auto VRAM pressure rescue pass (>=90% budget)"
+    );
 }
 
 /// Free space in the texture heaps the pool's next textures are placed in,
@@ -988,6 +1085,35 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn pre_overflow_guard_triggers_at_90pct_with_hysteresis_and_cooldown() {
+        let mut g = PreOverflowGuard::default();
+        let budget = 10_000u64;
+
+        // 89% never triggers.
+        for _ in 0..60 {
+            assert_eq!(g.step(8_900, budget), None);
+        }
+        // 90% for 29 frames stays quiet; frame 30 triggers gentle rescue (without mip drop).
+        for _ in 0..(PRE_OVERFLOW_TRIGGER_FRAMES - 1) {
+            assert_eq!(g.step(9_000, budget), None);
+        }
+        assert_eq!(g.step(9_000, budget), Some(false));
+
+        // Staying in 83..99% hysteresis band never re-triggers even after cooldown.
+        for _ in 0..(PRE_OVERFLOW_COOLDOWN_FRAMES + 50) {
+            assert_eq!(g.step(9_500, budget), None);
+        }
+
+        // Dropping <= 82% disarms; next >=93% streak triggers full trim including mips.
+        assert_eq!(g.step(8_200, budget), None);
+        assert!(!g.armed);
+        for _ in 0..(PRE_OVERFLOW_TRIGGER_FRAMES - 1) {
+            assert_eq!(g.step(9_300, budget), None);
+        }
+        assert_eq!(g.step(9_300, budget), Some(true));
     }
 
     #[test]

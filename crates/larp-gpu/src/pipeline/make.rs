@@ -29,7 +29,8 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use crate::FastMap as HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1402,7 +1403,7 @@ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    shared.get_or_insert_with(Default::default).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -2236,7 +2237,14 @@ fn worker_count() -> (usize, usize) {
     };
     let (steady, while_held) = match asked {
         Some(n) => (n, n),
-        None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
+        None => {
+            let (s, h) = (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib));
+            if crate::host::host().is_some_and(|host| host.is_amd_rdna2_or_navi33()) {
+                (s.min(2), h.min(4))
+            } else {
+                (s, h)
+            }
+        }
     };
     let workers = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok())
@@ -2573,7 +2581,7 @@ fn sync_driver_compiler_priority(bulk: bool) {
         const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
         let mut direct_targets: Vec<u32> = Vec::new();
         let mut d3d_bg_count = 0usize;
-        let mut nvwgf_by_start: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut nvwgf_by_start: HashMap<usize, Vec<u32>> = Default::default();
         for tid in tids {
             // SAFETY: querying description and start address of a thread in our own process.
             let h = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid) };

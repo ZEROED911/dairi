@@ -54,7 +54,10 @@ float4 texel(Corner c) : SV_Target {
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
-        float3 straight = col.rgb / max(alpha, 1e-4);
+        if (alpha <= 1e-4) {
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
+        float3 straight = col.rgb / alpha;
         float3 lin709 = pow(saturate(straight), 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
@@ -298,4 +301,19 @@ pub(crate) fn record(
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SOURCE;
+
+    #[test]
+    fn planes_hlsl_compiles_for_vs_and_ps() {
+        let vs = crate::host::compile(SOURCE, windows::core::s!("corner"), windows::core::s!("vs_5_1"))
+            .expect("planes VS must compile under FXC vs_5_1");
+        let ps = crate::host::compile(SOURCE, windows::core::s!("texel"), windows::core::s!("ps_5_1"))
+            .expect("planes PS must compile under FXC ps_5_1");
+        assert!(!vs.is_empty() && !ps.is_empty());
+        assert!(SOURCE.contains("if (alpha <= 1e-4)"));
+    }
 }

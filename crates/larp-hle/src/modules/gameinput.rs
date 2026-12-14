@@ -466,24 +466,47 @@ enum PerfHotkey {
     EmergencyVramPurge,
 }
 
-fn classify_f9_hotkey(keys: &[KeyState]) -> PerfHotkey {
-    const F9: u8 = 0x78;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum F10Hotkey {
+    None,
+    MenuToggle,
+    MissionUnstickToggle,
+}
+
+fn has_ctrl_shift(keys: &[KeyState]) -> bool {
     const VK_SHIFT: u8 = 0x10;
     const VK_CONTROL: u8 = 0x11;
     const VK_LSHIFT: u8 = 0xA0;
     const VK_RSHIFT: u8 = 0xA1;
     const VK_LCONTROL: u8 = 0xA2;
     const VK_RCONTROL: u8 = 0xA3;
-    if !keys.iter().any(|k| k.virtual_key == F9) {
-        return PerfHotkey::None;
-    }
     let ctrl = keys
         .iter()
         .any(|k| matches!(k.virtual_key, VK_CONTROL | VK_LCONTROL | VK_RCONTROL));
     let shift = keys
         .iter()
         .any(|k| matches!(k.virtual_key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT));
-    if ctrl && shift {
+    ctrl && shift
+}
+
+fn classify_f10_hotkey(keys: &[KeyState]) -> F10Hotkey {
+    const F10: u8 = 0x79;
+    if !keys.iter().any(|k| k.virtual_key == F10) {
+        return F10Hotkey::None;
+    }
+    if has_ctrl_shift(keys) {
+        F10Hotkey::MissionUnstickToggle
+    } else {
+        F10Hotkey::MenuToggle
+    }
+}
+
+fn classify_f9_hotkey(keys: &[KeyState]) -> PerfHotkey {
+    const F9: u8 = 0x78;
+    if !keys.iter().any(|k| k.virtual_key == F9) {
+        return PerfHotkey::None;
+    }
+    if has_ctrl_shift(keys) {
         PerfHotkey::EmergencyVramPurge
     } else {
         PerfHotkey::ToggleOverlay
@@ -491,12 +514,14 @@ fn classify_f9_hotkey(keys: &[KeyState]) -> PerfHotkey {
 }
 
 /// The performance panel's key (F9), emergency VRAM purge (`Ctrl+Shift+F9`),
-/// and 30-second benchmark key (F11): rising edge triggers each; the title
-/// never sees F9 or F11.
+/// 30 FPS Mission Unstick toggle (`Ctrl+Shift+F10`), and 30-second benchmark key
+/// (F11): rising edge triggers each; the title never sees F9, F11, or `Ctrl+Shift+F10`.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
+    const F10: u8 = 0x79;
     const F11: u8 = 0x7A;
     static HELD_F9: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static HELD_UNSTICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static HELD_F11: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let f9_action = classify_f9_hotkey(&keys);
     let held_f9 = f9_action != PerfHotkey::None;
@@ -509,6 +534,16 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
             }
             PerfHotkey::None => {}
         }
+    }
+    let unstick_action = classify_f10_hotkey(&keys);
+    let held_unstick = unstick_action == F10Hotkey::MissionUnstickToggle;
+    if HELD_UNSTICK.swap(held_unstick, Ordering::Relaxed) != held_unstick && held_unstick {
+        let on = larp_gpu::frame::toggle_mission_unstick();
+        tracing::info!(on, "hotkey: Ctrl+Shift+F10 toggled 30 FPS Mission Unstick");
+    }
+    if unstick_action == F10Hotkey::MissionUnstickToggle {
+        // Strip VK_F10 before `menu_input` so Ctrl+Shift+F10 never opens the F10 overlay.
+        keys.retain(|k| k.virtual_key != F10);
     }
     let held_f11 = keys.iter().any(|k| k.virtual_key == F11);
     if HELD_F11.swap(held_f11, Ordering::Relaxed) != held_f11 && held_f11 {
@@ -2020,12 +2055,17 @@ mod extended_scan_tests {
 
     #[test]
     fn ctrl_shift_f9_routes_to_emergency_vram_purge_without_toggling_overlay() {
-        use super::{KeyState, PerfHotkey, classify_f9_hotkey};
+        use super::{F10Hotkey, KeyState, PerfHotkey, classify_f9_hotkey, classify_f10_hotkey};
         let key = |vk: u8| KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false };
         assert_eq!(classify_f9_hotkey(&[]), PerfHotkey::None);
         assert_eq!(classify_f9_hotkey(&[key(0x78)]), PerfHotkey::ToggleOverlay);
         assert_eq!(classify_f9_hotkey(&[key(0xA2), key(0x78)]), PerfHotkey::ToggleOverlay);
         assert_eq!(classify_f9_hotkey(&[key(0xA2), key(0xA0), key(0x78)]), PerfHotkey::EmergencyVramPurge);
         assert_eq!(classify_f9_hotkey(&[key(0x11), key(0x10), key(0x78)]), PerfHotkey::EmergencyVramPurge);
+
+        assert_eq!(classify_f10_hotkey(&[]), F10Hotkey::None);
+        assert_eq!(classify_f10_hotkey(&[key(0x79)]), F10Hotkey::MenuToggle);
+        assert_eq!(classify_f10_hotkey(&[key(0xA2), key(0xA0), key(0x79)]), F10Hotkey::MissionUnstickToggle);
+        assert_eq!(classify_f10_hotkey(&[key(0x11), key(0x10), key(0x79)]), F10Hotkey::MissionUnstickToggle);
     }
 }

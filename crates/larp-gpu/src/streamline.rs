@@ -75,6 +75,10 @@ const fn dlssg_result_ok(result: i32) -> bool {
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
+/// `sl::kBufferTypeUIColorAndAlpha` (`sl_consts.h`: 23).
+const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
+const SL_BOOL_FALSE: u8 = 0;
+const SL_BOOL_TRUE: u8 = 1;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
@@ -942,13 +946,29 @@ static PRESENT_SYNC: Mutex<()> = Mutex::new(());
 static PRESENT_THREAD: AtomicU64 = AtomicU64::new(0);
 static SWAPCHAIN_READY: AtomicBool = AtomicBool::new(false);
 static PRESENTS_SEEN: AtomicU64 = AtomicU64::new(0);
+static LAST_OPTIONS_PRESENT: AtomicU64 = AtomicU64::new(u64::MAX);
 static COLOR_EXTENT: AtomicU64 = AtomicU64::new(0);
 static MVEC_EXTENT: AtomicU64 = AtomicU64::new(0);
 static COLOR_FORMAT: AtomicU32 = AtomicU32::new(0);
 static MVEC_FORMAT: AtomicU32 = AtomicU32::new(0);
 static DEPTH_FORMAT: AtomicU32 = AtomicU32::new(0);
 static HUDLESS_FORMAT: AtomicU32 = AtomicU32::new(0);
+static UI_FORMAT: AtomicU32 = AtomicU32::new(0);
+static UI_RECOMP_REFUSED: AtomicBool = AtomicBool::new(false);
 static CACHED_DLSSG_STATE: Mutex<Option<(u32, u32, u32)>> = Mutex::new(None);
+
+/// Whether Streamline UI recomposition (`kBufferTypeUIColorAndAlpha` +
+/// `enableUserInterfaceRecomposition`) is enabled and accepted by the runtime.
+pub(crate) fn ui_recomp_active() -> bool {
+    static ENV_ON: OnceLock<bool> = OnceLock::new();
+    *ENV_ON.get_or_init(|| crate::enabled_by_default("LARP_SL_UI_RECOMP")) && !UI_RECOMP_REFUSED.load(Relaxed)
+}
+
+/// Concrete DXGI formats with >= 8-bit alpha accepted for Streamline
+/// `kBufferTypeUIColorAndAlpha` (excludes typeless and 2-bit-alpha `R10G10B10A2`).
+pub(crate) fn valid_ui_buffer_format(format: u32) -> bool {
+    matches!(format, 10 | 28 | 29 | 87 | 91)
+}
 
 fn current_thread_id() -> u64 {
     // SAFETY: Win32 GetCurrentThreadId has no preconditions.
@@ -964,7 +984,12 @@ pub(crate) fn mark_present_thread() {
 /// and DXGI `format`.
 pub(crate) fn note_swapchain_ready(width: u32, height: u32, format: u32) {
     if width > 0 && height > 0 {
-        COLOR_EXTENT.store((u64::from(width) << 32) | u64::from(height), Release);
+        let packed = (u64::from(width) << 32) | u64::from(height);
+        let prev = COLOR_EXTENT.swap(packed, Release);
+        if prev != 0 && prev != packed {
+            PRESENTS_SEEN.store(0, Release);
+            LAST_OPTIONS_PRESENT.store(u64::MAX, Relaxed);
+        }
         if format != 0 {
             COLOR_FORMAT.store(format, Release);
         }
@@ -1019,9 +1044,16 @@ fn sanitize_extent(extent: Extent, desc_w: u32, desc_h: u32) -> Option<Extent> {
 }
 
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
-/// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>) -> bool {
+/// HUD-less picture and UI color/alpha plane on `list`, which runs before its
+/// present: Streamline copies each there.
+pub(crate) fn tag(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    ui: Option<Tag>,
+) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let build = |t: &Tag| -> Option<(Resource, Extent)> {
@@ -1043,7 +1075,7 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
             mip_levels: u32::from(desc.MipLevels),
             array_layers: u32::from(desc.DepthOrArraySize),
             gpu_virtual_address: 0,
-            flags: desc.Flags.0 as u32,
+            flags: 0,
             usage: 0,
             internal_flags: 0,
             reserved: 0,
@@ -1053,6 +1085,18 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     let Some((depth_res, depth_ext)) = build(&depth) else { return false };
     let Some((vec_res, vec_ext)) = build(&vectors) else { return false };
     let hudless_built = hudless.as_ref().and_then(build);
+    let ui_built = if ui_recomp_active()
+        && let Some((_, h_ext)) = hudless_built.as_ref()
+        && let Some(u_tag) = ui.as_ref()
+        && let Some((u_res, u_ext)) = build(u_tag)
+        && valid_ui_buffer_format(u_res.native_format)
+        && u_ext.width == h_ext.width
+        && u_ext.height == h_ext.height
+    {
+        Some((u_res, u_ext))
+    } else {
+        None
+    };
     if depth_res.native_format != 0 {
         DEPTH_FORMAT.store(depth_res.native_format, Release);
     }
@@ -1066,12 +1110,18 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
             HUDLESS_FORMAT.store(h_res.native_format, Release);
         }
     }
+    if let Some((u_res, _)) = ui_built.as_ref() {
+        UI_FORMAT.store(u_res.native_format, Release);
+    } else {
+        UI_FORMAT.store(0, Release);
+    }
     let mut inputs = [
         Some((depth_res, BUFFER_DEPTH, depth_ext)),
         Some((vec_res, BUFFER_MOTION_VECTORS, vec_ext)),
         hudless_built.map(|(r, ext)| (r, BUFFER_HUDLESS, ext)),
+        ui_built.map(|(r, ext)| (r, BUFFER_UI_COLOR_AND_ALPHA, ext)),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 3, _>(|_| ResourceTag {
+    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
         kind: 0,
@@ -1137,6 +1187,14 @@ fn should_skip_dlssg_set(
     presents_seen == 0 || color_w == 0 || color_h == 0 || mvec_w == 0 || mvec_h == 0
 }
 
+fn should_dedup_dlssg_present(force: bool, last_present: u64, current_present: u64) -> bool {
+    !force && last_present == current_present
+}
+
+fn dlssg_options_key(on: bool, count: u32, ui_recomp: bool, ui_fmt: u32) -> u32 {
+    ((ui_fmt & 0xFF) << 8) | 0x80 | (u32::from(ui_recomp) << 5) | (u32::from(on) << 4) | (count & 0xF)
+}
+
 /// DLSS-G on (`count` frames generated to each of the title's) or off,
 /// for the presents after this; given only where it changes. Its resources
 /// are kept while it is off, so it comes back without a stall.
@@ -1155,7 +1213,10 @@ fn dlssg_inner(on: bool, count: u32, force: bool) -> Option<u32> {
     } else {
         requested
     };
-    let key = 1 + u32::from(on) * 8 + effective;
+    let ui_fmt = UI_FORMAT.load(Acquire);
+    let hudless_fmt = HUDLESS_FORMAT.load(Acquire);
+    let mut use_ui_recomp = on && ui_fmt != 0 && hudless_fmt != 0 && ui_recomp_active();
+    let key = dlssg_options_key(on, effective, use_ui_recomp, if use_ui_recomp { ui_fmt } else { 0 });
     let given = GIVEN.load(Relaxed);
     if !force && given == key {
         return Some(effective);
@@ -1169,13 +1230,16 @@ fn dlssg_inner(on: bool, count: u32, force: bool) -> Option<u32> {
     if should_skip_dlssg_set(on, given, force, presents_seen, color_w, color_h, mvec_w, mvec_h) {
         return if on { None } else { Some(effective) };
     }
+    if should_dedup_dlssg_present(force, LAST_OPTIONS_PRESENT.load(Relaxed), presents_seen) {
+        return if on { None } else { Some(effective) };
+    }
     let color_fmt = COLOR_FORMAT.load(Acquire);
     let mvec_fmt = MVEC_FORMAT.load(Acquire);
     let depth_fmt = DEPTH_FORMAT.load(Acquire);
-    let hudless_fmt = HUDLESS_FORMAT.load(Acquire);
     let _sync = present_sync();
     let mut try_count = effective;
     loop {
+        let active_ui_fmt = if use_ui_recomp { ui_fmt } else { 0 };
         let options = DlssgOptions {
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
             mode: u32::from(on),
@@ -1192,14 +1256,15 @@ fn dlssg_inner(on: bool, count: u32, force: bool) -> Option<u32> {
             mvec_buffer_format: mvec_fmt,
             depth_buffer_format: depth_fmt,
             hudless_buffer_format: if hudless_fmt != 0 { hudless_fmt } else { color_fmt },
-            ui_buffer_format: 0,
+            ui_buffer_format: active_ui_fmt,
             on_error_callback: std::ptr::null(),
             reserved15: 2,
             queue_parallelism_mode: 0,
-            enable_user_interface_recomposition: 0,
+            enable_user_interface_recomposition: if use_ui_recomp { SL_BOOL_TRUE } else { SL_BOOL_FALSE },
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: options of the SDK's layout, alive for the call.
+        LAST_OPTIONS_PRESENT.store(presents_seen, Relaxed);
         let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
         if dlssg_result_ok(result) {
             if on && try_count < requested {
@@ -1210,9 +1275,19 @@ fn dlssg_inner(on: bool, count: u32, force: bool) -> Option<u32> {
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            GIVEN.store(1 + u32::from(on) * 8 + try_count, Relaxed);
-            tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
+            GIVEN.store(dlssg_options_key(on, try_count, use_ui_recomp, active_ui_fmt), Relaxed);
+            tracing::debug!(on, count = try_count, ui_recomp = use_ui_recomp, ui_fmt = active_ui_fmt, result, "Streamline: DLSS-G options given");
             return Some(try_count);
+        }
+        if use_ui_recomp {
+            use_ui_recomp = false;
+            UI_RECOMP_REFUSED.store(true, Relaxed);
+            UI_FORMAT.store(0, Release);
+            tracing::info!(
+                result,
+                "Streamline: DLSS-G UI recomposition refused by runtime; falling back cleanly to HUDLessColor only"
+            );
+            continue;
         }
         if on && try_count > 1 {
             try_count -= 1;
@@ -1245,6 +1320,9 @@ pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
 /// Streamline releases its swap-chain references before resize, and resets
 /// `GIVEN` so the next present re-applies options.
 pub(crate) fn resizing() {
+    PRESENTS_SEEN.store(0, Release);
+    LAST_OPTIONS_PRESENT.store(u64::MAX, Relaxed);
+    UI_FORMAT.store(0, Release);
     if !active() {
         return;
     }
@@ -1457,5 +1535,38 @@ mod tests {
         assert!(should_skip_dlssg_set(true, 0, false, 1, 2560, 1440, 0, 960));
         // Turning On after Frame 0 with valid non-zero extents proceeds.
         assert!(!should_skip_dlssg_set(true, 0, false, 1, 2560, 1440, 1706, 960));
+    }
+
+    #[test]
+    fn dlssg_set_dedup_blocks_duplicate_calls_on_same_present_unless_forced() {
+        use super::should_dedup_dlssg_present;
+
+        assert!(!should_dedup_dlssg_present(false, u64::MAX, 0));
+        assert!(should_dedup_dlssg_present(false, 5, 5));
+        assert!(!should_dedup_dlssg_present(false, 5, 6));
+        assert!(!should_dedup_dlssg_present(true, 5, 5));
+    }
+
+    #[test]
+    fn ui_buffer_format_and_options_key_validate_correctly() {
+        use super::{BUFFER_UI_COLOR_AND_ALPHA, dlssg_options_key, valid_ui_buffer_format};
+
+        assert_eq!(BUFFER_UI_COLOR_AND_ALPHA, 23);
+        // RGBA8/BGRA8 UNORM & SRGB, plus RGBA16F are valid >=8-bit alpha formats.
+        for fmt in [10, 28, 29, 87, 91] {
+            assert!(valid_ui_buffer_format(fmt), "format {fmt} should be accepted");
+        }
+        // Typeless and 2-bit alpha R10G10B10A2 are rejected.
+        for bad in [0, 24, 27, 39, 90] {
+            assert!(!valid_ui_buffer_format(bad), "format {bad} should be rejected");
+        }
+        let k_off = dlssg_options_key(false, 1, false, 0);
+        let k_on_no_ui = dlssg_options_key(true, 3, false, 0);
+        let k_on_ui_rgba8 = dlssg_options_key(true, 3, true, 28);
+        let k_on_ui_hdr = dlssg_options_key(true, 3, true, 10);
+        assert_ne!(k_off, 0);
+        assert_ne!(k_off, k_on_no_ui);
+        assert_ne!(k_on_no_ui, k_on_ui_rgba8);
+        assert_ne!(k_on_ui_rgba8, k_on_ui_hdr);
     }
 }

@@ -300,6 +300,8 @@ pub fn wait_for_previous() {
 fn end() {
     // Release stiff DualSense triggers and stop pad rumble before ending.
     super::gameinput::shutdown();
+    // Drain any in-flight background XGameSave writes before terminating.
+    super::xgamesave::flush_pending_saves();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.

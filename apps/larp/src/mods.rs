@@ -156,6 +156,7 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
     let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("ultrawide"))) else {
         return;
     };
+    larp_ultrawide::set_fov_callback(larp_hle::firstperson::set_ultrawide_fov);
     let started = larp_ultrawide::start_at(dir, game_dir.map(Path::to_path_buf), custom);
     if started.patching && started.res.is_some() {
         // Asked at the title's first settings apply: whether the patches went

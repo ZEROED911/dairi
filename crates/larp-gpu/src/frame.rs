@@ -24,6 +24,7 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+const THIRTIETH_US: u64 = 33_333;
 /// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
 /// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
 /// frame pacing.
@@ -79,6 +80,97 @@ static PERSISTENT_FPS_US: AtomicU64 = AtomicU64::new(0);
 /// Last frame interval explicitly requested by the title via `SetFrameIntervalX`.
 static TITLE_ASKED_US: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+enum MissionUnstickMode {
+    Off,
+    Continuous,
+    Burst(Instant),
+}
+
+static UNSTICK: Mutex<MissionUnstickMode> = Mutex::new(MissionUnstickMode::Off);
+
+fn restored_interval() -> Duration {
+    let persistent = PERSISTENT_FPS_US.load(Ordering::Acquire);
+    if persistent != 0 {
+        return Duration::from_micros(persistent);
+    }
+    let asked = TITLE_ASKED_US.load(Ordering::Relaxed);
+    if asked != 0 {
+        return Duration::from_micros(asked);
+    }
+    SIXTIETH
+}
+
+fn sync_unstick_overlay(active: bool, remaining_secs: u32) {
+    crate::overlay::perf::set_unstick_30fps(active, remaining_secs);
+}
+
+fn check_unstick_state() -> (bool, u32) {
+    let mut mode = UNSTICK.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    match *mode {
+        MissionUnstickMode::Off => (false, 0),
+        MissionUnstickMode::Continuous => (true, 0),
+        MissionUnstickMode::Burst(until) => {
+            if now >= until {
+                *mode = MissionUnstickMode::Off;
+                drop(mode);
+                sync_unstick_overlay(false, 0);
+                set_clock_interval(restored_interval());
+                tracing::info!("mission unstick: 30 FPS burst finished; restored FPS cap");
+                (false, 0)
+            } else {
+                let rem = (until.saturating_duration_since(now).as_secs() + 1).min(99) as u32;
+                (true, rem)
+            }
+        }
+    }
+}
+
+/// Toggles continuous 30 FPS (`33.333 ms`) script-tick unstick mode (`Ctrl+Shift+F10`
+/// or `F10 -> Quick`). Returns the new active state.
+pub fn toggle_mission_unstick() -> bool {
+    let active = {
+        let mut mode = UNSTICK.lock().unwrap_or_else(|e| e.into_inner());
+        let next = match *mode {
+            MissionUnstickMode::Off => MissionUnstickMode::Continuous,
+            MissionUnstickMode::Continuous | MissionUnstickMode::Burst(_) => MissionUnstickMode::Off,
+        };
+        *mode = next;
+        matches!(next, MissionUnstickMode::Continuous)
+    };
+    sync_unstick_overlay(active, 0);
+    if active {
+        set_clock_interval(Duration::from_micros(THIRTIETH_US));
+        tracing::info!("mission unstick: 30 FPS script-tick mode ENABLED");
+    } else {
+        set_clock_interval(restored_interval());
+        tracing::info!("mission unstick: 30 FPS script-tick mode DISABLED");
+    }
+    active
+}
+
+/// Temporarily locks frame intervals to 30 FPS (`33.333 ms`) for `secs` seconds
+/// so 30 Hz-locked mission scripts/triggers advance cleanly without restarting.
+pub fn trigger_mission_unstick_burst(secs: u64) {
+    let secs = secs.clamp(1, 120);
+    let until = Instant::now() + Duration::from_secs(secs);
+    {
+        let mut mode = UNSTICK.lock().unwrap_or_else(|e| e.into_inner());
+        *mode = MissionUnstickMode::Burst(until);
+    }
+    sync_unstick_overlay(true, secs as u32);
+    set_clock_interval(Duration::from_micros(THIRTIETH_US));
+    tracing::info!(secs, "mission unstick: activated 30 FPS script-tick burst");
+}
+
+/// Snapshot of `(active, burst_remaining_secs)` for F9 HUD and `F10 -> Quick`.
+pub fn mission_unstick_snapshot() -> (bool, u32) {
+    let (active, rem) = check_unstick_state();
+    sync_unstick_overlay(active, rem);
+    (active, rem)
+}
+
 /// Applies a persistent `frame_rate` cap from startup settings or F10 immediately
 /// and holds it across title `SetFrameIntervalX` boot/reset calls (#219 / #1023).
 /// Passing `None` restores the title's own interval.
@@ -118,6 +210,9 @@ fn effective_interval_us(asked_us: u32) -> Duration {
         us => u64::from(us),
     };
     TITLE_ASKED_US.store(title_us, Ordering::Relaxed);
+    if check_unstick_state().0 {
+        return Duration::from_micros(THIRTIETH_US);
+    }
     let override_us = PERSISTENT_FPS_US.load(Ordering::Acquire);
     if override_us != 0 {
         return Duration::from_micros(override_us);
@@ -248,6 +343,10 @@ pub(crate) extern "system" fn wait(
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        let (unstick_on, unstick_rem) = check_unstick_state();
+        if unstick_on {
+            sync_unstick_overlay(true, unstick_rem);
+        }
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
@@ -294,6 +393,8 @@ pub(crate) extern "system" fn statistics(
 mod tests {
     use super::*;
 
+    static FRAME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {
         assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
@@ -323,6 +424,7 @@ mod tests {
 
     #[test]
     fn persistent_fps_cap_survives_boot_and_reset_set_interval_until_cleared() {
+        let _guard = FRAME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_frame = FRAME.load(Ordering::Relaxed);
         FRAME.store(0, Ordering::Relaxed);
 
@@ -342,5 +444,35 @@ mod tests {
         assert_eq!(effective_interval_us(33_333), Duration::from_micros(33_333));
 
         FRAME.store(saved_frame, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn mission_unstick_clamps_to_30fps_and_restores_prior_fps_cleanly() {
+        let _guard = FRAME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *UNSTICK.lock().unwrap_or_else(|e| e.into_inner()) = MissionUnstickMode::Off;
+        apply_live_fps(Some(60));
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(16_667));
+
+        assert!(toggle_mission_unstick());
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(33_333));
+        assert_eq!(mission_unstick_snapshot(), (true, 0));
+
+        assert!(!toggle_mission_unstick());
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(16_667));
+        assert_eq!(mission_unstick_snapshot(), (false, 0));
+
+        trigger_mission_unstick_burst(5);
+        let (active, rem) = mission_unstick_snapshot();
+        assert!(active);
+        assert!(rem >= 4 && rem <= 5);
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(33_333));
+
+        // Simulating elapsed burst restores persistent cap immediately.
+        *UNSTICK.lock().unwrap_or_else(|e| e.into_inner()) =
+            MissionUnstickMode::Burst(Instant::now() - Duration::from_secs(1));
+        assert_eq!(mission_unstick_snapshot(), (false, 0));
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(16_667));
+
+        apply_live_fps(None);
     }
 }

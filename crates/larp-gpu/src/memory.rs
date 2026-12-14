@@ -37,7 +37,7 @@
 //! bytes are compared on the CPU afterwards, as for any unordered access
 //! view): a dirty-page mask written by the shader would bound both.
 
-use std::collections::HashMap;
+use crate::FastMap as HashMap;
 use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -87,7 +87,7 @@ struct Memory {
     /// The frame now, for `Numbered::used`.
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
-    refused: std::collections::HashSet<u64>,
+    refused: crate::FastSet<u64>,
 }
 
 /// A numbered copy.
@@ -208,10 +208,10 @@ impl Memory {
             entries: vec![0; dwords as usize],
             faults,
             copies: Vec::new(),
-            by_shadow: HashMap::new(),
+            by_shadow: Default::default(),
             free: Vec::new(),
             handed: 0,
-            heaps: HashMap::new(),
+            heaps: Default::default(),
             frame: u64::MAX,
             now: crate::frame::current(),
             refused: Default::default(),

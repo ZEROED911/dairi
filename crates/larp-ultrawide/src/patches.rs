@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use crate::options::{DisableUpscaling, Options};
 use crate::sys::*;
@@ -764,6 +765,12 @@ fn alloc_near(base: usize, read: Read, bytes: usize) -> Option<usize> {
 
 /// Camera field of view multiplier.
 fn fov(scale: f64, read: Read) -> Option<Vec<Patch>> {
+    if read(FOV_HOOK, 1) == Some(vec![0xE8]) {
+        if let Some(cb) = FOV_CALLBACK.get() {
+            cb(scale as f32);
+        }
+        return Some(vec![]);
+    }
     let orig = read(FOV_HOOK, 8)?;
     let mut j = vec![0xe9];
     j.extend(rel(CAVE2, FOV_HOOK + 5));
@@ -1062,6 +1069,17 @@ impl Gate {
 
 /// The gate of this process's patcher.
 pub(crate) static GATE: Gate = Gate::new();
+static PATCH_LOCK: Mutex<()> = Mutex::new(());
+static FOV_CALLBACK: OnceLock<fn(f32)> = OnceLock::new();
+
+pub(crate) fn with_patch_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+pub(crate) fn set_fov_callback(cb: fn(f32)) {
+    let _ = FOV_CALLBACK.set(cb);
+}
 
 pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
@@ -1111,6 +1129,7 @@ pub fn memory_patcher(o: Options) {
                 let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
                 let mut extra = memory_only(&o, hud_at, pages_at);
                 extra.extend(lighting(&o, native, tiles::create_device as *const () as u64));
+                let _patch_guard = PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let extra_bad = differing(&extra, &read);
                 let list = patch_list(&o, &read).map(|mut l| {
                     if extra_bad.is_empty() { l.extend(extra) } else { eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad)) }
@@ -1134,6 +1153,11 @@ pub fn memory_patcher(o: Options) {
                             std::ptr::copy_nonoverlapping(new.as_ptr(), (base + at) as *mut u8, new.len());
                             VirtualProtect((base + at) as *mut c_void, new.len(), old, &mut old);
                         }
+                    }
+                    if let Some(uw_fov) = o.fov
+                        && let Some(cb) = FOV_CALLBACK.get()
+                    {
+                        cb(uw_fov as f32);
                     }
                     GATE.finish();
                     eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());

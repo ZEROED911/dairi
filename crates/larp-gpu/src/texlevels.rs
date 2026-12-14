@@ -18,7 +18,7 @@
 //!   through a table entry ([`bind`], [`submitted`], [`in_flight`]): a
 //!   draw that read the new texture before its copy.
 
-use std::collections::HashMap;
+use crate::FastMap as HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -101,7 +101,7 @@ pub(crate) fn bound(kind: usize, clamped: bool, tex: impl FnOnce() -> Tex, viewe
     }
     let tex = tex();
     let mut rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
-    let row = rows.get_or_insert_with(HashMap::new).entry(tex).or_default();
+    let row = rows.get_or_insert_with(Default::default).entry(tex).or_default();
     row.binds[kind.min(KINDS - 1)] += 1;
     if clamped {
         row.binds[CLAMPED] += 1;
@@ -210,7 +210,7 @@ static BINDS: Mutex<Option<HashMap<usize, Vec<u64>>>> = Mutex::new(None);
 /// later write to the title's slot does not reach it.)
 pub(crate) fn bind(list: usize, handle: u64) {
     let mut binds = BINDS.lock().unwrap_or_else(|e| e.into_inner());
-    let v = binds.get_or_insert_with(HashMap::new).entry(list).or_default();
+    let v = binds.get_or_insert_with(Default::default).entry(list).or_default();
     if v.last() != Some(&handle) {
         v.push(handle);
     }
@@ -229,7 +229,7 @@ pub(crate) fn submitted(list: usize, number: u64) {
     let handles = BINDS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|b| b.get(&list).cloned());
     let Some(handles) = handles.filter(|h| !h.is_empty()) else { return };
     let mut stamps = STAMPS.lock().unwrap_or_else(|e| e.into_inner());
-    let stamps = stamps.get_or_insert_with(HashMap::new);
+    let stamps = stamps.get_or_insert_with(Default::default);
     for h in handles {
         let s = stamps.entry(h).or_default();
         if s[0] != number {

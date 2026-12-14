@@ -2441,6 +2441,65 @@ extern "C" fn first_person_select() {
     )
 }
 
+fn build_first_person_fov_stub(scale_ptr: usize, compare_target: usize) -> [u8; 31] {
+    let mut stub = [0u8; 31];
+    stub[0] = 0x50; // push rax
+    stub[1..3].copy_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+    stub[3..11].copy_from_slice(&(scale_ptr as u64).to_le_bytes());
+    stub[11..15].copy_from_slice(&[0xC5, 0xC2, 0x59, 0x38]); // vmulss xmm7, xmm7, dword ptr [rax]
+    stub[15..17].copy_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+    stub[17..25].copy_from_slice(&(compare_target as u64).to_le_bytes());
+    stub[25..29].copy_from_slice(&[0xC5, 0xF8, 0x2E, 0x38]); // vucomiss xmm7, dword ptr [rax]
+    stub[29] = 0x58; // pop rax
+    stub[30] = 0xC3; // ret
+    stub
+}
+
+fn install_first_person_fov_hook(base: usize) {
+    const FOV_HOOK: usize = 0x416_324C;
+    const UW_CAVE2: usize = 0x5F4_0966 + 0x6C;
+    larp_ultrawide::with_patch_lock(|| {
+        let hook_addr = base + FOV_HOOK;
+        // SAFETY: `base` is the mapped title image before title threads start.
+        let orig = unsafe { std::slice::from_raw_parts(hook_addr as *const u8, 8) };
+        let compare_target = if orig[..4] == [0xC5, 0xF8, 0x2E, 0x3D] {
+            let disp = i32::from_le_bytes(orig[4..8].try_into().unwrap());
+            (hook_addr + 8).wrapping_add_signed(disp as isize)
+        } else if orig[0] == 0xE9 {
+            let disp = i32::from_le_bytes(orig[1..5].try_into().unwrap());
+            let dest = (hook_addr + 5).wrapping_add_signed(disp as isize);
+            let uw_cave2 = base + UW_CAVE2;
+            if dest != uw_cave2 {
+                tracing::debug!(dest = format_args!("{dest:#x}"), "hook: FOV_HOOK already redirected outside ultrawide; skipping first-person FOV stub");
+                return;
+            }
+            // SAFETY: within `UW_CAVE2` (25-byte `fov_cave`), disp32 at +12 and uw_scale f32 at +21.
+            let uw_bytes = unsafe { std::slice::from_raw_parts(uw_cave2 as *const u8, 25) };
+            if uw_bytes[8..12] != [0xC5, 0xF8, 0x2E, 0x3D] {
+                tracing::warn!("hook: unexpected ultrawide fov_cave opcode; skipping first-person FOV stub");
+                return;
+            }
+            let target_disp = i32::from_le_bytes(uw_bytes[12..16].try_into().unwrap());
+            let uw_scale = f32::from_le_bytes(uw_bytes[21..25].try_into().unwrap());
+            larp_hle::firstperson::set_ultrawide_fov(uw_scale);
+            (uw_cave2 + 16).wrapping_add_signed(target_disp as isize)
+        } else {
+            tracing::debug!("hook: unexpected opcode at FOV_HOOK; skipping first-person FOV stub");
+            return;
+        };
+        let stub = build_first_person_fov_stub(
+            larp_hle::firstperson::live_fov_scale_ptr() as usize,
+            compare_target,
+        );
+        // SAFETY: `orig` matches the live 8-byte instruction(s) at `hook_addr`, and `stub` executes
+        // atomically before title execution begins.
+        match unsafe { larp_loader::call_stub(hook_addr, orig, &stub) } {
+            Ok(()) => tracing::debug!("hook: first-person FOV multiplier at title+{FOV_HOOK:#x}"),
+            Err(e) => tracing::warn!("hook: first-person FOV stub at title+{FOV_HOOK:#x} not placed: {e}"),
+        }
+    });
+}
+
 /// Detours the title's camera selector in the image at `base`, if it is a
 /// build we have it for: the `first_person` option (the settings file, the
 /// menu's row, F7) then switches the title's first-person view. Call
@@ -2458,7 +2517,10 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            install_first_person_fov_hook(base);
+        }
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
     }
 }
@@ -3047,6 +3109,20 @@ mod backbuffer_budget_tests {
         assert_eq!(backbuffer_budget_for(2560, 1600), Some(0x0680_0000));
         assert_eq!(backbuffer_budget_for(1920, 1200), Some(0x05A0_0000));
         assert_eq!(backbuffer_budget_for(3840, 2400), Some(0x0900_0000));
+    }
+
+    #[test]
+    fn first_person_fov_stub_encodes_exact_x64_vmulss_vucomiss_sequence() {
+        let stub = super::build_first_person_fov_stub(0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00);
+        assert_eq!(stub.len(), 31);
+        assert_eq!(stub[0], 0x50); // push rax
+        assert_eq!(&stub[1..3], &[0x48, 0xB8]);
+        assert_eq!(&stub[3..11], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&stub[11..15], &[0xC5, 0xC2, 0x59, 0x38]); // vmulss xmm7, xmm7, [rax]
+        assert_eq!(&stub[15..17], &[0x48, 0xB8]);
+        assert_eq!(&stub[17..25], &0x99AA_BBCC_DDEE_FF00u64.to_le_bytes());
+        assert_eq!(&stub[25..29], &[0xC5, 0xF8, 0x2E, 0x38]); // vucomiss xmm7, [rax]
+        assert_eq!(&stub[29..31], &[0x58, 0xC3]); // pop rax; ret
     }
 
     #[test]

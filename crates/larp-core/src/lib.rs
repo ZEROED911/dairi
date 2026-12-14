@@ -6,10 +6,12 @@
 //! * [`logging`]: one tracing setup for all binaries.
 
 pub mod config;
+pub mod fast_map;
 pub mod logging;
 pub mod pad;
 pub mod policy;
 pub mod switch;
 
 pub use config::Config;
+pub use fast_map::{FastHash, FastMap, FastSet};
 pub use policy::{PolicyError, ensure_outside_repo};

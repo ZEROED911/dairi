@@ -93,6 +93,16 @@ pub fn settle() -> bool {
     patches::GATE.settle()
 }
 
+/// Serializes game-memory FOV hook patching against host hooks.
+pub fn with_patch_lock<R>(f: impl FnOnce() -> R) -> R {
+    patches::with_patch_lock(f)
+}
+
+/// Registers an optional callback invoked with `fov_scale` when ultrawide FOV is configured.
+pub fn set_fov_callback(cb: fn(f32)) {
+    patches::set_fov_callback(cb);
+}
+
 /// The size the UI is laid out at for a `res` output with the default
 /// `hud_scale` (4K proportions: at least 3840x2160 in both directions, so
 /// 3840x2400 at 16:10), which the Series S UI plane's target is sized to:

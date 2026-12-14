@@ -19,10 +19,12 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -73,6 +75,126 @@ static SAVES: Mutex<()> = Mutex::new(());
 
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Retries transient Windows directory/file renames caused by AV/indexer locks right after `sync_all()`.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let delays_ms = [5u64, 10, 15, 20, 25, 25];
+    let mut attempt = 0usize;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if attempt < delays_ms.len()
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5 | 32))) =>
+            {
+                std::thread::sleep(Duration::from_millis(delays_ms[attempt]));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+struct SaveQueueState {
+    jobs: VecDeque<Box<dyn FnOnce() + Send>>,
+    busy: bool,
+}
+
+struct SaveWorker {
+    state: Mutex<SaveQueueState>,
+    ready: Condvar,
+    drained: Condvar,
+}
+
+impl SaveWorker {
+    fn get() -> &'static Self {
+        static WORKER: OnceLock<&'static SaveWorker> = OnceLock::new();
+        *WORKER.get_or_init(|| {
+            let worker: &'static SaveWorker = Box::leak(Box::new(SaveWorker {
+                state: Mutex::new(SaveQueueState {
+                    jobs: VecDeque::new(),
+                    busy: false,
+                }),
+                ready: Condvar::new(),
+                drained: Condvar::new(),
+            }));
+            if let Err(err) = std::thread::Builder::new()
+                .name("dairi-gamesave".into())
+                .spawn(move || {
+                    super::placement::title_thread();
+                    worker.run();
+                })
+            {
+                tracing::warn!(%err, "game save: failed to spawn background save worker");
+            }
+            worker
+        })
+    }
+
+    fn enqueue(&'static self, job: impl FnOnce() + Send + 'static) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.jobs.push_back(Box::new(job));
+        drop(guard);
+        self.ready.notify_one();
+    }
+
+    fn flush(&'static self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.busy || !guard.jobs.is_empty() {
+            let now = Instant::now();
+            if now >= deadline {
+                crate::watchdog::report_stall(
+                    "xgamesave",
+                    "flush_pending_saves timed out waiting for background save worker",
+                    timeout,
+                );
+                break;
+            }
+            let (next, _) = self
+                .drained
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+
+    fn run(&'static self) {
+        loop {
+            let job = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.jobs.is_empty() {
+                    guard.busy = false;
+                    self.drained.notify_all();
+                    guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                guard.busy = true;
+                guard.jobs.pop_front()
+            };
+            if let Some(job) = job {
+                let started = Instant::now();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                    tracing::error!("game save: background worker job panicked");
+                }
+                let elapsed = started.elapsed();
+                if elapsed >= crate::watchdog::STALL_THRESHOLD {
+                    crate::watchdog::report_stall(
+                        "xgamesave",
+                        "background save job took >5s",
+                        elapsed,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Flushes any queued background `XGameSave` writes before process exit or
+/// synchronous save operations so no checkpoint write is truncated.
+pub fn flush_pending_saves() {
+    SaveWorker::get().flush(Duration::from_secs(3));
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -280,7 +402,7 @@ fn commit(
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    rename_with_retry(&staged, &dir.join(format!("v{number}")))?;
     Ok(())
 }
 
@@ -532,7 +654,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    if let Err(e) = rename_with_retry(&dir, &gone) {
         return io_error(&dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);
@@ -653,6 +775,23 @@ static DELETE: u8 = 0;
 static READ: u8 = 0;
 static SUBMIT: u8 = 0;
 
+extern "system" fn initialize_sync(
+    _: This,
+    _user: *const c_void,
+    config: *const c_char,
+    _sync_on_demand: bool,
+    out: *mut *mut Provider,
+) -> HRESULT {
+    let saves = runtime::title().saves();
+    if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        return NO_ACCESS;
+    }
+    match Provider::open(&saves, text(config).as_deref()) {
+        Ok(p) => put(out, give(p)),
+        Err(hr) => hr,
+    }
+}
+
 extern "system" fn initialize_async(
     _: This,
     _user: *const c_void,
@@ -679,18 +818,50 @@ extern "system" fn close_provider(_: This, provider: *mut Provider) {
     take(provider);
 }
 
+extern "system" fn quota_sync(_: This, provider: *const Provider, out: *mut i64) -> HRESULT {
+    let Some(p) = get(provider) else {
+        return E_INVALIDARG;
+    };
+    flush_pending_saves();
+    put(out, p.remaining() as i64)
+}
+
 extern "system" fn quota_async(
     _: This,
     provider: *const Provider,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = get(provider)
-        .ok_or(E_INVALIDARG)
-        .map(|p| xasync::bytes(p.remaining() as i64));
-    xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
+    let Some(p) = get(provider) else {
+        return xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), Err(E_INVALIDARG));
+    };
+    let root = p.root.clone();
+    xasync::deferred_with(block, (&raw const QUOTA_CALL).cast(), move |handle| {
+        SaveWorker::get().enqueue(move || {
+            let rem = {
+                let _saves = saves_lock();
+                remaining(&root) as i64
+            };
+            handle.complete(Ok(xasync::bytes(rem)));
+        });
+    })
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
     xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
+}
+
+extern "system" fn delete_sync(
+    _: This,
+    provider: *const Provider,
+    name: *const c_char,
+) -> HRESULT {
+    match (get(provider), text(name)) {
+        (Some(p), Some(name)) if valid_container(&name) => {
+            flush_pending_saves();
+            delete(&p.root, &name)
+        }
+        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
+        _ => E_INVALIDARG,
+    }
 }
 
 extern "system" fn delete_async(
@@ -699,12 +870,24 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
+    let job = match (get(provider), text(name)) {
+        (Some(p), Some(name)) if valid_container(&name) => Ok((p.root.clone(), name)),
+        (Some(_), Some(_)) => Err(INVALID_CONTAINER_NAME),
+        _ => Err(E_INVALIDARG),
     };
-    xasync::finished(block, (&raw const DELETE).cast(), hr)
+    match job {
+        Ok((root, name)) => xasync::deferred_with(block, (&raw const DELETE).cast(), move |handle| {
+            SaveWorker::get().enqueue(move || {
+                let hr = delete(&root, &name);
+                if hr < 0 {
+                    handle.complete(Err(hr));
+                } else {
+                    handle.complete(Ok(Vec::new()));
+                }
+            });
+        }),
+        Err(hr) => xasync::finished(block, (&raw const DELETE).cast(), hr),
+    }
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -739,7 +922,24 @@ extern "system" fn enumerate_containers(
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
+    flush_pending_saves();
     report(&p.root, |_| true, context, callback);
+    S_OK
+}
+
+extern "system" fn enumerate_containers_by_name(
+    _: This,
+    provider: *const Provider,
+    prefix: *const c_char,
+    context: *mut c_void,
+    callback: Option<ContainerCallback>,
+) -> HRESULT {
+    let (Some(p), Some(callback)) = (get(provider), callback) else {
+        return E_INVALIDARG;
+    };
+    let prefix = text(prefix).unwrap_or_default();
+    flush_pending_saves();
+    report(&p.root, |n| n.starts_with(&prefix), context, callback);
     S_OK
 }
 
@@ -762,6 +962,15 @@ extern "system" fn close_container(_: This, container: *mut Container) {
     take(container);
 }
 
+extern "system" fn enumerate_blobs_all(
+    this: This,
+    container: *const Container,
+    context: *mut c_void,
+    callback: Option<BlobCallback>,
+) -> HRESULT {
+    enumerate_blobs(this, container, std::ptr::null(), context, callback)
+}
+
 extern "system" fn enumerate_blobs(
     _: This,
     container: *const Container,
@@ -772,6 +981,7 @@ extern "system" fn enumerate_blobs(
     let (Some(c), Some(callback)) = (get(container), callback) else {
         return E_INVALIDARG;
     };
+    flush_pending_saves();
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
         let _saves = saves_lock();
@@ -802,6 +1012,7 @@ extern "system" fn read_blobs(
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
+    flush_pending_saves();
     // SAFETY: the title passes its count.
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
     let blobs = match read(c, names(blob_names, wanted)) {
@@ -817,8 +1028,8 @@ extern "system" fn read_blobs(
     put(count, blobs.len() as u32)
 }
 
-/// Read at once; the result holds the layout with pointers relative to the
-/// title's buffer, fixed up when the title takes it.
+/// Read asynchronously on the FIFO save worker so reads order strictly after
+/// prior async writes without stalling the calling title thread.
 extern "system" fn read_async(
     _: This,
     container: *const Container,
@@ -826,11 +1037,20 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
-        None => Err(E_INVALIDARG),
+    let Some(c) = get(container) else {
+        return xasync::finished_with(block, (&raw const READ).cast(), Err(E_INVALIDARG));
     };
-    xasync::finished_with(block, (&raw const READ).cast(), result)
+    let snapshot = Container {
+        name: c.name.clone(),
+        dir: c.dir.clone(),
+    };
+    let requested = names(blob_names, count);
+    xasync::deferred_with(block, (&raw const READ).cast(), move |handle| {
+        SaveWorker::get().enqueue(move || {
+            let result = read(&snapshot, requested).map(|blobs| layout(&blobs, 0));
+            handle.complete(result);
+        });
+    })
 }
 extern "system" fn read_result(
     _: This,
@@ -929,9 +1149,36 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
+extern "system" fn submit_sync(_: This, update: *const Update) -> HRESULT {
+    let Some(u) = get(update) else {
+        return E_INVALIDARG;
+    };
+    flush_pending_saves();
+    u.submit()
+}
+
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let Some(u) = get(update) else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    // Snapshot all buffers synchronously before returning S_OK so a caller that
+    // immediately calls `close_update` never frees memory used by the worker.
+    let snapshot = Update {
+        name: u.name.clone(),
+        dir: u.dir.clone(),
+        display: u.display.clone(),
+        changes: u.changes.clone(),
+    };
+    xasync::deferred_with(block, (&raw const SUBMIT).cast(), move |handle| {
+        SaveWorker::get().enqueue(move || {
+            let hr = snapshot.submit();
+            if hr < 0 {
+                handle.complete(Err(hr));
+            } else {
+                handle.complete(Ok(Vec::new()));
+            }
+        });
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -942,31 +1189,94 @@ static VTABLE: Methods<30> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),         // 0x18 initialize (blocking)
-    initialize_async as *const (),     // 0x20
-    initialize_result as *const (),    // 0x28
-    close_provider as *const (),       // 0x30
-    missing::<7> as *const (),         // 0x38 remaining quota (blocking)
-    quota_async as *const (),          // 0x40
-    quota_result as *const (),         // 0x48
-    missing::<10> as *const (),        // 0x50 delete (blocking)
-    delete_async as *const (),         // 0x58
-    delete_result as *const (),        // 0x60
-    container_info as *const (),       // 0x68
-    enumerate_containers as *const (), // 0x70
-    missing::<15> as *const (),        // 0x78 by name prefix
-    create_container as *const (),     // 0x80
-    close_container as *const (),      // 0x88
-    missing::<18> as *const (),        // 0x90 all blob info
-    enumerate_blobs as *const (),      // 0x98 by name prefix
-    read_blobs as *const (),           // 0xa0
-    read_async as *const (),           // 0xa8
-    read_result as *const (),          // 0xb0
-    create_update as *const (),        // 0xb8
-    close_update as *const (),         // 0xc0
-    write_blob as *const (),           // 0xc8
-    delete_blob as *const (),          // 0xd0
-    missing::<27> as *const (),        // 0xd8 submit (blocking)
-    submit_async as *const (),         // 0xe0
-    submit_result as *const (),        // 0xe8
+    initialize_sync as *const (),              // 0x18 initialize (blocking)
+    initialize_async as *const (),             // 0x20
+    initialize_result as *const (),            // 0x28
+    close_provider as *const (),               // 0x30
+    quota_sync as *const (),                   // 0x38 remaining quota (blocking)
+    quota_async as *const (),                  // 0x40
+    quota_result as *const (),                 // 0x48
+    delete_sync as *const (),                  // 0x50 delete (blocking)
+    delete_async as *const (),                 // 0x58
+    delete_result as *const (),                // 0x60
+    container_info as *const (),               // 0x68
+    enumerate_containers as *const (),         // 0x70
+    enumerate_containers_by_name as *const (), // 0x78 by name prefix
+    create_container as *const (),             // 0x80
+    close_container as *const (),              // 0x88
+    enumerate_blobs_all as *const (),          // 0x90 all blob info
+    enumerate_blobs as *const (),              // 0x98 by name prefix
+    read_blobs as *const (),                   // 0xa0
+    read_async as *const (),                   // 0xa8
+    read_result as *const (),                  // 0xb0
+    create_update as *const (),                // 0xb8
+    close_update as *const (),                 // 0xc0
+    write_blob as *const (),                   // 0xc8
+    delete_blob as *const (),                  // 0xd0
+    submit_sync as *const (),                  // 0xd8 submit (blocking)
+    submit_async as *const (),                 // 0xe0
+    submit_result as *const (),                // 0xe8
 ]);
+
+#[cfg(test)]
+mod async_and_sync_tests {
+    use super::*;
+
+    #[test]
+    fn async_submit_snapshots_update_and_blocking_vtable_slots_round_trip() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("dairi-save-test-{}-{unique}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let provider = give(Provider { root: root.clone() });
+
+        let mut quota: i64 = -1;
+        assert_eq!(quota_sync(std::ptr::null(), provider, &mut quota), S_OK);
+        assert!(quota >= 0);
+
+        let cname = CString::new("mission_slot_1").unwrap();
+        let mut container: *mut Container = std::ptr::null_mut();
+        assert_eq!(create_container(std::ptr::null(), provider, cname.as_ptr(), &mut container), S_OK);
+        assert!(!container.is_null());
+
+        let mut update: *mut Update = std::ptr::null_mut();
+        assert_eq!(create_update(std::ptr::null(), container, std::ptr::null(), &mut update), S_OK);
+        let bname = CString::new("checkpoint").unwrap();
+        let payload = b"async-checkpoint-payload-v140";
+        assert_eq!(write_blob(std::ptr::null(), update, bname.as_ptr(), payload.as_ptr(), payload.len()), S_OK);
+
+        let mut block = Box::new(AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        assert_eq!(submit_async(std::ptr::null(), update, &mut *block), S_OK);
+        // Immediately close the Update handle while background save runs!
+        close_update(std::ptr::null(), update);
+
+        assert_eq!(xasync::XAsyncGetStatus(&mut *block, true), S_OK);
+        assert_eq!(submit_result(std::ptr::null(), &mut *block), S_OK);
+
+        // Blocking submit_sync + blocking delete_sync round-trip.
+        let mut update2: *mut Update = std::ptr::null_mut();
+        assert_eq!(create_update(std::ptr::null(), container, std::ptr::null(), &mut update2), S_OK);
+        let payload2 = b"sync-checkpoint-payload";
+        assert_eq!(write_blob(std::ptr::null(), update2, bname.as_ptr(), payload2.as_ptr(), payload2.len()), S_OK);
+        assert_eq!(submit_sync(std::ptr::null(), update2), S_OK);
+        close_update(std::ptr::null(), update2);
+
+        let mut out_buf = vec![0u8; 512];
+        let mut count = 1u32;
+        let ptrs = [bname.as_ptr()];
+        assert_eq!(read_blobs(std::ptr::null(), container, ptrs.as_ptr(), &mut count, out_buf.len(), out_buf.as_mut_ptr()), S_OK);
+        assert_eq!(count, 1);
+
+        assert_eq!(delete_sync(std::ptr::null(), provider, cname.as_ptr()), S_OK);
+        close_container(std::ptr::null(), container);
+        close_provider(std::ptr::null(), provider);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

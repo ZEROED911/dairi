@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use crate::host::HostList;
 
@@ -439,6 +440,21 @@ fn fallback(why: &str) -> Option<Guides> {
     None
 }
 
+fn fallback_transient(why: &str) -> Option<Guides> {
+    FELL_BACK.fetch_add(1, Relaxed);
+    static LAST_TRANSIENT: Mutex<String> = Mutex::new(String::new());
+    let mut last = LAST_TRANSIENT.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != why {
+        tracing::debug!(
+            used = USED.load(Relaxed),
+            fell_back = FELL_BACK.load(Relaxed),
+            "Ray Reconstruction: {why}; DLSS SR upscales this frame"
+        );
+        why.clone_into(&mut last);
+    }
+    None
+}
+
 fn prepared_texture(
     list: &HostList,
     resource: usize,
@@ -463,11 +479,15 @@ fn prepared_texture(
     Ok(tex.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn gather(
     list: &HostList,
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
+    title_reactive: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+    title_trans: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+    reactive_boost: f32,
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -478,7 +498,7 @@ pub(crate) fn gather(
         Some(Ok(map)) => map,
     };
     if flags & FFX_HDR == 0 {
-        return fallback("colour input is not HDR");
+        return fallback_transient("colour input is not HDR");
     }
     let now = crate::queue::presented() + 1;
     let bound = if let Some(bound) = gbuffer::latest_for(render) {
@@ -489,10 +509,10 @@ pub(crate) fn gather(
             other.size[0], other.size[1], render[0], render[1]
         ));
     } else {
-        return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
+        return fallback_transient(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
     };
     if now.saturating_sub(bound.frame) > FRESH_FRAMES {
-        return fallback(&format!("G-buffer {} not bound in the last {FRESH_FRAMES} frames", gbuffer::pass_key(&map.pass)));
+        return fallback_transient(&format!("G-buffer {} not bound in the last {FRESH_FRAMES} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
     let mut hit_tex = None;
@@ -550,7 +570,18 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        let made = match convert::record(
+            list,
+            render,
+            convert::Kinds::of(map),
+            &inputs,
+            hit_tex.as_ref(),
+            color,
+            title_reactive,
+            title_trans,
+            reactive_boost,
+            view,
+        ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };

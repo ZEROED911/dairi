@@ -362,6 +362,7 @@ pub(crate) fn render_ratio() -> Option<f32> {
 pub fn resetting() {
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
+    bias_mask::release_targets();
     let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
@@ -797,9 +798,9 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
+/// The preset asked (`DAIRI_DLSS_PRESET` / `LARP_DLSS_PRESET`: a letter or the number), else K.
 fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
+    match crate::env_var("LARP_DLSS_PRESET") {
         Ok(v) => {
             let v = v.trim();
             match v.parse::<u32>() {
@@ -952,7 +953,7 @@ pub fn prepare() -> Result<String, String> {
         ));
     }
     let preset = preset();
-    let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
+    let negate_jitter = crate::env_var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         allocate,
         destroy,
@@ -1631,6 +1632,351 @@ fn set_eval_common(
     map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
 }
 
+static DISPATCH_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+static LAST_DISPATCH_US: AtomicU64 = AtomicU64::new(0);
+
+fn measure_dispatch_ms() -> Option<f32> {
+    let epoch = *DISPATCH_EPOCH.get_or_init(std::time::Instant::now);
+    let now_us = (epoch.elapsed().as_micros() as u64).max(1);
+    let prev_us = LAST_DISPATCH_US.swap(now_us, Relaxed);
+    if prev_us == 0 {
+        return None;
+    }
+    Some(now_us.saturating_sub(prev_us) as f32 / 1000.0)
+}
+
+/// Sanitizes `FrameTimeDeltaInMsec`: rejects `0`/NaN/negative/huge spikes and
+/// automatically rescues callers passing frame deltas in seconds (e.g. `0.0167`
+/// or `0.0333` when measured wall-clock time is `>= 2 ms`), returning
+/// `(sanitized_ms, was_corrected)`.
+fn sanitize_frame_ms(title_ms: f32, measured_ms: Option<f32>) -> (f32, bool) {
+    let fallback = measured_ms
+        .filter(|m| m.is_finite() && (1.0..=250.0).contains(m))
+        .unwrap_or(16.666_666);
+    if !title_ms.is_finite() || title_ms <= 0.0 {
+        return (fallback, true);
+    }
+    if title_ms < 1.0 {
+        if measured_ms.is_none_or(|m| m >= 2.0) {
+            let as_ms = title_ms * 1000.0;
+            if (1.0..=500.0).contains(&as_ms) {
+                return (as_ms.clamp(1.0, 250.0), true);
+            }
+            return (fallback, true);
+        }
+        return (title_ms.max(0.25), false);
+    }
+    if title_ms > 250.0 {
+        return (250.0, true);
+    }
+    (title_ms, false)
+}
+
+fn parse_reactive_boost(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(1.0, |v| v.clamp(1.0, 4.0))
+}
+
+pub(crate) fn reactive_boost() -> f32 {
+    static BOOST: OnceLock<f32> = OnceLock::new();
+    *BOOST.get_or_init(|| parse_reactive_boost(crate::env_var("LARP_DLSS_REACTIVE_BOOST").ok().as_deref()))
+}
+
+fn use_transparency_mask() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_DLSS_TRANSPARENCY_MASK"))
+}
+
+/// Resolves a concrete SRV format when the title's reactive/transparency mask
+/// resource was created typeless (`DXGI_FORMAT_*_TYPELESS`).
+pub(crate) fn mask_srv_format(
+    tex_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    ffx_format: u32,
+) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    if !crate::rr::typeless(tex_format.0 as u32) {
+        return tex_format;
+    }
+    if let Some(concrete) = crate::ffx::dxgi_from_surface_format(ffx_format) {
+        return concrete;
+    }
+    match tex_format {
+        DXGI_FORMAT_R8_TYPELESS => DXGI_FORMAT_R8_UNORM,
+        DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_UNORM,
+        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R8G8_TYPELESS => DXGI_FORMAT_R8G8_UNORM,
+        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+        _ => DXGI_FORMAT_R8_UNORM,
+    }
+}
+
+fn direct_bias_mask_usable(desc_w: u64, desc_h: u32, format: i32, render: [u32; 2], has_trans: bool, boost: f32) -> bool {
+    !has_trans
+        && (boost - 1.0).abs() < 1e-4
+        && desc_w == u64::from(render[0])
+        && desc_h == render[1]
+        && matches!(format, 61 | 54 | 41 | 28 | 29 | 87 | 91 | 10)
+}
+
+mod bias_mask {
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    use crate::barriers::{record_textures, srv_to_uav_around};
+    use crate::host::HostList;
+
+    const SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=1))"
+cbuffer Constants : register(b0) {
+    uint width;
+    uint height;
+    uint flags;
+    float boost;
+};
+Texture2D<float4> reactive_in : register(t0);
+Texture2D<float4> trans_in : register(t1);
+RWTexture2D<unorm float> bias_out : register(u0);
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) {
+        return;
+    }
+    float r = 0.0;
+    if ((flags & 1u) != 0u) {
+        uint2 sz;
+        reactive_in.GetDimensions(sz.x, sz.y);
+        uint2 p = (sz.x > 0u && sz.y > 0u) ? min(id.xy * sz / uint2(width, height), sz - 1u) : uint2(0u, 0u);
+        float v = reactive_in[p].r;
+        r = isfinite(v) ? saturate(v) : 0.0;
+    }
+    float t = 0.0;
+    if ((flags & 2u) != 0u) {
+        uint2 sz;
+        trans_in.GetDimensions(sz.x, sz.y);
+        uint2 p = (sz.x > 0u && sz.y > 0u) ? min(id.xy * sz / uint2(width, height), sz - 1u) : uint2(0u, 0u);
+        float v = trans_in[p].r;
+        t = isfinite(v) ? saturate(v) : 0.0;
+    }
+    bias_out[id.xy] = saturate(max(r, t) * boost);
+}
+"#;
+
+    const VIEWS: usize = 3;
+    const RING_SLOTS: usize = 32;
+    const GROUP: u32 = 8;
+
+    #[cfg(test)]
+    pub(super) fn source() -> &'static str {
+        SOURCE
+    }
+
+    struct Made {
+        root: ID3D12RootSignature,
+        pso: ID3D12PipelineState,
+    }
+
+    // SAFETY: D3D12 root signatures and PSOs are free-threaded.
+    unsafe impl Send for Made {}
+    unsafe impl Sync for Made {}
+
+    fn made(device: &ID3D12Device) -> Result<&'static Made, String> {
+        static MADE: OnceLock<Result<Made, String>> = OnceLock::new();
+        MADE.get_or_init(|| {
+            let code = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .map_err(|e| format!("HLSL compile: {e}"))?;
+            // SAFETY: compiled DXBC blob contains `[RootSignature(RS)]`.
+            unsafe {
+                let root: ID3D12RootSignature = device
+                    .CreateRootSignature(0, &code)
+                    .map_err(|e| format!("CreateRootSignature: {e}"))?;
+                let pso: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                        ..Default::default()
+                    })
+                    .map_err(|e| format!("CreateComputePipelineState: {e}"))?;
+                Ok(Made { root, pso })
+            }
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+
+    struct Ring {
+        heap: ID3D12DescriptorHeap,
+        tokens: Vec<Arc<()>>,
+        next: usize,
+    }
+
+    // SAFETY: D3D12 descriptor heaps are free-threaded under `RING` mutex.
+    unsafe impl Send for Ring {}
+
+    static RING: Mutex<Option<Ring>> = Mutex::new(None);
+    static TARGET: Mutex<Option<([u32; 2], ID3D12Resource)>> = Mutex::new(None);
+
+    pub(super) fn release_targets() {
+        drop(TARGET.lock().unwrap_or_else(|e| e.into_inner()).take());
+        drop(RING.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+
+    fn take_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(ID3D12DescriptorHeap, usize)> {
+        let mut guard = RING.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = match guard.as_mut() {
+            Some(r) => r,
+            None => {
+                // SAFETY: plain shader-visible descriptor heap creation.
+                let heap = unsafe {
+                    device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: (VIEWS * RING_SLOTS) as u32,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        ..Default::default()
+                    })?
+                };
+                guard.insert(Ring { heap, tokens: (0..RING_SLOTS).map(|_| Arc::new(())).collect(), next: 0 })
+            }
+        };
+        let len = ring.tokens.len();
+        if let Some(slot) = (0..len).map(|i| (ring.next + i) % len).find(|&s| Arc::strong_count(&ring.tokens[s]) == 1) {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            ring.next = (slot + 1) % len;
+            list.hold(Box::new(ring.tokens[slot].clone()));
+            return Ok((ring.heap.clone(), slot));
+        }
+        // SAFETY: fallback dedicated descriptor heap when all ring slots are in flight.
+        let heap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: VIEWS as u32,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            })?
+        };
+        Ok((heap, 0))
+    }
+
+    fn target(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+        let mut guard = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((s, tex)) = guard.as_ref()
+            && *s == size
+        {
+            return Some(tex.clone());
+        }
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: committed R8_UNORM texture resting in `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE`.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(size[0]),
+                        Height: size[1],
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                    None,
+                    &mut tex,
+                )
+                .ok()?;
+        }
+        let tex = tex?;
+        crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &tex);
+        *guard = Some((size, tex.clone()));
+        Some(tex)
+    }
+
+    pub(super) fn record(
+        list: &HostList,
+        render: [u32; 2],
+        reactive: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+        trans: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+        boost: f32,
+    ) -> Option<ID3D12Resource> {
+        if (reactive.is_none() && trans.is_none()) || render[0] == 0 || render[1] == 0 {
+            return None;
+        }
+        let host = crate::host::host()?;
+        let made = match made(&host.device) {
+            Ok(m) => m,
+            Err(why) => {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!("DLSS: bias-mask combiner disabled ({why})");
+                }
+                return None;
+            }
+        };
+        let out = target(&host.device, render)?;
+        let (heap, slot) = take_slot(list, &host.device).ok()?;
+        let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R8_UNORM,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+        };
+        // SAFETY: live device, resources, and isolated descriptor ring slot.
+        let gpu_table = unsafe {
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let offset = slot * VIEWS * step;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr + offset;
+            let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step };
+            let (r_res, r_fmt) = match reactive {
+                Some((r, f)) => (Some(r), f),
+                None => (None, DXGI_FORMAT_R8_UNORM),
+            };
+            let (t_res, t_fmt) = match trans {
+                Some((r, f)) => (Some(r), f),
+                None => (None, DXGI_FORMAT_R8_UNORM),
+            };
+            host.device.CreateShaderResourceView(r_res, Some(&srv(r_fmt)), at(0));
+            host.device.CreateShaderResourceView(t_res, Some(&srv(t_fmt)), at(1));
+            host.device.CreateUnorderedAccessView(&out, None, Some(&uav), at(2));
+            D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
+        };
+        let flags = u32::from(reactive.is_some()) | (u32::from(trans.is_some()) << 1);
+        let boost = if boost.is_finite() { boost.clamp(1.0, 4.0) } else { 1.0 };
+        let words = [render[0], render[1], flags, boost.to_bits()];
+        let [to_uav, to_srv] = srv_to_uav_around(&out);
+        list.keep(&out);
+        list.keep(&heap);
+        list.note_gpu_work();
+        record_textures(&list.list, &[to_uav]);
+        // SAFETY: open host command list, live root signature/PSO and descriptor heap.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(heap)]);
+            list.list.SetComputeRootSignature(&made.root);
+            list.list.SetPipelineState(&made.pso);
+            list.list.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+            list.list.SetComputeRootDescriptorTable(1, gpu_table);
+            list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
+        }
+        record_textures(&list.list, &[to_srv]);
+        Some(out)
+    }
+}
+
 /// The title's pre-exposure where DLSS can use it (finite and above 0),
 /// else 1: a NaN, an infinity, a 0 or a negative one would darken or blank
 /// the picture DLSS hands back.
@@ -1701,11 +2047,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
     let title_list = read::<usize>(desc, 0x10) as This;
-    // `FfxApiResource`: the resource first, 0x30 bytes each.
+    // `FfxApiResource`: the resource first, `format` at +0x0C, `state` at +0x28 (0x30 bytes each).
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
+    let res_fmt = |offset: usize| read::<u32>(desc, offset + 0x0C);
+    let res_state = |offset: usize| read::<u32>(desc, offset + 0x28);
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let reactive = resource(0xD8);
+    let transparency = resource(0x108);
+    let (color_state, depth_state, vectors_state, exposure_state, reactive_state, trans_state) = (
+        res_state(0x18),
+        res_state(0x48),
+        res_state(0x78),
+        res_state(0xA8),
+        res_state(0xD8),
+        res_state(0x108),
+    );
+    let reactive_ffx_fmt = res_fmt(0xD8);
+    let trans_ffx_fmt = res_fmt(0x108);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1713,7 +2072,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
-    let frame_ms: f32 = read(desc, 0x190);
+    let raw_frame_ms: f32 = read(desc, 0x190);
+    let measured_ms = measure_dispatch_ms();
+    let (frame_ms, frame_ms_fixed) = sanitize_frame_ms(raw_frame_ms, measured_ms);
+    if frame_ms_fixed && ctx.fsr.is_none() && ctx.xess.is_none() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                raw_frame_ms,
+                sanitized_frame_ms = frame_ms,
+                ?measured_ms,
+                "DLSS: sanitized invalid or non-millisecond FrameTimeDeltaInMsec (said once)"
+            );
+        }
+    }
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
@@ -1741,9 +2113,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 jitter = format_args!("{} {}", jitter[0], jitter[1]),
                 motion_scale = format_args!("{} {}", scale[0], scale[1]),
                 frame_ms,
+                raw_frame_ms,
                 pre_exposure,
                 reset,
                 exposure_given = !exposure.is_null(),
+                reactive_given = !reactive.is_null(),
+                reactive_state = format_args!("{reactive_state:#x}"),
+                transparency_given = !transparency.is_null(),
+                trans_state = format_args!("{trans_state:#x}"),
                 upscaler = if ctx.fsr.is_some() {
                     "FSR"
                 } else if ctx.xess.is_some() {
@@ -1846,8 +2223,41 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        let want_trans = use_transparency_mask();
+        let moved: Vec<(This, u32, u32)> = [
+            (title_color, color_state),
+            (title_depth, depth_state),
+            (title_vectors, vectors_state),
+            (exposure, exposure_state),
+            (reactive, reactive_state),
+            (if want_trans { transparency } else { std::ptr::null_mut() }, trans_state),
+        ]
+        .into_iter()
+        .filter(|&(res, st)| {
+            !res.is_null()
+                && st != 0
+                && st & crate::ffx::STATE_COMPUTE_READ == 0
+                && crate::resource::host_side(res).is_some()
+        })
+        .filter_map(|(res, st)| {
+            let from = crate::ffx::legacy_state(st);
+            let to = 0x40u32; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            (from != to).then_some((res, from, to))
+        })
+        .collect();
+        for &(res, from, to) in &moved {
+            crate::barriers::title_transition(list, res as usize, u32::MAX, from, to);
+        }
+
         let exposure = input(list, exposure);
-        let reactive = input(list, reactive);
+        let reactive_res = input_resource(list, reactive).cloned();
+        let trans_res = want_trans.then(|| input_resource(list, transparency).cloned()).flatten();
+        if let Some(ref r) = reactive_res {
+            list.keep(r);
+        }
+        if let Some(ref t) = trans_res {
+            list.keep(t);
+        }
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -1864,8 +2274,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             list.keep(r);
             r.as_raw()
         });
+        let boost = reactive_boost();
+        // SAFETY: live D3D12 resources returned by `input_resource`.
+        let reactive_srv = reactive_res.as_ref().map(|r| (r, mask_srv_format(unsafe { r.GetDesc() }.Format, reactive_ffx_fmt)));
+        // SAFETY: live D3D12 resources returned by `input_resource`.
+        let trans_srv = trans_res.as_ref().map(|r| (r, mask_srv_format(unsafe { r.GetDesc() }.Format, trans_ffx_fmt)));
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        if let Some(guides) = crate::rr::gather(
+            list,
+            render,
+            ctx.flags,
+            color_res.as_ref(),
+            reactive_srv.as_ref().map(|(r, f)| (*r, *f)),
+            trans_srv.as_ref().map(|(r, f)| (*r, *f)),
+            boost,
+        ) {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
@@ -1874,7 +2297,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let wtv = guides.view.map(|v| v.world_to_view);
                 let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
                 let rr_reset = reset || crate::rr::switching(true);
-                let rr_reactive = reactive.or_else(|| guides.reactive.as_ref().map(Interface::as_raw));
+                let rr_reactive = guides
+                    .reactive
+                    .as_ref()
+                    .map(Interface::as_raw)
+                    .or_else(|| reactive_res.as_ref().map(Interface::as_raw));
                 let (result, rr_reset) = {
                     let _held = lock();
                     let rr_reset = feature.needs_reset(dispatch, rr_reset);
@@ -1885,6 +2312,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
+                    if rr_reactive.is_some() {
+                        map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
+                        map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
+                    }
                     map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                     map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
@@ -1935,35 +2366,80 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::rr::release_guides();
             }
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, request);
-            let Some(feature) = feature else {
-                if made {
-                    state.after_foreign(list);
+            let mut sr_bias_ran = false;
+            if let Some(feature) = feature {
+                let sr_bias = match reactive_res.as_ref() {
+                    Some(r) => {
+                        // SAFETY: live D3D12 resource.
+                        let d = unsafe { r.GetDesc() };
+                        if direct_bias_mask_usable(d.Width, d.Height, d.Format.0, render, trans_srv.is_some(), boost) {
+                            Some(r.clone())
+                        } else {
+                            let combined = bias_mask::record(
+                                list,
+                                render,
+                                reactive_srv.as_ref().map(|(res, fmt)| (*res, *fmt)),
+                                trans_srv.as_ref().map(|(res, fmt)| (*res, *fmt)),
+                                boost,
+                            );
+                            sr_bias_ran = combined.is_some();
+                            combined.or_else(|| Some(r.clone()))
+                        }
+                    }
+                    None if trans_srv.is_some() => {
+                        let combined = bias_mask::record(
+                            list,
+                            render,
+                            None,
+                            trans_srv.as_ref().map(|(res, fmt)| (*res, *fmt)),
+                            boost,
+                        );
+                        sr_bias_ran = combined.is_some();
+                        combined
+                    }
+                    None => None,
+                };
+                if let Some(ref mask) = sr_bias {
+                    list.keep(mask);
                 }
-                return;
-            };
-            let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-            crate::cardzones::own(list, "layer: DLSS upscale");
-            let sr_reset = reset || crate::rr::switching(false);
-            let (result, sr_reset) = {
-                let _held = lock();
-                let sr_reset = feature.needs_reset(dispatch, sr_reset);
-                set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, sr_reset);
-                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
-                // SAFETY: an open host list, a live feature and its map.
-                let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-                feature.evaluated(dispatch, result);
-                (result, sr_reset)
-            };
-            state.after_foreign(list);
-            list.hold(Box::new(feature));
-            if succeeded(result) {
-                crate::rr::took(false);
-                EVALUATED.fetch_add(1, Relaxed);
-                RESETS.fetch_add(u64::from(sr_reset), Relaxed);
-                code = FFX_OK;
-            } else {
-                once_failed("evaluating", result);
+                let _ = sr_bias_ran;
+                let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+                crate::cardzones::own(list, "layer: DLSS upscale");
+                let sr_reset = reset || crate::rr::switching(false);
+                let (result, sr_reset) = {
+                    let _held = lock();
+                    let sr_reset = feature.needs_reset(dispatch, sr_reset);
+                    set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, sr_reset);
+                    map.set_resource(
+                        c"DLSS.Input.Bias.Current.Color.Mask",
+                        sr_bias.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw),
+                    );
+                    if sr_bias.is_some() {
+                        map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
+                        map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
+                    }
+                    // SAFETY: an open host list, a live feature and its map.
+                    let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+                    feature.evaluated(dispatch, result);
+                    (result, sr_reset)
+                };
+                state.after_foreign(list);
+                list.hold(Box::new(feature));
+                if succeeded(result) {
+                    crate::rr::took(false);
+                    EVALUATED.fetch_add(1, Relaxed);
+                    RESETS.fetch_add(u64::from(sr_reset), Relaxed);
+                    code = FFX_OK;
+                } else {
+                    once_failed("evaluating", result);
+                }
+            } else if made || sr_bias_ran {
+                state.after_foreign(list);
             }
+        }
+
+        for &(res, from, to) in &moved {
+            crate::barriers::title_transition(list, res as usize, u32::MAX, to, from);
         }
 
         if code == FFX_OK {
@@ -2212,5 +2688,57 @@ mod tests {
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
         }
+    }
+
+    #[test]
+    fn sanitize_frame_ms_catches_seconds_zero_nan_and_spikes() {
+        use super::sanitize_frame_ms;
+
+        // Zero / negative / NaN / Inf fallback to measured wall-clock ms or 16.667 ms.
+        assert_eq!(sanitize_frame_ms(0.0, Some(20.0)), (20.0, true));
+        assert_eq!(sanitize_frame_ms(-5.0, None), (16.666_666, true));
+        assert_eq!(sanitize_frame_ms(f32::NAN, Some(33.3)), (33.3, true));
+        assert_eq!(sanitize_frame_ms(f32::INFINITY, Some(25.0)), (25.0, true));
+
+        // Caller passing seconds instead of milliseconds (0.0167s, 0.0333s) gets scaled cleanly to ms.
+        let (ms60, fixed60) = sanitize_frame_ms(1.0 / 60.0, Some(16.7));
+        assert!(fixed60 && (ms60 - 16.666_666).abs() < 0.01);
+        let (ms30, fixed30) = sanitize_frame_ms(1.0 / 30.0, Some(33.3));
+        assert!(fixed30 && (ms30 - 33.333_332).abs() < 0.01);
+
+        // Genuine >500 FPS host (`measured_ms < 2.0`) keeps sub-ms delta.
+        assert_eq!(sanitize_frame_ms(0.8, Some(0.9)), (0.8, false));
+
+        // Normal ms & spike clamp.
+        assert_eq!(sanitize_frame_ms(16.5, Some(16.6)), (16.5, false));
+        assert_eq!(sanitize_frame_ms(900.0, Some(20.0)), (250.0, true));
+    }
+
+    #[test]
+    fn reactive_boost_and_mask_formats_and_hlsl_compile() {
+        use super::{bias_mask, direct_bias_mask_usable, mask_srv_format, parse_reactive_boost};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8_UNORM,
+        };
+
+        assert_eq!(parse_reactive_boost(None), 1.0);
+        assert_eq!(parse_reactive_boost(Some("bad")), 1.0);
+        assert_eq!(parse_reactive_boost(Some("-2.0")), 1.0);
+        assert_eq!(parse_reactive_boost(Some("1.75")), 1.75);
+        assert_eq!(parse_reactive_boost(Some("10.0")), 4.0);
+
+        assert_eq!(mask_srv_format(DXGI_FORMAT_R8_TYPELESS, 0), DXGI_FORMAT_R8_UNORM);
+        assert_eq!(mask_srv_format(DXGI_FORMAT_R8_TYPELESS, 23), DXGI_FORMAT_R16_UNORM);
+        assert_eq!(mask_srv_format(DXGI_FORMAT_R8_UNORM, 23), DXGI_FORMAT_R8_UNORM);
+
+        assert!(direct_bias_mask_usable(1920, 1080, 61, [1920, 1080], false, 1.0));
+        assert!(!direct_bias_mask_usable(1920, 1080, 61, [1920, 1080], true, 1.0));
+        assert!(!direct_bias_mask_usable(1920, 1080, 61, [1920, 1080], false, 1.5));
+        assert!(!direct_bias_mask_usable(960, 540, 61, [1920, 1080], false, 1.0));
+        assert!(!direct_bias_mask_usable(1920, 1080, 60, [1920, 1080], false, 1.0));
+
+        let code = crate::host::compile(bias_mask::source(), windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("DLSS bias mask combiner HLSL must compile under FXC cs_5_1");
+        assert!(!code.is_empty());
     }
 }

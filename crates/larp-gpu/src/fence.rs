@@ -453,6 +453,44 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     S_OK
 }
 
+/// Validates that `ptr` is a live `larp_gpu` [`Fence`] COM object and retains
+/// a strong reference to it for deferred signaling (e.g. DirectStorage `EnqueueSignal`).
+pub fn retain_title_fence(ptr: *const c_void) -> Option<usize> {
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(std::mem::align_of::<Object>()) {
+        return None;
+    }
+    let this = ptr.cast::<Object>();
+    // SAFETY: aligned non-null fence pointer passed by the title; we check its
+    // vtable pointer matches `FUNCTIONS` before calling `add_ref_alive`.
+    unsafe {
+        if (*this).table() != FUNCTIONS.0.as_ptr() {
+            return None;
+        }
+        if !object::add_ref_alive(this) {
+            return None;
+        }
+    }
+    Some(this as usize)
+}
+
+/// Signals a previously retained title [`Fence`] (`retain_title_fence`) to `value`
+/// and consumes the retained reference.
+pub fn signal_title_fence(retained: usize, value: u64) {
+    if retained == 0 {
+        return;
+    }
+    let this = retained as This;
+    signal(this, value);
+    release(this);
+}
+
+/// Releases a previously retained title [`Fence`] without signaling it.
+pub fn release_title_fence(retained: usize) {
+    if retained != 0 {
+        release(retained as This);
+    }
+}
+
 extern "system" fn creation_flags(this: This) -> u32 {
     fence(this).flags
 }
@@ -1059,6 +1097,27 @@ mod tests {
         signaler.join().unwrap();
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
         assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
+        unsafe { CloseHandle(event) };
+    }
+
+    #[test]
+    fn retain_and_signal_title_fence_advances_value_and_wakes_event() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let f = TestFence::new(0);
+        // SAFETY: manual-reset Win32 event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        assert_eq!(set_event_on_completion(f.ptr(), 7, event), S_OK);
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+
+        assert!(retain_title_fence(std::ptr::null()).is_none());
+        let retained = retain_title_fence(f.ptr().cast()).expect("valid fence");
+        signal_title_fence(retained, 7);
+
+        assert_eq!(value(f.ptr()), 7);
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
         unsafe { CloseHandle(event) };
     }
 }

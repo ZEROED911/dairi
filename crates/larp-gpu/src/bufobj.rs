@@ -747,15 +747,16 @@ pub(crate) fn missed(address: usize, len: usize, who: &'static std::panic::Locat
 /// used it recorded while a write lock on it was open, of them submitted
 /// with it still open, its creation chain).
 #[cfg(feature = "diagnostics")]
-static OPEN_USES: std::sync::Mutex<BTreeMap<usize, (usize, u16, u64, u64, [u64; crate::writers::DEPTH])>> =
-    std::sync::Mutex::new(BTreeMap::new());
+static OPEN_USES: std::sync::Mutex<Option<crate::FastMap<usize, (usize, u16, u64, u64, [u64; crate::writers::DEPTH])>>> =
+    std::sync::Mutex::new(None);
 
 /// A list used `object` while a write lock on it was open (once per list
 /// and object: `crate::host::HostList::note_open_use`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn used_open(object: &Object) {
     add(USES_OPEN, 1);
-    let mut map = OPEN_USES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = OPEN_USES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(Default::default);
     let e = map.entry(object.start).or_insert((object.len, object.bind, 0, 0, object.chain));
     e.2 += 1;
 }
@@ -767,7 +768,8 @@ pub(crate) fn submitting(objects: Vec<Arc<Object>>) {
     for o in objects.iter().filter(|o| o.lock_open() && o.in_class()) {
         add(SUBMITTED_OPEN, 1);
         let first = {
-            let mut map = OPEN_USES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = OPEN_USES.lock().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(Default::default);
             let e = map.entry(o.start).or_insert((o.len, o.bind, 0, 0, o.chain));
             e.3 += 1;
             e.3 == 1
@@ -1064,9 +1066,9 @@ pub(crate) fn report(frames: f64) {
     );
     seen::report();
     let objects: Vec<String> = {
-        let map = OPEN_USES.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = OPEN_USES.lock().unwrap_or_else(|e| e.into_inner());
         let mut rows: Vec<(usize, &(usize, u16, u64, u64, [u64; crate::writers::DEPTH]))> =
-            map.iter().map(|(&s, v)| (s, v)).collect();
+            guard.as_ref().map(|map| map.iter().map(|(&s, v)| (s, v)).collect()).unwrap_or_default();
         rows.sort_by_key(|r| std::cmp::Reverse((r.1.3, r.1.2)));
         rows.iter()
             .take(10)

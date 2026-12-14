@@ -3083,7 +3083,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         Ok((top, top_count, info)) => {
             C[if top { C_PREBUILD_TOP } else { C_PREBUILD_BOTTOM }].fetch_add(1, Ordering::Relaxed);
             if let Some(count) = top_count.filter(|_| info.ResultDataMaxSizeInBytes > 0) {
-                let mut asked = top_asks();
+                let mut asked = top_asks_mut();
                 let most = asked.entry(info.ResultDataMaxSizeInBytes).or_insert(0);
                 *most = (*most).max(count);
             }
@@ -3954,7 +3954,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 /// different pool allocations. The diagnostic count uses an atomic add.
 #[derive(Default)]
 struct InstanceBatch {
-    arrays: std::collections::HashSet<u64>,
+    arrays: crate::FastSet<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4209,19 +4209,27 @@ const MOST_GROUPS: u32 = 65535;
 /// The instance counts the title asked top-level sizes for ([`prebuild`]): the host's size to
 /// the largest count answered with it. The title sizes a top level's memory once, by a
 /// prebuild of its capacity (`xmem_bvh_tlas_prebuild`), and builds any count up to that there.
-static TOP_ASKS: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+static TOP_ASKS: std::sync::RwLock<BTreeMap<u64, u32>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn top_asks() -> std::sync::MutexGuard<'static, BTreeMap<u64, u32>> {
-    TOP_ASKS.lock().unwrap_or_else(|e| e.into_inner())
+fn top_asks() -> std::sync::RwLockReadGuard<'static, BTreeMap<u64, u32>> {
+    TOP_ASKS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn top_asks_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<u64, u32>> {
+    TOP_ASKS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The top levels' instance arrays by the structure's name, from its first build until the
 /// title gives the memory at that name back ([`arrays_end`]). Taken with no other lock of this
 /// module held but the pool's inside it.
-static ARRAYS: Mutex<BTreeMap<u64, Arc<Range>>> = Mutex::new(BTreeMap::new());
+static ARRAYS: std::sync::RwLock<BTreeMap<u64, Arc<Range>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn arrays() -> std::sync::MutexGuard<'static, BTreeMap<u64, Arc<Range>>> {
-    ARRAYS.lock().unwrap_or_else(|e| e.into_inner())
+fn arrays() -> std::sync::RwLockReadGuard<'static, BTreeMap<u64, Arc<Range>>> {
+    ARRAYS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn arrays_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<u64, Arc<Range>>> {
+    ARRAYS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The title gives `len` bytes of structure memory at `at` back: the instance arrays of the
@@ -4229,7 +4237,7 @@ fn arrays() -> std::sync::MutexGuard<'static, BTreeMap<u64, Arc<Range>>> {
 /// replaced).
 fn arrays_end(at: u64, len: u64) {
     let ended: Vec<Arc<Range>> = {
-        let mut a = arrays();
+        let mut a = arrays_mut();
         let names: Vec<u64> = a.range(at..at + len.max(1)).map(|(&n, _)| n).collect();
         names.into_iter().filter_map(|n| a.remove(&n)).collect()
     };
@@ -4257,7 +4265,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     let made = allocate(u64::from(most.max(job.count)) * 4, 0, true);
     match &made {
         Some(r) => {
-            if arrays().insert(job.dest, r.clone()).is_some() {
+            if arrays_mut().insert(job.dest, r.clone()).is_some() {
                 POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
             }
         }

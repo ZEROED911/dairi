@@ -318,10 +318,11 @@ fn run(job: Job) {
     });
     *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
     if signal {
-        shared.owed.fetch_add(1, Ordering::AcqRel);
+        shared.owed.fetch_add(1, Ordering::SeqCst);
     }
     slot.done.store(true, Ordering::Release);
-    if shared.event != 0 && (signal || (wake_owed && shared.owed.load(Ordering::Acquire) != 0)) {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if shared.event != 0 && (signal || (wake_owed && shared.owed.load(Ordering::SeqCst) != 0)) {
         // SAFETY: our event, closed only once `in_flight` reaches zero.
         unsafe { SetEvent(shared.event as HANDLE) };
     }
@@ -674,12 +675,22 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     }
     let slot = state.results.pop_front().expect("checked front");
     if slot.signal {
-        connection.shared.owed.fetch_sub(1, Ordering::AcqRel);
+        connection.shared.owed.fetch_sub(1, Ordering::SeqCst);
     }
+    let next_ready = state.results.front().is_some_and(|s| s.is_done());
     let result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
     state.dequeued = state.dequeued.wrapping_add(1);
+    drop(state);
+    // Re-signal the auto-reset event if another result is already ready or signaled
+    // so concurrent finishes never lose a wakeup edge.
+    if connection.shared.event != 0
+        && (next_ready || connection.shared.owed.load(Ordering::SeqCst) != 0)
+    {
+        // SAFETY: our event, live for the connection's lifetime.
+        unsafe { SetEvent(connection.shared.event as HANDLE) };
+    }
     // SAFETY: the title passes room for one result.
     unsafe { out.write_unaligned(result) };
     S_OK

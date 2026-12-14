@@ -178,16 +178,23 @@ fn reachable_name(name: Option<String>) -> bool {
 /// literals (connecting to one is vetted separately).
 fn resolvable(name: Option<String>) -> bool {
     match name {
-        Some(name)
-            if !(name.is_empty()
-                || name.eq_ignore_ascii_case("localhost")
-                || name.parse::<IpAddr>().is_ok()) =>
-        {
-            once("name lookup blocked", name);
-            wsa_error(WSAHOST_NOT_FOUND);
-            false
+        Some(name) => {
+            let trimmed = name
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&name);
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed.parse::<IpAddr>().is_ok()
+            {
+                true
+            } else {
+                once("name lookup blocked", name);
+                wsa_error(WSAHOST_NOT_FOUND);
+                false
+            }
         }
-        _ => true,
+        None => true,
     }
 }
 
@@ -544,6 +551,10 @@ pub extern "system" fn getaddrinfo(
     result: *mut *mut c_void,
 ) -> i32 {
     if !resolvable(narrow(node)) {
+        if !result.is_null() {
+            // SAFETY: caller out-pointer initialized on refusal.
+            unsafe { result.write(std::ptr::null_mut()) };
+        }
         return WSAHOST_NOT_FOUND;
     }
     host!("ws2_32.dll", "getaddrinfo": extern "system" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> i32)(
@@ -558,6 +569,10 @@ pub extern "system" fn GetAddrInfoW(
     result: *mut *mut c_void,
 ) -> i32 {
     if !resolvable(wide(node)) {
+        if !result.is_null() {
+            // SAFETY: caller out-pointer initialized on refusal.
+            unsafe { result.write(std::ptr::null_mut()) };
+        }
         return WSAHOST_NOT_FOUND;
     }
     host!("ws2_32.dll", "GetAddrInfoW": extern "system" fn(*const u16, *const u16, *const c_void, *mut *mut c_void) -> i32)(
@@ -578,6 +593,14 @@ pub extern "system" fn GetAddrInfoExA(
     handle: *mut Handle,
 ) -> i32 {
     if !resolvable(narrow(name)) {
+        if !result.is_null() {
+            // SAFETY: caller out-pointer initialized on refusal.
+            unsafe { result.write(std::ptr::null_mut()) };
+        }
+        if !handle.is_null() {
+            // SAFETY: caller out-handle initialized on refusal.
+            unsafe { handle.write(std::ptr::null_mut()) };
+        }
         return WSAHOST_NOT_FOUND;
     }
     host!("ws2_32.dll", "GetAddrInfoExA": extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
@@ -598,6 +621,14 @@ pub extern "system" fn GetAddrInfoExW(
     handle: *mut Handle,
 ) -> i32 {
     if !resolvable(wide(name)) {
+        if !result.is_null() {
+            // SAFETY: caller out-pointer initialized on refusal.
+            unsafe { result.write(std::ptr::null_mut()) };
+        }
+        if !handle.is_null() {
+            // SAFETY: caller out-handle initialized on refusal.
+            unsafe { handle.write(std::ptr::null_mut()) };
+        }
         return WSAHOST_NOT_FOUND;
     }
     host!("ws2_32.dll", "GetAddrInfoExW": extern "system" fn(*const u16, *const u16, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(

@@ -37,6 +37,30 @@ pub struct Paths {
     pub shader_replace: PathBuf,
 }
 
+fn deserialize_submit_ahead<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a submit-ahead mode ('auto', 'on', 'off') or legacy boolean")
+        }
+        fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+            Ok(if v { "on" } else { "auto" }.to_owned())
+        }
+        fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(match v.trim().to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" | "yes" => "on".to_owned(),
+                "off" | "0" | "false" | "no" => "off".to_owned(),
+                _ => "auto".to_owned(),
+            })
+        }
+    }
+    deserializer.deserialize_any(Visitor)
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
@@ -52,6 +76,7 @@ pub struct LaunchOptions {
     pub dlss_int8: String,
     pub rt: String,
     pub mip_bias: Option<f32>,
+    /// Deferred rendering threads (`0` = Auto scaled to host topology, or `5..=16`).
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub perf_overlay: bool,
@@ -72,8 +97,11 @@ pub struct LaunchOptions {
     pub mfg_unlocker: PathBuf,
     /// Mesh-stage pipeline residency (`"auto"` = auto on >=32 GB RAM, `"on"`, or `"off"`).
     pub keep_mesh_pipelines: String,
-    /// Offload title queue submissions onto a dedicated thread (`DAIRI_SUBMIT_AHEAD=1`).
-    pub submit_ahead: bool,
+    /// Queue submit-ahead offload (`"auto"` = enabled on >=12C/20T CPUs, `"on"`, or `"off"`).
+    #[serde(deserialize_with = "deserialize_submit_ahead")]
+    pub submit_ahead: String,
+    /// Optional first-person FOV in degrees (`None` = Game Default, else `60..=110`).
+    pub first_person_fov: Option<u8>,
     /// Optional custom DLSS / upscaler render scale percentage (`33..=100`, #974).
     pub custom_upscaler_scale: Option<u8>,
     /// Optional newline-separated `KEY=VALUE` custom environment variables (#1026).
@@ -95,7 +123,7 @@ impl Default for LaunchOptions {
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
-            subrender_workers: 8,
+            subrender_workers: 0,
             lazy_pipelines: false,
             perf_overlay: false,
             hide_pipeline_banner: false,
@@ -114,7 +142,8 @@ impl Default for LaunchOptions {
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
             keep_mesh_pipelines: "auto".into(),
-            submit_ahead: false,
+            submit_ahead: "auto".into(),
+            first_person_fov: None,
             custom_upscaler_scale: None,
             custom_env: String::new(),
         }
@@ -287,9 +316,23 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
-                let clamped = config.launch.subrender_workers.clamp(5, 16);
-                if clamped != config.launch.subrender_workers {
-                    config.launch.subrender_workers = clamped;
+                if config.launch.subrender_workers != 0 {
+                    let clamped = config.launch.subrender_workers.clamp(5, 16);
+                    if clamped != config.launch.subrender_workers {
+                        config.launch.subrender_workers = clamped;
+                        dirty = true;
+                    }
+                }
+                if !matches!(config.launch.submit_ahead.as_str(), "auto" | "on" | "off") {
+                    config.launch.submit_ahead = "auto".into();
+                    dirty = true;
+                }
+                if config
+                    .launch
+                    .first_person_fov
+                    .is_some_and(|deg| !(60..=110).contains(&deg))
+                {
+                    config.launch.first_person_fov = None;
                     dirty = true;
                 }
                 if !matches!(config.launch.keep_mesh_pipelines.as_str(), "auto" | "on" | "off") {
@@ -408,8 +451,18 @@ impl Config {
             "Mip bias must be a finite number"
         );
         ensure!(
-            (5..=16).contains(&options.subrender_workers),
-            "Subrender workers must be between 5 and 16"
+            options.subrender_workers == 0 || (5..=16).contains(&options.subrender_workers),
+            "Subrender workers must be Auto (0) or between 5 and 16"
+        );
+        ensure!(
+            matches!(options.submit_ahead.as_str(), "auto" | "on" | "off"),
+            "Choose a valid Async Submit-Ahead mode"
+        );
+        ensure!(
+            options
+                .first_person_fov
+                .is_none_or(|deg| (60..=110).contains(&deg)),
+            "First-person FOV must be between 60 and 110"
         );
         ensure!(
             matches!(options.keep_mesh_pipelines.as_str(), "auto" | "on" | "off"),
@@ -676,7 +729,9 @@ mod tests {
         assert_eq!(cfg.theme.preset, "crimson-carbon");
         assert!(cfg.theme.hero_backdrop);
         assert_eq!(cfg.theme.backdrop_opacity, 75);
-        assert!(!cfg.launch.submit_ahead);
+        assert_eq!(cfg.launch.submit_ahead, "auto");
+        assert_eq!(cfg.launch.subrender_workers, 0);
+        assert_eq!(cfg.launch.first_person_fov, None);
         cfg.validate().unwrap();
 
         let dir = tempfile::tempdir().unwrap();
@@ -713,5 +768,19 @@ mod tests {
             Config::load(dir.path()).unwrap().theme.colors["accent"],
             "#333333"
         );
+    }
+
+    #[test]
+    fn legacy_bool_submit_ahead_and_first_person_fov_migrate_cleanly() {
+        let legacy_on: Config = serde_json::from_str(r#"{"launch":{"submitAhead":true}}"#).unwrap();
+        assert_eq!(legacy_on.launch.submit_ahead, "on");
+        let legacy_off: Config = serde_json::from_str(r#"{"launch":{"submitAhead":false}}"#).unwrap();
+        assert_eq!(legacy_off.launch.submit_ahead, "auto");
+
+        let mut cfg = Config::default();
+        cfg.launch.first_person_fov = Some(95);
+        cfg.validate().unwrap();
+        cfg.launch.first_person_fov = Some(150);
+        assert!(cfg.validate().is_err());
     }
 }

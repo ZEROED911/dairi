@@ -1793,27 +1793,32 @@ fn next_generation() -> usize {
 }
 
 /// With the locks released: waits until every writer of `generation` has
-/// finished copying its bytes into upload memory.
+/// finished copying its bytes into upload memory using bounded exponential spin
+/// + yield backoff up to 250 us before falling back to 1 ms sleep.
 fn writers_done(generation: usize) {
-    let mut spins = 0u32;
     let active = &SHARD_WRITING[..SHARDS_MADE];
     let busy = || {
         WRITING[generation].load(Ordering::Acquire) != 0
             || active.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
     };
+    let mut spin_budget = 1u32;
     let mut since = None;
+    let spin_start = std::time::Instant::now();
     while busy() {
-        spins += 1;
-        if spins < 128 {
-            std::hint::spin_loop();
-        } else if spins < 512 {
-            since.get_or_insert_with(std::time::Instant::now);
+        let elapsed = spin_start.elapsed();
+        if elapsed < std::time::Duration::from_micros(50) {
+            for _ in 0..spin_budget {
+                std::hint::spin_loop();
+            }
+            spin_budget = (spin_budget * 2).min(64);
+        } else if elapsed < std::time::Duration::from_micros(250) {
+            since.get_or_insert(spin_start);
             std::thread::yield_now();
         } else {
-            // Escalate from `SwitchToThread` (`yield_now`) to a 1 ms sleep so
-            // a higher-priority submitting thread cannot starve a lower-priority
-            // title thread that is finishing its copy (@recompdev / issue #266).
-            since.get_or_insert_with(std::time::Instant::now);
+            // Escalate from `SwitchToThread` (`yield_now`) to a 1 ms sleep only after
+            // 250 us so transient copy waits never hitch on timer sleep while still
+            // preventing priority starvation (@recompdev / issue #266).
+            since.get_or_insert(spin_start);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }

@@ -1461,6 +1461,7 @@ fn eval_pad(
             .iter()
             .any(|&(vk, bit)| bit == DOWN && vk != 0 && held(vk));
     let driving = in_world && matches!(seat, Seat::Driver | Seat::BoatDriver);
+    let land_driving = in_world && seat == Seat::Driver;
     let handbrake_active = in_world
         && seat == Seat::Driver
         && !cinematic
@@ -1503,7 +1504,7 @@ fn eval_pad(
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
-            !(driving && lean_key(vk) && bit != LEFT_STICK)
+            !(land_driving && lean_key(vk) && bit != LEFT_STICK)
                 && !(handbrake_active && vk == b.handbrake)
                 && !(yaw_left_vk != 0 && vk == yaw_left_vk)
                 && !(yaw_right_vk != 0 && vk == yaw_right_vk)
@@ -1646,6 +1647,11 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         crate::mouselook::set_captured(hwnd, false);
         crate::mouselook::set_right_stick_override(false);
         crate::mouselook::set_stick_routed(false);
+        forget_buttons();
+        ACTIVATING.store(0, Relaxed);
+        FOCUS_CLICK.store(0, Relaxed);
+        SWALLOWED.store(0, Relaxed);
+        lock_sprint().since = None;
         *m = Mouse::default();
         *wheel() = Wheel::default();
         crate::native_actions::clear_wheel();
@@ -1679,9 +1685,11 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         SWALLOWED.fetch_or(physical, Relaxed);
         forget_buttons();
     }
-    // A focus click let go where the window missed its button-up.
+    // A focus click or latched mouse button let go where the window missed its button-up.
     FOCUS_CLICK.fetch_and(physical, Relaxed);
     SWALLOWED.fetch_and(physical, Relaxed);
+    LATCHED.fetch_and(physical, Relaxed);
+    ACTIVATING.fetch_and(physical, Relaxed);
     let swallowed = ignored_buttons() & physical;
     let ui_pad = super::menumouse::pad(ui, physical);
     let now = Instant::now();

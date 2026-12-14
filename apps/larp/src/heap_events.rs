@@ -6,7 +6,6 @@
 //! with a range is its own.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
@@ -440,7 +439,7 @@ struct Held {
 /// Per context (its page state's address): the page it kept at its last
 /// keep-enqueue of the graphics queue and its cursor there, which is that
 /// page's mark until the page is released.
-static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+static LAST_KEPT: Mutex<Option<larp_core::FastMap<usize, (usize, usize)>>> = Mutex::new(None);
 
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
@@ -645,13 +644,14 @@ unsafe fn keep_note(t: &HeapEvents, cmdbuf: usize, below_trim: usize) -> KeepNot
 unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Held {
     // SAFETY: by the contract.
     let now = unsafe { kept(t, image, keeping.cmdbuf) };
-    let mut last = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut last_guard = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let last = last_guard.get_or_insert_with(Default::default);
     let Some(now) = now else {
         last.remove(&keeping.cmdbuf);
         return Held::default();
     };
     let before = last.insert(keeping.cmdbuf, (now.memory, now.cursor));
-    drop(last);
+    drop(last_guard);
     if now.record == keeping.entry.record {
         let expected = trimmed(t, keeping.entry);
         if now.cursor < expected {

@@ -65,7 +65,8 @@ export interface LaunchOptions {
   useMfgUnlocker: boolean
   mfgUnlocker: string
   keepMeshPipelines: string
-  submitAhead: boolean
+  submitAhead: 'auto' | 'on' | 'off'
+  firstPersonFov: number | null
   customUpscalerScale: number | null
   customEnv: string
 }
@@ -130,11 +131,38 @@ export interface UpdateProgress {
 
 export interface Hardware {
   gpu: string | null
+  vendorId?: number | null
+  deviceId?: number | null
+  gpuArch?: string
   vramBytes: number | null
   totalRamBytes: number | null
   logicalCores: number
+  physicalCores?: number
   os: string
   nativeMfg: boolean
+}
+
+export interface AutoTuneResult {
+  launch: LaunchOptions
+  reasons: string[]
+  summary: string
+}
+
+export interface SessionAnalysis {
+  found: boolean
+  sampleCount: number
+  durationSecs: number
+  medianFps: number
+  meanFps: number
+  p95Fps: number
+  avgPrepMs: number
+  maxPrepMs: number
+  maxThinWaitMs: number
+  peakVramMb: number
+  warnCount: number
+  errorCount: number
+  watchdogAlerts: number
+  hints: string[]
 }
 
 export interface ModEntry {
@@ -150,6 +178,7 @@ export interface ModConflict {
   severity: string
   title: string
   detail: string
+  culpritFile?: string
 }
 
 export interface ModsStatus {
@@ -206,6 +235,7 @@ export interface CrashReport {
   suggestion: string
   exitCode: string
   sanitizedReport: string
+  culpritModule?: string | null
 }
 
 export interface ProcessStatus {

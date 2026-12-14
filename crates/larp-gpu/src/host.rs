@@ -1608,6 +1608,13 @@ pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
 }
 
+static ON_LATENCY_CRITICAL: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what latency-critical submit/relay/lander threads call on startup (including MMCSS `"Games"`).
+pub fn on_latency_critical_thread(start: fn()) {
+    let _ = ON_LATENCY_CRITICAL.set(start);
+}
+
 static ON_BACKGROUND_THREAD: OnceLock<fn(bool)> = OnceLock::new();
 static FRAME_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1682,7 +1689,7 @@ static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
-    if us > 0 && hitch_threshold_us() != 0 {
+    if us > 0 && (slot == HITCH_PREP || slot == HITCH_THIN_WAIT || hitch_threshold_us() != 0) {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
 }
@@ -1816,6 +1823,14 @@ impl HitchAggregator {
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
+    }
+}
+
+pub(crate) fn latency_critical_thread() {
+    if let Some(start) = ON_LATENCY_CRITICAL.get() {
+        start();
+    } else {
+        frame_thread();
     }
 }
 
@@ -4220,9 +4235,9 @@ pub(crate) const KEEP_BYTES: usize = 256 << 10;
 /// The per-list maps' and sets' hasher: their keys are pointers,
 /// addresses and small numbers the layer makes, each mixed once
 /// (`crate::descriptor::stage::KeyHasher`) in place of SipHash.
-pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stage::KeyHasher>;
-pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
-pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
+pub type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stage::KeyHasher>;
+pub type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
+pub type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
 /// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
 /// The elements are dropped in the same order either way.
@@ -6336,7 +6351,7 @@ fn boost_mmcss_games() -> MmcssGuard {
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
-    frame_thread();
+    latency_critical_thread();
     let _mmcss = boost_mmcss_games();
     loop {
         let landed = {
@@ -6448,7 +6463,7 @@ struct RelayFetch {
 /// lists is left to [`lander`], looking at what queues hold to
 /// [`late_helper`].
 fn relay_worker() {
-    frame_thread();
+    latency_critical_thread();
     let _mmcss = boost_mmcss_games();
     let Some(host) = host() else {
         return;
@@ -14720,7 +14735,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
-        crate::list::thin_frame(now);
+        crate::list::thin_frame(now, h_us[HITCH_PREP], h_us[HITCH_THIN_WAIT]);
         crate::overlay::perf::frame(h_us[HITCH_PREP], h_us[HITCH_THIN_WAIT]);
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
@@ -15267,6 +15282,8 @@ impl Host {
                 None
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
+            copy.keep(texture);
+            copy.keep(&back);
             list.CopyResource(&back, copy_src);
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
@@ -15282,6 +15299,7 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 for plane in &over {
+                    copy.keep(&plane.0.texture);
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
                 }
             }
@@ -15684,6 +15702,25 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
+    /// Pure PCI ID classifier for AMD RDNA 2 / Navi 33 GPUs (VendorId `0x1002`).
+    pub(crate) fn is_amd_rdna2_or_navi33_id(vendor_id: u32, device_id: u32) -> bool {
+        vendor_id == 0x1002 && matches!(device_id, 0x73A0..=0x73FF | 0x7420..=0x743F | 0x7480..=0x748F)
+    }
+
+    /// True on AMD RDNA 2 / Navi 33 (RX 6000 / 7600 / 7700S series, VendorId 0x1002),
+    /// leaving NVIDIA and Intel devices completely untouched.
+    pub(crate) fn is_amd_rdna2_or_navi33(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| Self::is_amd_rdna2_or_navi33_id(d.VendorId, d.DeviceId))
+    }
+
+    /// True when the active adapter benefits from conservative AMD copy-slab safety.
+    pub(crate) fn glass_safe_device(&self) -> bool {
+        self.is_amd_rdna2_or_navi33()
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical
@@ -17730,6 +17767,21 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+
+    #[test]
+    fn amd_rdna2_or_navi33_filter_is_strictly_vendor_0x1002_scoped() {
+        use super::Host;
+
+        assert!(Host::is_amd_rdna2_or_navi33_id(0x1002, 0x73BF));
+        assert!(Host::is_amd_rdna2_or_navi33_id(0x1002, 0x73DF));
+        assert!(Host::is_amd_rdna2_or_navi33_id(0x1002, 0x73FF));
+        assert!(Host::is_amd_rdna2_or_navi33_id(0x1002, 0x743F));
+        assert!(Host::is_amd_rdna2_or_navi33_id(0x1002, 0x7480));
+
+        assert!(!Host::is_amd_rdna2_or_navi33_id(0x1002, 0x744C));
+        assert!(!Host::is_amd_rdna2_or_navi33_id(0x10de, 0x73BF));
+        assert!(!Host::is_amd_rdna2_or_navi33_id(0x8086, 0x73BF));
     }
 
     #[test]

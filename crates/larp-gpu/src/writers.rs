@@ -27,7 +27,7 @@
 //! Addresses are raw; the log's "image mapped base=..." lines turn them into
 //! offsets in the title's image.
 
-use std::collections::HashMap;
+use crate::FastMap as HashMap;
 use std::sync::Mutex;
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -106,7 +106,7 @@ struct Writes {
 /// By chain and the base of the reservation written (0: in none).
 static FAULTS: Mutex<Option<HashMap<([u64; DEPTH], usize), Writes>>> = Mutex::new(None);
 /// The chains a report has shown.
-static SHOWN: Mutex<Option<std::collections::HashSet<([u64; DEPTH], usize)>>> = Mutex::new(None);
+static SHOWN: Mutex<Option<crate::FastSet<([u64; DEPTH], usize)>>> = Mutex::new(None);
 
 /// `LARP_WRITERS=1`: the first write to each 64 KiB block of
 /// write-watched title memory after a refresh took it is named too, as the
@@ -176,7 +176,7 @@ pub(crate) fn fault(context: *const CONTEXT, at: usize) {
     let state = object.as_ref().map(|o| o.left_words());
     let key = (chain, crate::regions::base_of(at));
     let mut map = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
-    let w = map.get_or_insert_with(HashMap::new).entry(key).or_default();
+    let w = map.get_or_insert_with(Default::default).entry(key).or_default();
     w.seen.note(at as u64);
     w.at[class] += 1;
     w.shared += u64::from(shared);
@@ -237,11 +237,11 @@ pub(crate) fn view(compute: bool, slot: u32, address: u64, sizeless: bool) {
     let chain = title_chain();
     let key = (chain, (slot as u8) | if compute { 0x80 } else { 0 });
     let mut map = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_with(HashMap::new).entry(key).or_default().note(address);
+    map.get_or_insert_with(Default::default).entry(key).or_default().note(address);
     drop(map);
     if sizeless {
         let mut map = SIZELESS.lock().unwrap_or_else(|e| e.into_inner());
-        map.get_or_insert_with(HashMap::new).entry(key).or_default().note(address);
+        map.get_or_insert_with(Default::default).entry(key).or_default().note(address);
     }
 }
 
@@ -357,7 +357,7 @@ pub(crate) fn report() {
         left: std::collections::BTreeMap<&'static str, u64>,
         in_class: u64,
     }
-    let mut groups: HashMap<(usize, Option<Kind>), Group> = HashMap::new();
+    let mut groups: HashMap<(usize, Option<Kind>), Group> = Default::default();
     for ((c, base), w) in &faults {
         let layer = layers_frame(c).is_some();
         for (d, h) in &w.hits {

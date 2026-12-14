@@ -64,6 +64,10 @@ const CHUNK: usize = 384;
 const CHUNK_MEDIUM: usize = 256;
 const CHUNK_FINE: usize = 192;
 
+static PACER_CHUNK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(CHUNK);
+static PREP_EMA_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static THIN_WAIT_EMA_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn chunk() -> usize {
     CHUNK
 }
@@ -79,9 +83,39 @@ fn adaptive_chunk_words(backlog: usize, has_waiters: bool) -> usize {
     }
 }
 
+fn update_pacer_ema(prep_us: u64, thin_wait_us: u64) -> usize {
+    // 1/8 exponential moving average (~8-frame smoothing window).
+    let prev_prep = PREP_EMA_US.load(Relaxed);
+    let next_prep = if prev_prep == 0 {
+        prep_us
+    } else {
+        (prev_prep * 7 + prep_us) / 8
+    };
+    PREP_EMA_US.store(next_prep, Relaxed);
+
+    let prev_wait = THIN_WAIT_EMA_US.load(Relaxed);
+    let next_wait = if prev_wait == 0 {
+        thin_wait_us
+    } else {
+        (prev_wait * 7 + thin_wait_us) / 8
+    };
+    THIN_WAIT_EMA_US.store(next_wait, Relaxed);
+
+    let target = if next_wait >= 4_000 || next_wait.saturating_mul(2) >= next_prep.max(1_000) {
+        CHUNK_FINE
+    } else if next_wait >= 1_500 {
+        CHUNK_MEDIUM
+    } else {
+        CHUNK
+    };
+    PACER_CHUNK.store(target, Relaxed);
+    target
+}
+
 #[inline]
 fn adaptive_chunk_limit() -> usize {
     adaptive_chunk_words(READY_QUEUES.backlog(), READY_QUEUES.has_waiters())
+        .min(PACER_CHUNK.load(Relaxed))
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -93,7 +127,7 @@ const MOST_THREADS: usize = 32;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
+        let asked = crate::env_var("DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
         // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
         let enabled = match asked.as_deref() {
@@ -130,7 +164,8 @@ fn deferring() -> bool {
 
 /// A frame the title presented (`crate::host`'s meter): with
 /// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
-pub(crate) fn frame(now: std::time::Instant) {
+pub(crate) fn frame(now: std::time::Instant, prep_us: u64, thin_wait_us: u64) {
+    let _ = update_pacer_ema(prep_us, thin_wait_us);
     if !AUTO.get().copied().unwrap_or(false) {
         return;
     }
@@ -195,13 +230,14 @@ fn release_refs(refs: Vec<usize>) {
     }
 }
 
-/// Inline direct-mapped COM pointer cache on [`Front`] so repeated binds of
-/// the same PSO/heap/resource within one recording only `AddRef` once.
-const SEEN_REFS_SLOTS: usize = 64;
+/// 2-way set-associative COM pointer cache (`32 x 2 = 64` slots = 512 B) on
+/// [`Front`] so alternating PSO/heap/resource binds never evict each other
+/// even when two addresses hash to the same set.
+const SEEN_REFS_SETS: usize = 32;
 
 #[inline]
 fn seen_ref_slot(addr: usize) -> usize {
-    ((addr >> 4) ^ (addr >> 12)) & (SEEN_REFS_SLOTS - 1)
+    ((addr >> 4) ^ (addr >> 12)) & (SEEN_REFS_SETS - 1)
 }
 
 /// What a title list keeps: the recording being written and its words not
@@ -213,10 +249,10 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Direct-mapped cache of COM pointers already retained for the active
-    /// recording (cleared in [`Self::leave`]), slashing atomic refcount traffic
-    /// across alternating PSO/heap/resource binds.
-    seen_refs: [usize; SEEN_REFS_SLOTS],
+    /// 2-way cache of COM pointers already retained for the active recording
+    /// (cleared in [`Self::leave`]), slashing atomic refcount traffic across
+    /// alternating PSO/heap/resource binds.
+    seen_refs: [[usize; 2]; SEEN_REFS_SETS],
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -230,7 +266,7 @@ impl Default for Front {
             recording: None,
             words: Vec::new(),
             refs: Vec::new(),
-            seen_refs: [0; SEEN_REFS_SLOTS],
+            seen_refs: [[0; 2]; SEEN_REFS_SETS],
             closed: false,
             submitted: false,
             unrecorded: Vec::new(),
@@ -255,13 +291,15 @@ impl Front {
         }
         let addr = ptr as usize;
         let slot = seen_ref_slot(addr);
-        if self.seen_refs[slot] == addr {
+        let pair = &mut self.seen_refs[slot];
+        if pair[0] == addr || pair[1] == addr {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.seen_refs[slot] = addr;
+        let prev = self.seen_refs[slot][0];
+        self.seen_refs[slot] = [addr, prev];
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -273,7 +311,7 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
-        self.seen_refs.fill(0);
+        self.seen_refs.fill([0; 2]);
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -1111,8 +1149,13 @@ fn threads() -> usize {
         .or_else(|_| crate::env_var("DEFER_THREADS"))
         .or_else(|_| crate::env_var("THIN_THREADS"))
         .ok();
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    threads_for(cpus, override_raw.as_deref())
+    if let Some(raw) = override_raw.as_deref()
+        && let Ok(n) = raw.trim().parse::<usize>()
+        && n >= 1
+    {
+        return threads_for(crate::cpu_topology().logical_threads, Some(raw));
+    }
+    crate::thread_budget().translate_workers.clamp(1, MOST_THREADS)
 }
 
 /// Parses translator thread priority (`DAIRI_DEFER_PRIORITY=normal|above_normal`).
@@ -2564,6 +2607,25 @@ mod upload_tests {
         assert_eq!(super::adaptive_chunk_words(6, false), super::CHUNK_MEDIUM);
         assert_eq!(super::adaptive_chunk_words(7, false), super::CHUNK_FINE);
         assert_eq!(super::adaptive_chunk_words(0, true), super::CHUNK_FINE);
+    }
+
+    #[test]
+    fn ema_frame_pacer_shrinks_chunk_under_high_thin_wait_and_recovers_when_calm() {
+        use std::sync::atomic::Ordering::Relaxed;
+        super::PREP_EMA_US.store(0, Relaxed);
+        super::THIN_WAIT_EMA_US.store(0, Relaxed);
+        super::PACER_CHUNK.store(super::CHUNK, Relaxed);
+
+        for _ in 0..8 {
+            super::update_pacer_ema(12_000, 18_000);
+        }
+        assert_eq!(super::PACER_CHUNK.load(Relaxed), super::CHUNK_FINE);
+        assert_eq!(super::adaptive_chunk_limit(), super::CHUNK_FINE);
+
+        for _ in 0..32 {
+            super::update_pacer_ema(14_000, 200);
+        }
+        assert_eq!(super::PACER_CHUNK.load(Relaxed), super::CHUNK);
     }
 
     #[test]

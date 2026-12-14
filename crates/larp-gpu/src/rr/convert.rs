@@ -58,7 +58,7 @@ impl Kinds {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=8), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -77,6 +77,8 @@ Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
 Texture2D<float> hit_in : register(t4);
 Texture2D<float4> color_in : register(t5);
+Texture2D<float4> title_reactive_in : register(t6);
+Texture2D<float4> title_trans_in : register(t7);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
@@ -127,11 +129,32 @@ void main(uint3 id : SV_DispatchThreadID) {
         hit_in.GetDimensions(hit_size.x, hit_size.y);
         hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
     }
-    if ((flags & 2u) != 0u) {
-        float3 c = color_in[id.xy].rgb;
-        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+    if ((flags & 14u) != 0u) {
+        float luma_r = 0.0;
+        if ((flags & 2u) != 0u) {
+            float3 c = color_in[id.xy].rgb;
+            float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+            float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+            luma_r = saturate((luma - 4.0) / 12.0) * 0.85;
+        }
+        float title_r = 0.0;
+        if ((flags & 4u) != 0u) {
+            uint2 sz;
+            title_reactive_in.GetDimensions(sz.x, sz.y);
+            uint2 p = (sz.x > 0u && sz.y > 0u) ? min(id.xy * sz / uint2(width, height), sz - 1u) : uint2(0u, 0u);
+            float v = title_reactive_in[p].r;
+            title_r = isfinite(v) ? saturate(v) : 0.0;
+        }
+        float title_t = 0.0;
+        if ((flags & 8u) != 0u) {
+            uint2 sz;
+            title_trans_in.GetDimensions(sz.x, sz.y);
+            uint2 p = (sz.x > 0u && sz.y > 0u) ? min(id.xy * sz / uint2(width, height), sz - 1u) : uint2(0u, 0u);
+            float v = title_trans_in[p].r;
+            title_t = isfinite(v) ? saturate(v) : 0.0;
+        }
+        float boost = max((float)((flags >> 8) & 0xFFFFu) / 64.0, 1.0);
+        reactive_out[id.xy] = max(luma_r, saturate(max(title_r, title_t) * boost));
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
@@ -230,8 +253,8 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the six inputs' and the five outputs'.
-const VIEWS: u32 = 11;
+/// The views of one conversion: the eight inputs' and the five outputs'.
+const VIEWS: u32 = 13;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
 /// slot per frame the card may still be on, with room to spare.
@@ -479,6 +502,7 @@ fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Out
 /// Writes the conversion's views into slot `slot` of `heap`, a null view
 /// for an output not made this frame (the shader's writes to it go
 /// nowhere); the slot's start for the root table.
+#[allow(clippy::too_many_arguments)]
 fn make_views(
     device: &ID3D12Device,
     heap: &ID3D12DescriptorHeap,
@@ -486,6 +510,8 @@ fn make_views(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
+    title_reactive: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+    title_trans: Option<(&ID3D12Resource, DXGI_FORMAT)>,
     outputs: &[Option<&ID3D12Resource>; 5],
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -507,13 +533,23 @@ fn make_views(
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
         let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
+        let (tr_res, tr_fmt) = match title_reactive {
+            Some((r, f)) => (Some(r), f),
+            None => (None, REACTIVE_FORMAT),
+        };
+        device.CreateShaderResourceView(tr_res, Some(&srv(tr_fmt)), at(6));
+        let (tt_res, tt_fmt) = match title_trans {
+            Some((r, f)) => (Some(r), f),
+            None => (None, REACTIVE_FORMAT),
+        };
+        device.CreateShaderResourceView(tt_res, Some(&srv(tt_fmt)), at(7));
         for (i, (output, guide)) in outputs.iter().zip(GUIDES).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: guide.format(),
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(6 + i));
+            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(8 + i));
         }
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
     }
@@ -522,9 +558,26 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+fn constants(
+    render: [u32; 2],
+    view: Option<super::View>,
+    hit: bool,
+    color_reactive: bool,
+    title_reactive: bool,
+    title_trans: bool,
+    reactive_boost: f32,
+) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
+    let boost_q = if reactive_boost.is_finite() {
+        (reactive_boost.clamp(1.0, 4.0) * 64.0).round() as u32
+    } else {
+        64
+    };
+    let flags = u32::from(hit)
+        | (u32::from(color_reactive) << 1)
+        | (u32::from(title_reactive) << 2)
+        | (u32::from(title_trans) << 3)
+        | (boost_q << 8);
     let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -540,6 +593,7 @@ fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (SmallVec<[Texture; 5
     outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record(
     list: &HostList,
     render: [u32; 2],
@@ -547,18 +601,30 @@ pub(super) fn record(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
+    title_reactive: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+    title_trans: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+    reactive_boost: f32,
     view: Option<super::View>,
 ) -> Result<Outputs, String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
+    let want_reactive = color.is_some() || title_reactive.is_some() || title_trans.is_some();
+    let outputs = targets(&host.device, render, [hit.is_some(), want_reactive])?;
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let table = make_views(&host.device, &heap, slot, inputs, hit, color, title_reactive, title_trans, &present);
+    let words = constants(
+        render,
+        view,
+        hit.is_some(),
+        color.is_some(),
+        title_reactive.is_some(),
+        title_trans.is_some(),
+        reactive_boost,
+    );
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -612,10 +678,20 @@ mod tests {
     fn optional_guides_are_written_only_when_their_input_is_there() {
         // A frame without the input binds a null view for the optional target:
         // the shader writes it only under its flag.
-        for (flag, write) in [("if ((flags & 1u) != 0u) {", "hit_out[id.xy] ="), ("if ((flags & 2u) != 0u) {", "reactive_out[id.xy] =")] {
+        for (flag, write) in [("if ((flags & 1u) != 0u) {", "hit_out[id.xy] ="), ("if ((flags & 14u) != 0u) {", "reactive_out[id.xy] =")] {
             assert_eq!(SOURCE.matches(write).count(), 1, "`{write}` once in the shader");
             assert!(block_after(flag).contains(write), "`{write}` sits under `{flag}`");
         }
+    }
+
+    #[test]
+    fn reactive_flags_and_boost_pack_into_word15_without_colliding() {
+        let w = constants([1920, 1080], None, true, true, true, true, 2.5);
+        assert_eq!(w[15] & 0xF, 0xF);
+        assert_eq!((w[15] >> 8) & 0xFFFF, 160);
+        let default = constants([1920, 1080], None, false, false, true, false, f32::NAN);
+        assert_eq!(default[15] & 0xF, 4);
+        assert_eq!((default[15] >> 8) & 0xFFFF, 64);
     }
 
     #[test]
@@ -651,18 +727,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eleven_views_a_slot() {
-        assert_eq!(VIEWS, 11);
-        assert_eq!(ring_descriptors(RING_SLOTS), 11 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 22 * RING_SLOTS as u32);
+    fn ring_holds_thirteen_views_a_slot() {
+        assert_eq!(VIEWS, 13);
+        assert_eq!(ring_descriptors(RING_SLOTS), 13 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 26 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 11 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 11 * 32);
+        assert_eq!(slot_offset(1, step), 13 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 13 * 32);
     }
 
     #[test]
@@ -730,8 +806,8 @@ mod tests {
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None).unwrap();
+        let first = record(&list, size, kinds, &inputs, None, None, None, None, 1.0, None).unwrap();
+        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, None, 1.0, None).unwrap();
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");

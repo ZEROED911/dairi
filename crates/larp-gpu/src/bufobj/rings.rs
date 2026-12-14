@@ -11,7 +11,7 @@
 //! advanced at). Counted by (ring, thread flags at the open, at the use),
 //! the first few of each said with the title's chain and the ask.
 
-use std::collections::HashMap;
+use crate::FastMap as HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use super::Object;
@@ -182,7 +182,7 @@ pub(crate) fn opened(name: usize, ring: usize, member: Option<u8>, members: [usi
     }
     let times = {
         let mut opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-        let n = opens.get_or_insert_with(HashMap::new).entry((name, state.flags, same)).or_default();
+        let n = opens.get_or_insert_with(Default::default).entry((name, state.flags, same)).or_default();
         *n += 1;
         *n
     };
@@ -223,7 +223,7 @@ pub(crate) fn used(object: &Object, address: u64, asked: u64, kept: u64, who: &s
     let times = {
         let mut uses = USES.lock().unwrap_or_else(|e| e.into_inner());
         let key = (name, open.map(|o| o.state.flags), state.flags, title);
-        let n = uses.get_or_insert_with(HashMap::new).entry(key).or_default();
+        let n = uses.get_or_insert_with(Default::default).entry(key).or_default();
         *n += 1;
         *n
     };

@@ -6,7 +6,7 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use crate::FastMap as HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -1862,7 +1862,7 @@ fn root_signature(
         (device.CreateRootSignature(0, bytes)?, Arc::<[u8]>::from(bytes))
     };
     let mut cache = ROOT_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    let entry = cache.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| CachedRoot(root, bytes));
+    let entry = cache.get_or_insert_with(Default::default).entry(key).or_insert_with(|| CachedRoot(root, bytes));
     Ok((entry.0.clone(), entry.1.clone()))
 }
 

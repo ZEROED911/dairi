@@ -81,7 +81,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
@@ -601,28 +601,31 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
 }
 
 /// Sanitizes a title depth/motion-vector resource description for our Streamline
-/// input copies so `Alignment = 0` and `ALLOW_DEPTH_STENCIL` is kept ONLY for
-/// strict D3D12 depth-only DXGI formats (`D32_FLOAT`, `D24_UNORM_S8_UINT`,
-/// `D32_FLOAT_S8X24_UINT`, `D16_UNORM`). Stripping unnecessary depth-stencil
-/// flags on typeless/float formats eliminates Streamline's Frame-0
-/// `cloneResource: unsupported alignment 65536 overridden to 0` warning.
+/// input copies so `Alignment = 0` and strict depth-only DXGI formats are mapped
+/// to typeless/color equivalents in the same D3D12 format family with
+/// `D3D12_RESOURCE_FLAG_NONE`. That keeps `CopyResource` 100% lossless in D3D12
+/// while preventing Streamline's `cloneResource` from rejecting `ALLOW_DEPTH_STENCIL`
+/// or `alignment 65536`.
 fn sanitize_input_copy_desc(mut desc: D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
     const D32_FLOAT_S8X24_UINT: i32 = 20;
+    const R32G8X24_TYPELESS: i32 = 19;
     const D32_FLOAT: i32 = 40;
+    const R32_FLOAT: i32 = 41;
     const D24_UNORM_S8_UINT: i32 = 45;
+    const R24G8_TYPELESS: i32 = 44;
     const D16_UNORM: i32 = 55;
+    const R16_UNORM: i32 = 56;
     desc.Alignment = 0;
     desc.MipLevels = desc.MipLevels.max(1);
     desc.DepthOrArraySize = desc.DepthOrArraySize.max(1);
-    let requires_dsv = matches!(
-        desc.Format.0,
-        D32_FLOAT_S8X24_UINT | D32_FLOAT | D24_UNORM_S8_UINT | D16_UNORM
-    );
-    desc.Flags = if requires_dsv {
-        desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
-    } else {
-        D3D12_RESOURCE_FLAG_NONE
+    desc.Format.0 = match desc.Format.0 {
+        D32_FLOAT_S8X24_UINT => R32G8X24_TYPELESS,
+        D32_FLOAT => R32_FLOAT,
+        D24_UNORM_S8_UINT => R24G8_TYPELESS,
+        D16_UNORM => R16_UNORM,
+        other => other,
     };
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
     desc
 }
 
@@ -1655,7 +1658,19 @@ static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 static SL_REARM_GRACE: AtomicU32 = AtomicU32::new(0);
+static SL_PENDING_REARM: AtomicU32 = AtomicU32::new(0);
 const SL_POST_REARM_GRACE: u32 = 5;
+
+#[inline]
+const fn encode_pending_rearm(count: u32, grace: u32) -> u32 {
+    let clamped = if count < 1 { 1 } else if count > 3 { 3 } else { count };
+    ((grace & 0xFF) << 8) | clamped
+}
+
+#[inline]
+const fn decode_pending_rearm(encoded: u32) -> (u32, u32) {
+    (encoded & 0xFF, (encoded >> 8) & 0xFF)
+}
 
 #[derive(Clone, Copy)]
 struct SlPostPresentCheck {
@@ -1663,6 +1678,7 @@ struct SlPostPresentCheck {
     focused: bool,
     focus_regained: bool,
     hudless: bool,
+    ui_recomp: bool,
 }
 
 static SL_POST_PRESENT: Mutex<Option<SlPostPresentCheck>> = Mutex::new(None);
@@ -1713,6 +1729,7 @@ pub(crate) fn after_present() {
                 presented_each = presented,
                 most_generated = most,
                 hudless = check.hudless,
+                ui_recomp = check.ui_recomp,
                 "DLSS frame generation: running"
             );
         }
@@ -1738,17 +1755,13 @@ pub(crate) fn after_present() {
             STUCK.store(0, Relaxed);
             let tries = TRIES.fetch_add(1, Relaxed) + 1;
             *held(&LAST_RETRY) = Some(Instant::now());
-            let outcome = if sl_rearm(check.active_count, 0).is_some() {
-                "DLSS-G re-enable scheduled"
-            } else {
-                "DLSS-G re-arm failed"
-            };
+            SL_PENDING_REARM.store(encode_pending_rearm(check.active_count, 0), Relaxed);
             tracing::warn!(
                 presents = SL_STUCK_AFTER,
                 tries,
                 state_ok = state.is_some(),
                 status = format_args!("{status:#x}"),
-                "DLSS frame generation: showed one frame per present; {outcome}"
+                "DLSS frame generation: showed one frame per present; DLSS-G re-enable queued for next frame"
             );
         }
     } else {
@@ -1758,26 +1771,23 @@ pub(crate) fn after_present() {
             TRIES.store(0, Relaxed);
             *held(&LAST_RETRY) = Some(Instant::now());
             *held(&SL_EARLIER) = None;
-            match sl_rearm(check.active_count, SL_POST_REARM_GRACE) {
-                Some(rearmed) => tracing::info!(
-                    generated_each = rearmed,
-                    state_ok = state.is_some(),
-                    status = format_args!("{status:#x}"),
-                    "DLSS frame generation: cooldown elapsed after stuck retries; DLSS-G re-enable scheduled"
-                ),
-                None => tracing::warn!(
-                    requested = check.active_count,
-                    state_ok = state.is_some(),
-                    status = format_args!("{status:#x}"),
-                    "DLSS frame generation: cooldown re-arm failed; Streamline unavailable or refused slDLSSGSetOptions"
-                ),
-            }
+            SL_PENDING_REARM.store(
+                encode_pending_rearm(check.active_count, SL_POST_REARM_GRACE),
+                Relaxed,
+            );
+            tracing::info!(
+                requested = check.active_count,
+                state_ok = state.is_some(),
+                status = format_args!("{status:#x}"),
+                "DLSS frame generation: cooldown elapsed after stuck retries; DLSS-G re-enable queued for next frame"
+            );
         }
     }
 }
 
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
+    SL_PENDING_REARM.store(0, Relaxed);
     crate::streamline::dlssg(false, 1);
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
@@ -1823,6 +1833,67 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     Some(t)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiPrepMode {
+    None,
+    CopyDirect(i32),
+    StretchSdr,
+    CompositeClearSdr,
+    CompositeHdrPq,
+}
+
+fn select_ui_prep_mode(over_planes: &[(u32, u32, i32, bool)], window: [u32; 2], hdr: bool, ui_recomp_on: bool) -> UiPrepMode {
+    if !ui_recomp_on || over_planes.is_empty() || window[0] == 0 || window[1] == 0 {
+        return UiPrepMode::None;
+    }
+    if hdr {
+        return UiPrepMode::CompositeHdrPq;
+    }
+    if over_planes.len() == 1 {
+        let (w, h, fmt, simple_copy) = over_planes[0];
+        if simple_copy && [w, h] == window && crate::streamline::valid_ui_buffer_format(fmt as u32) {
+            return UiPrepMode::CopyDirect(fmt);
+        }
+        return UiPrepMode::StretchSdr;
+    }
+    UiPrepMode::CompositeClearSdr
+}
+
+/// Cached Streamline `kBufferTypeUIColorAndAlpha` staging texture in [`PICTURE_REST`],
+/// sized strictly to `window` and formatted cleanly for DLSS-G UI Recomposition.
+fn sl_ui_target(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT, rt: bool) -> Option<ID3D12Resource> {
+    static MADE: Mutex<Option<(ID3D12Resource, [u32; 2], i32, bool)>> = Mutex::new(None);
+    let mut made = held(&MADE);
+    if let Some((t, w, f, r)) = made.as_ref()
+        && *w == window
+        && *f == format.0
+        && *r == rt
+    {
+        return Some(t.clone());
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: u64::from(window[0]),
+        Height: window[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: if rt {
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        },
+        ..Default::default()
+    };
+    let t = texture(&desc, PICTURE_REST)?;
+    if let Some((old, _, _, _)) = made.replace((t.clone(), window, format.0, rt)) {
+        side.retire(Box::new(old));
+    }
+    Some(t)
+}
+
 /// The title presents a frame with DLSS chosen, `count` frames to be
 /// generated to each (0: off): its camera and inputs are given to Streamline
 /// for the present the caller then makes as it always does (false: the
@@ -1834,7 +1905,7 @@ fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    _over: &[Over],
+    over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -1956,6 +2027,30 @@ fn streamline_frame(
     } else {
         sl_stretched(p, window, format)
     };
+    let over_meta: Vec<(u32, u32, i32, bool)> = over
+        .iter()
+        .map(|plane| {
+            // SAFETY: live D3D12 texture backing the plane.
+            let desc = unsafe { plane.0.texture.GetDesc() };
+            let simple = desc.MipLevels == 1 && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1;
+            (desc.Width as u32, desc.Height, plane.1.0, simple)
+        })
+        .collect();
+    let ui_mode = if hudless.is_some() {
+        select_ui_prep_mode(&over_meta, window, crate::hdr::hdr_active(), crate::streamline::ui_recomp_active())
+    } else {
+        UiPrepMode::None
+    };
+    let sl_ui: Option<ID3D12Resource> = match ui_mode {
+        UiPrepMode::None => None,
+        UiPrepMode::CopyDirect(fmt) => sl_ui_target(p, window, DXGI_FORMAT(fmt), false),
+        UiPrepMode::StretchSdr | UiPrepMode::CompositeClearSdr => {
+            sl_ui_target(p, window, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, true)
+        }
+        UiPrepMode::CompositeHdrPq => {
+            sl_ui_target(p, window, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT, true)
+        }
+    };
     let stretch = size != window;
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
@@ -2009,6 +2104,49 @@ fn streamline_frame(
                     }
                 }
             }
+            if let Some(ui_tex) = &sl_ui {
+                let mut read = crate::barriers::BracketBuf::new();
+                let mut unread = crate::barriers::BracketBuf::new();
+                let access = match ui_mode {
+                    UiPrepMode::CopyDirect(_) => crate::barriers::ACCESS_COPY_SOURCE,
+                    _ => crate::barriers::ACCESS_SHADER_RESOURCE,
+                };
+                for plane in over {
+                    crate::barriers::bracket_into(plane.0, access, &mut read, &mut unread);
+                }
+                read.coalesce();
+                unread.coalesce();
+                crate::barriers::record_textures(list, &read);
+                match ui_mode {
+                    UiPrepMode::CopyDirect(_) => {
+                        list.ResourceBarrier(&[transition(ui_tex, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        list.CopyResource(ui_tex, &over[0].0.texture);
+                        list.ResourceBarrier(&[transition(ui_tex, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+                    }
+                    UiPrepMode::StretchSdr => {
+                        let ui_fmt = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+                        list.ResourceBarrier(&[transition(ui_tex, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                        crate::planes::record(host, list, ui_tex, window, ui_fmt, &over[0].0.texture, over[0].1, false);
+                        list.ResourceBarrier(&[transition(ui_tex, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+                    }
+                    UiPrepMode::CompositeClearSdr | UiPrepMode::CompositeHdrPq => {
+                        let ui_fmt = if ui_mode == UiPrepMode::CompositeHdrPq {
+                            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT
+                        } else {
+                            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
+                        };
+                        list.ResourceBarrier(&[transition(ui_tex, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                        let rtv = host.rtv(0, Some(ui_tex), None);
+                        list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+                        for plane in over {
+                            crate::planes::record(host, list, ui_tex, window, ui_fmt, &plane.0.texture, plane.1, true);
+                        }
+                        list.ResourceBarrier(&[transition(ui_tex, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+                    }
+                    UiPrepMode::None => {}
+                }
+                crate::barriers::record_textures(list, &unread);
+            }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         tagged = crate::streamline::tag(
@@ -2029,29 +2167,43 @@ fn streamline_frame(
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
             }),
+            sl_ui.as_ref().map(|ui_tex| crate::streamline::Tag {
+                texture: ui_tex,
+                state: PICTURE_REST.0 as u32,
+                extent: extent(window[0], window[1]),
+            }),
         );
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    p.retire(Box::new((hudless.clone(), sl_ui.clone(), inputs.copies.clone())));
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
     }
     *held(&SL_WARPED) = warped_for_present;
-    let active_count = if focus_regained {
-        let Some(rearmed) = sl_rearm(count, SL_POST_REARM_GRACE) else {
-            // Focus recovery already cleared the previous view and tried Off.
+    let pending_rearm = SL_PENDING_REARM.swap(0, std::sync::atomic::Ordering::AcqRel);
+    let active_count = if focus_regained || pending_rearm != 0 {
+        let (rearm_count, rearm_grace) = if focus_regained {
+            (count, SL_POST_REARM_GRACE)
+        } else {
+            let (p_count, p_grace) = decode_pending_rearm(pending_rearm);
+            (p_count.max(count), p_grace)
+        };
+        let Some(rearmed) = sl_rearm(rearm_count, rearm_grace) else {
+            // Focus/stuck recovery already cleared the previous view and tried Off.
             // Do not send a second slDLSSGSetOptions on this frame (#227).
             FAILED[Generator::Dlss.index()].fetch_add(1, Relaxed);
             SL_WAS_ON.store(false, Relaxed);
             tracing::warn!(
-                requested = count,
-                "DLSS frame generation: window focus regained; re-arm failed, will retry on the next eligible present"
+                requested = rearm_count,
+                focus_regained,
+                "DLSS frame generation: recovery re-arm failed, will retry on the next eligible present"
             );
             return false;
         };
         tracing::info!(
             generated_each = rearmed,
-            "DLSS frame generation: window focus regained; DLSS-G re-enable scheduled"
+            focus_regained,
+            "DLSS frame generation: DLSS-G re-enable scheduled"
         );
         rearmed
     } else {
@@ -2076,6 +2228,7 @@ fn streamline_frame(
         focused,
         focus_regained,
         hudless: hudless.is_some(),
+        ui_recomp: sl_ui.is_some(),
     });
     false
 }
@@ -2083,6 +2236,7 @@ fn streamline_frame(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    SL_PENDING_REARM.store(0, Relaxed);
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
@@ -2202,9 +2356,10 @@ mod tests {
     #[test]
     fn sanitize_input_copy_desc_clears_alignment_and_unnecessary_dsv_flags() {
         use super::{
-            D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT, sanitize_input_copy_desc,
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+            DXGI_FORMAT, sanitize_input_copy_desc,
         };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 
         // Typeless R32 depth copy (format 39): strips ALLOW_DEPTH_STENCIL and alignment 65536.
         let typeless = D3D12_RESOURCE_DESC {
@@ -2215,18 +2370,38 @@ mod tests {
         };
         let clean = sanitize_input_copy_desc(typeless);
         assert_eq!(clean.Alignment, 0);
+        assert_eq!(clean.Format.0, 39);
         assert_eq!(clean.Flags, D3D12_RESOURCE_FLAG_NONE);
         assert_eq!(clean.MipLevels, 1);
 
-        // Strict D32_FLOAT (format 40): preserves ALLOW_DEPTH_STENCIL while clearing alignment 65536.
-        let strict_d32 = D3D12_RESOURCE_DESC {
-            Alignment: 65536,
-            Format: DXGI_FORMAT(40),
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-            ..Default::default()
-        };
-        let clean_d32 = sanitize_input_copy_desc(strict_d32);
-        assert_eq!(clean_d32.Alignment, 0);
-        assert_eq!(clean_d32.Flags, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        // Strict depth formats remap to same-family non-DSV equivalents with Alignment = 0 and Flags = NONE.
+        for (src, dst) in [(20, 19), (40, 41), (45, 44), (55, 56)] {
+            let strict = D3D12_RESOURCE_DESC {
+                Alignment: 65536,
+                Format: DXGI_FORMAT(src),
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                ..Default::default()
+            };
+            let clean_depth = sanitize_input_copy_desc(strict);
+            assert_eq!(clean_depth.Alignment, 0);
+            assert_eq!(clean_depth.Format.0, dst);
+            assert_eq!(clean_depth.Flags, D3D12_RESOURCE_FLAG_NONE);
+        }
+    }
+
+    #[test]
+    fn ui_prep_mode_selects_clean_strategy_across_sdr_4k_and_hdr10() {
+        use super::{UiPrepMode, select_ui_prep_mode};
+
+        assert_eq!(select_ui_prep_mode(&[], [1920, 1080], false, true), UiPrepMode::None);
+        assert_eq!(select_ui_prep_mode(&[(1920, 1080, 28, true)], [1920, 1080], false, false), UiPrepMode::None);
+        assert_eq!(select_ui_prep_mode(&[(1920, 1080, 28, true)], [1920, 1080], false, true), UiPrepMode::CopyDirect(28));
+        assert_eq!(select_ui_prep_mode(&[(3840, 2160, 28, true)], [1920, 1080], false, true), UiPrepMode::StretchSdr);
+        assert_eq!(select_ui_prep_mode(&[(1920, 1080, 24, true)], [1920, 1080], false, true), UiPrepMode::StretchSdr);
+        assert_eq!(
+            select_ui_prep_mode(&[(1920, 1080, 28, true), (1920, 1080, 28, true)], [1920, 1080], false, true),
+            UiPrepMode::CompositeClearSdr
+        );
+        assert_eq!(select_ui_prep_mode(&[(3840, 2160, 28, true)], [1920, 1080], true, true), UiPrepMode::CompositeHdrPq);
     }
 }

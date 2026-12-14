@@ -130,6 +130,46 @@ pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMA
     }
 }
 
+/// Maps `FfxApiResourceState` bits to legacy D3D12 resource state bits.
+pub(crate) fn legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (STATE_UNORDERED_ACCESS, 0x8),
+        (STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),  // pixel read
+        (1 << 4, 0x800), // copy source
+        (1 << 5, 0x400), // copy destination
+        (1 << 6, 0x200), // indirect argument
+        (1 << 8, 0x4),   // render target
+        (1 << 9, 0x10),  // depth attachment
+        (1 << 0, 0),     // common
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
+
+/// Maps common non-typeless `FfxApiSurfaceFormat` values back to concrete `DXGI_FORMAT`s.
+pub(crate) fn dxgi_from_surface_format(ffx_format: u32) -> Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    Some(match ffx_format {
+        3 => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        4 => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        6 => DXGI_FORMAT_R32G32_FLOAT,
+        10 => DXGI_FORMAT_R8G8B8A8_UNORM,
+        12 => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        14 => DXGI_FORMAT_B8G8R8A8_UNORM,
+        15 => DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        16 => DXGI_FORMAT_R11G11B10_FLOAT,
+        17 => DXGI_FORMAT_R10G10B10A2_UNORM,
+        18 => DXGI_FORMAT_R16G16_FLOAT,
+        21 => DXGI_FORMAT_R16_FLOAT,
+        23 => DXGI_FORMAT_R16_UNORM,
+        25 => DXGI_FORMAT_R8_UNORM,
+        26 => DXGI_FORMAT_R8G8_UNORM,
+        28 => DXGI_FORMAT_R32_FLOAT,
+        39 => DXGI_FORMAT_R8_SNORM,
+        _ => return None,
+    })
+}
+
 /// `ffxApiGetResourceDX12`: a texture of the host device in `state`, as a
 /// description names it.
 pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Resource {

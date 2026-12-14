@@ -436,6 +436,26 @@ pub fn start() {
     if bound.is_some() || RELAY_L3_MASK.load(Relaxed) != 0 {
         larp_gpu::on_frame_thread(frame_thread);
     }
+    if bound.is_some() || RELAY_L3_MASK.load(Relaxed) != 0 || mmcss_enabled() {
+        larp_gpu::on_latency_critical_thread(latency_critical_thread);
+    }
+    if let Some(plan) = topology_plan() {
+        let physical_cores = classed_cores().map_or(0, |c| c.len());
+        let logical_threads = plan
+            .domains
+            .iter()
+            .fold(0u64, |acc, &m| acc | m)
+            .count_ones() as usize;
+        let logical_threads = logical_threads.max(
+            std::thread::available_parallelism().map_or(8, |n| n.get()),
+        );
+        larp_gpu::set_cpu_topology(larp_gpu::CpuTopology {
+            physical_cores: if physical_cores > 0 { physical_cores } else { (logical_threads / 2).max(1) },
+            logical_threads,
+            l3_domains: plan.domains.len().max(1),
+            ecores: plan.background_ecores.count_ones() as usize,
+        });
+    }
     if background_ecores_mask().is_some() || BG_L3_MASK.load(Relaxed) != 0 || bg_priority_enabled() {
         larp_gpu::on_background_thread(configure_background_worker);
     }
@@ -823,10 +843,9 @@ fn register_mmcss_games_thread() {
     });
 }
 
-/// Places a latency-critical layer frame/relay thread (`larp_gpu::on_frame_thread`):
-/// applies hard binding when configured, on multi-CCX CPUs sets a soft
-/// `SetThreadIdealProcessorEx` preference on the primary L3 domain, and
-/// registers the thread with Windows MMCSS (`"Games"`) for low-jitter pacing.
+/// Places a layer frame worker thread (`larp_gpu::on_frame_thread`): applies
+/// hard binding when configured and, on multi-CCX CPUs, sets a soft
+/// `SetThreadIdealProcessorEx` preference on the primary L3 domain.
 fn frame_thread() {
     let thread = current_thread();
     bind(thread, Side::Layer);
@@ -834,6 +853,13 @@ fn frame_thread() {
     if relay_l3 != 0 {
         let _ = set_ideal_processor_hint(thread, relay_l3, &RELAY_IDEAL_NEXT);
     }
+}
+
+/// Places a latency-critical GPU relay/lander/submit-ahead thread: applies
+/// L3/affinity placement via [`frame_thread`] AND registers Windows MMCSS
+/// (`"Games"` task profile) on both single-L3 and multi-CCX CPUs.
+fn latency_critical_thread() {
+    frame_thread();
     register_mmcss_games_thread();
 }
 

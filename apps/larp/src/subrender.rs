@@ -740,27 +740,33 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// The recording threads to run: honours explicit `DAIRI_SUBRENDER_WORKERS`
+/// (`LARP_SUBRENDER_WORKERS` fallback) `5..=8`, or uses `larp_gpu::thread_budget()`
+/// when set to `"auto"`, `"0"`, or unset.
 fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+    let budget = larp_gpu::thread_budget().recording_threads.clamp(BUILT, most);
+    let Ok(text) = larp_gpu::env_var("SUBRENDER_WORKERS") else {
+        return (budget > BUILT).then_some(budget);
     };
-    match text.trim().parse::<usize>() {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") || trimmed == "0" {
+        return (budget > BUILT).then_some(budget);
+    }
+    match trimmed.parse::<usize>() {
         Ok(n) if n <= BUILT => {
             if n < BUILT {
-                tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");
+                tracing::warn!("recording threads: DAIRI_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");
             }
             None
         }
         Ok(n) if n > most => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} exceeds max {most}; clamping to {most}");
+            tracing::warn!("recording threads: DAIRI_SUBRENDER_WORKERS={text} exceeds max {most}; clamping to {most}");
             (most > BUILT).then_some(most)
         }
         Ok(n) => Some(n),
         Err(_) => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {most}");
-            (most > BUILT).then_some(most)
+            tracing::warn!("recording threads: DAIRI_SUBRENDER_WORKERS={text} is invalid ({BUILT} to {most} or auto); using {budget}");
+            (budget > BUILT).then_some(budget)
         }
     }
 }

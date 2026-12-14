@@ -42,35 +42,38 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
+/// Adaptive low watermark and max queue age so an oversubscribed CPU never
+/// piles 16+ submissions 60 ms behind the present thread.
+const SOFT_DEPTH: usize = 4;
+const BACKPRESSURE_LAG: Duration = Duration::from_millis(8);
 
-/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
-fn opted_value(v: &str) -> bool {
-    let v = v.trim();
-    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-}
-
-/// Resolves whether submit-ahead is enabled from explicit `DAIRI_SUBMIT_AHEAD`
-/// (taking precedence when present) or legacy `LARP_SUBMIT_AHEAD`.
-fn enabled_from(dairi: Option<&str>, larp: Option<&str>) -> bool {
-    if let Some(v) = dairi {
-        return opted_value(v);
+/// Resolves `DAIRI_SUBMIT_AHEAD` / `LARP_SUBMIT_AHEAD`:
+/// explicit `"1"|"on"|"true"` -> `true`, explicit `"0"|"off"|"false"` -> `false`,
+/// `"auto"` or unset -> `auto_default` (`>= 12` physical cores or `>= 20` logical threads).
+fn enabled_from(dairi: Option<&str>, larp: Option<&str>, auto_default: bool) -> bool {
+    let val = dairi.or(larp).map(str::trim);
+    match val {
+        None | Some("") => auto_default,
+        Some(v) if v.eq_ignore_ascii_case("auto") => auto_default,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        Some(_) => false,
     }
-    larp.is_some_and(opted_value)
 }
 
-/// Whether `DAIRI_SUBMIT_AHEAD=1` (or legacy `LARP_SUBMIT_AHEAD=1`) is active (opt-in, default off).
+/// Whether submit-ahead is active (`DAIRI_SUBMIT_AHEAD=auto|1|0`, fallback `LARP_SUBMIT_AHEAD`).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let dairi = std::env::var("DAIRI_SUBMIT_AHEAD").ok();
         let larp = std::env::var("LARP_SUBMIT_AHEAD").ok();
-        if !enabled_from(dairi.as_deref(), larp.as_deref()) {
+        let auto_default = crate::thread_budget().submit_ahead_auto;
+        if !enabled_from(dairi.as_deref(), larp.as_deref(), auto_default) {
             return false;
         }
         if !crate::host::late() {
@@ -80,8 +83,8 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
-            "submit ahead (DAIRI_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
-             ExecuteCommandLists returns once host lists are detached"
+            auto_default,
+            "submit ahead (DAIRI_SUBMIT_AHEAD): title queue calls run in FIFO order on larp-submit-ahead"
         );
         true
     })
@@ -110,6 +113,17 @@ static RAN: Condvar = Condvar::new();
 /// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
 static PUSHED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
+static WORKER_SLEEPING: AtomicBool = AtomicBool::new(false);
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+fn should_apply_backpressure(line: &Line) -> bool {
+    line.queue.len() >= MOST_QUEUED
+        || line.queue.len() >= SOFT_DEPTH
+        || line
+            .queue
+            .front()
+            .is_some_and(|(_, at)| at.elapsed() >= BACKPRESSURE_LAG)
+}
 
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
@@ -173,18 +187,21 @@ fn started() -> bool {
     })
 }
 
-/// Enqueues `work` in FIFO order behind previously queued calls.
+/// Enqueues `work` in FIFO order behind previously queued calls, applying adaptive
+/// backpressure if the queue exceeds [`SOFT_DEPTH`] or [`BACKPRESSURE_LAG`].
 fn push(work: Work) {
     if !started() {
         run(work);
         return;
     }
     let mut line = lock();
-    if line.queue.len() >= MOST_QUEUED {
+    if should_apply_backpressure(&line) {
         let began = Instant::now();
-        while line.queue.len() >= MOST_QUEUED {
+        WAITERS.fetch_add(1, AcqRel);
+        while should_apply_backpressure(&line) {
             line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
+        WAITERS.fetch_sub(1, AcqRel);
         add(FULL, 1);
         add(FULL_US, began.elapsed().as_micros() as u64);
     }
@@ -192,8 +209,11 @@ fn push(work: Work) {
     line.pushed += 1;
     PUSHED.store(line.pushed, SeqCst);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
+    let wake_worker = WORKER_SLEEPING.load(Acquire);
     drop(line);
-    GIVEN.notify_one();
+    if wake_worker {
+        GIVEN.notify_one();
+    }
 }
 
 /// Enqueues a detached title submission (taken starting at `began`).
@@ -226,9 +246,11 @@ fn wait_all(why: Drain) {
     if line.done >= target {
         return;
     }
+    WAITERS.fetch_add(1, AcqRel);
     while line.done < target {
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }
+    WAITERS.fetch_sub(1, AcqRel);
     drop(line);
     add(DRAINS + 2 * why as usize, 1);
     add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
@@ -244,18 +266,21 @@ fn run(work: Work) {
 /// Worker loop for `larp-submit-ahead`: executes queued calls in strict FIFO order.
 fn worker() {
     WORKER.set(true);
-    crate::host::frame_thread();
-    // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
+    crate::host::latency_critical_thread();
+    crate::host::disable_thread_power_throttling();
+    // Run ABOVE_NORMAL so queued GPU work beats bulk compilers/decomp without starving audio.
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
         use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
     loop {
         let (work, at) = {
             let mut line = lock();
             while line.queue.is_empty() {
+                WORKER_SLEEPING.store(true, Release);
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
+                WORKER_SLEEPING.store(false, Release);
             }
             let Some((work, at)) = line.queue.pop_front() else { continue };
             (work, at)
@@ -274,12 +299,15 @@ fn worker() {
             std::process::abort();
         }
         add(RUN_US, began.elapsed().as_micros() as u64);
-        {
+        let wake_waiters = {
             let mut line = lock();
             line.done += 1;
             DONE.store(line.done, SeqCst);
+            WAITERS.load(Acquire) > 0
+        };
+        if wake_waiters {
+            RAN.notify_all();
         }
-        RAN.notify_all();
     }
 }
 
@@ -325,26 +353,42 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{
+        BACKPRESSURE_LAG, Drain, Line, SOFT_DEPTH, Work, enabled_from, push,
+        should_apply_backpressure, wait_all,
+    };
+    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn opt_in_parsing_accepts_expected_values() {
-        assert!(opted_value("1"));
-        assert!(opted_value(" 1 "));
-        assert!(opted_value("on"));
-        assert!(opted_value("ON"));
-        assert!(opted_value("true"));
-        assert!(!opted_value("0"));
-        assert!(!opted_value("off"));
-        assert!(!opted_value("false"));
-        assert!(!opted_value(""));
-        assert!(!opted_value("2"));
-        assert!(super::enabled_from(Some("1"), None));
-        assert!(super::enabled_from(None, Some("1")));
-        assert!(!super::enabled_from(Some("0"), Some("1")));
-        assert!(super::enabled_from(Some("on"), Some("0")));
-        assert!(!super::enabled_from(None, None));
+    fn opt_in_parsing_accepts_expected_values_and_auto_budget() {
+        assert!(enabled_from(Some("1"), None, false));
+        assert!(enabled_from(None, Some("1"), false));
+        assert!(!enabled_from(Some("0"), Some("1"), true));
+        assert!(enabled_from(Some("on"), Some("0"), false));
+        assert!(enabled_from(Some("true"), None, false));
+        assert!(!enabled_from(Some("off"), None, true));
+        assert!(!enabled_from(Some("auto"), None, false));
+        assert!(enabled_from(Some("auto"), None, true));
+        assert!(!enabled_from(None, None, false));
+        assert!(enabled_from(None, None, true));
+    }
+
+    #[test]
+    fn adaptive_backpressure_triggers_at_soft_depth_or_8ms_lag() {
+        let now = Instant::now();
+        let mut line = Line { queue: VecDeque::new(), pushed: 0, done: 0 };
+        for _ in 0..(SOFT_DEPTH - 1) {
+            line.queue.push_back((Work::Call(Box::new(|| {})), now));
+        }
+        assert!(!should_apply_backpressure(&line));
+        line.queue.push_back((Work::Call(Box::new(|| {})), now));
+        assert!(should_apply_backpressure(&line));
+
+        line.queue.clear();
+        line.queue.push_back((Work::Call(Box::new(|| {})), now - BACKPRESSURE_LAG - Duration::from_millis(1)));
+        assert!(should_apply_backpressure(&line));
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.

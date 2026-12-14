@@ -64,7 +64,7 @@
 //! bits 0-2, one more when the class key is 0x10000000 or above); a count of
 //! `k` levels starts at entry `E - k`. Branch labels are the title's addresses.
 
-use std::collections::{HashMap, HashSet};
+use larp_core::{FastMap as HashMap, FastSet as HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
@@ -497,10 +497,10 @@ fn unreached(address: u64, what: &str) -> ! {
 }
 
 /// The size each small whole handle was counted at.
-static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(Default::default);
 
 /// The handles handed out for the title's CPU reader.
-static CPU_READ: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static CPU_READ: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
 
 /// The title's test at a release: a rounded size that is not a multiple
 /// of 64 KiB is a small range (`(u16)size != 0`).
@@ -2390,7 +2390,7 @@ extern "system" fn rows_from_memory(object: u64) {
 }
 
 /// Warn once per handle until [`release`], but retry on each object.
-static ROWS_MISSING: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static ROWS_MISSING: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
 
 fn rows_memory(handle: u64, len: usize) -> Option<std::sync::Arc<[u8]>> {
     match layer::memory_start(handle, len) {

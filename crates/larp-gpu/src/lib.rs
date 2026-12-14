@@ -143,10 +143,76 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, ask_display_mode, display_mode_status, on_background_thread, on_every_report,
-    on_failure, on_frame_thread, private_commit, set_frame_threads, set_offline_probe,
+    FastHash, FastMap, FastSet, alt_enter, ask_display_mode, display_mode_status,
+    on_background_thread, on_every_report, on_failure, on_frame_thread,
+    on_latency_critical_thread, private_commit, set_frame_threads, set_offline_probe,
     trim_working_set, on_report, on_window_input, window_input,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuTopology {
+    pub physical_cores: usize,
+    pub logical_threads: usize,
+    pub l3_domains: usize,
+    pub ecores: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadBudget {
+    pub recording_threads: usize,
+    pub translate_workers: usize,
+    pub submit_ahead_auto: bool,
+}
+
+static CPU_TOPOLOGY: std::sync::OnceLock<CpuTopology> = std::sync::OnceLock::new();
+
+/// Publishes the host CPU core/L3 topology discovered during HLE placement so
+/// render recording threads, list translators, and `submitahead` coordinate cleanly.
+pub fn set_cpu_topology(topo: CpuTopology) {
+    let _ = CPU_TOPOLOGY.set(topo);
+}
+
+pub fn cpu_topology() -> CpuTopology {
+    *CPU_TOPOLOGY.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        CpuTopology {
+            physical_cores: (logical / 2).max(1),
+            logical_threads: logical,
+            l3_domains: 1,
+            ecores: 0,
+        }
+    })
+}
+
+/// Computes a coordinated non-oversubscribing thread budget across any 4C–32T host.
+pub fn thread_budget_for(topo: CpuTopology) -> ThreadBudget {
+    let logical = topo.logical_threads.max(1);
+    let recording_threads = match logical {
+        0..=8 => 5,
+        9..=12 => 6,
+        13..=16 => 7,
+        _ => 8,
+    };
+    let translate_workers = match logical {
+        0..=4 => 2,
+        5..=8 => 3,
+        9..=12 => 4,
+        13..=16 => 7,
+        17..=20 => 8,
+        21..=24 => 10,
+        _ => 12,
+    };
+    let submit_ahead_auto = topo.physical_cores >= 12 || logical >= 20;
+    ThreadBudget {
+        recording_threads,
+        translate_workers,
+        submit_ahead_auto,
+    }
+}
+
+pub fn thread_budget() -> ThreadBudget {
+    thread_budget_for(cpu_topology())
+}
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
@@ -216,6 +282,7 @@ pub use watch::{
 };
 
 /// Reads a `DAIRI_*` environment variable with silent fallback to the legacy `LARP_*` name.
+/// Accepts either `"DAIRI_FOO"`, `"LARP_FOO"`, or bare suffix `"FOO"`.
 pub fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
     if let Some(suffix) = name.strip_prefix("LARP_") {
         let dairi = format!("DAIRI_{suffix}");
@@ -224,11 +291,16 @@ pub fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
         let legacy = format!("LARP_{suffix}");
         std::env::var_os(name).or_else(|| std::env::var_os(&legacy))
     } else {
-        std::env::var_os(name)
+        let dairi = format!("DAIRI_{name}");
+        let legacy = format!("LARP_{name}");
+        std::env::var_os(&dairi)
+            .or_else(|| std::env::var_os(&legacy))
+            .or_else(|| std::env::var_os(name))
     }
 }
 
 /// Reads a UTF-8 `DAIRI_*` environment variable with silent fallback to the legacy `LARP_*` name.
+/// Accepts either `"DAIRI_FOO"`, `"LARP_FOO"`, or bare suffix `"FOO"`.
 pub fn env_var(name: &str) -> Result<String, std::env::VarError> {
     if let Some(suffix) = name.strip_prefix("LARP_") {
         let dairi = format!("DAIRI_{suffix}");
@@ -237,7 +309,11 @@ pub fn env_var(name: &str) -> Result<String, std::env::VarError> {
         let legacy = format!("LARP_{suffix}");
         std::env::var(name).or_else(|_| std::env::var(&legacy))
     } else {
-        std::env::var(name)
+        let dairi = format!("DAIRI_{name}");
+        let legacy = format!("LARP_{name}");
+        std::env::var(&dairi)
+            .or_else(|_| std::env::var(&legacy))
+            .or_else(|_| std::env::var(name))
     }
 }
 
@@ -246,4 +322,60 @@ fn enabled_by_default(name: &str) -> bool {
         let value = value.trim();
         value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false")
     })
+}
+
+#[cfg(test)]
+mod env_var_tests {
+    use super::*;
+
+    #[test]
+    fn env_var_resolves_prefixed_and_unprefixed_suffixes_with_dairi_precedence() {
+        let suffix = "UNIT_TEST_DAIRI_ENV_KEY_01";
+        let dairi_k = format!("DAIRI_{suffix}");
+        let larp_k = format!("LARP_{suffix}");
+        // SAFETY: isolated unique env var names only used in this test.
+        unsafe {
+            std::env::remove_var(&dairi_k);
+            std::env::remove_var(&larp_k);
+            std::env::remove_var(suffix);
+
+            std::env::set_var(&larp_k, "from_larp");
+            assert_eq!(env_var(suffix).as_deref(), Ok("from_larp"));
+            assert_eq!(env_var(&larp_k).as_deref(), Ok("from_larp"));
+            assert_eq!(env_var(&dairi_k).as_deref(), Ok("from_larp"));
+
+            std::env::set_var(&dairi_k, "from_dairi");
+            assert_eq!(env_var(suffix).as_deref(), Ok("from_dairi"));
+            assert_eq!(env_var(&larp_k).as_deref(), Ok("from_dairi"));
+            assert_eq!(env_var(&dairi_k).as_deref(), Ok("from_dairi"));
+            assert_eq!(env_var_os(suffix).as_deref(), Some(std::ffi::OsStr::new("from_dairi")));
+
+            std::env::remove_var(&dairi_k);
+            std::env::remove_var(&larp_k);
+        }
+    }
+
+    #[test]
+    fn thread_budget_coordinates_threads_without_oversubscribing_4c_to_32t() {
+        let low = thread_budget_for(CpuTopology { physical_cores: 4, logical_threads: 8, l3_domains: 1, ecores: 0 });
+        assert_eq!((low.recording_threads, low.translate_workers, low.submit_ahead_auto), (5, 3, false));
+        assert!(low.recording_threads + low.translate_workers <= 8);
+
+        let mid = thread_budget_for(CpuTopology { physical_cores: 6, logical_threads: 12, l3_domains: 1, ecores: 0 });
+        assert_eq!((mid.recording_threads, mid.translate_workers, mid.submit_ahead_auto), (6, 4, false));
+        assert!(mid.recording_threads + mid.translate_workers <= 10);
+
+        let zen2_8c = thread_budget_for(CpuTopology { physical_cores: 8, logical_threads: 16, l3_domains: 2, ecores: 0 });
+        assert_eq!((zen2_8c.recording_threads, zen2_8c.translate_workers, zen2_8c.submit_ahead_auto), (7, 7, false));
+        assert!(zen2_8c.recording_threads + zen2_8c.translate_workers <= 14);
+
+        let high_12c = thread_budget_for(CpuTopology { physical_cores: 12, logical_threads: 24, l3_domains: 2, ecores: 0 });
+        assert_eq!((high_12c.recording_threads, high_12c.translate_workers, high_12c.submit_ahead_auto), (8, 10, true));
+
+        let desktop_16c = thread_budget_for(CpuTopology { physical_cores: 16, logical_threads: 32, l3_domains: 2, ecores: 0 });
+        assert_eq!((desktop_16c.recording_threads, desktop_16c.translate_workers, desktop_16c.submit_ahead_auto), (8, 12, true));
+
+        let hybrid = thread_budget_for(CpuTopology { physical_cores: 16, logical_threads: 24, l3_domains: 1, ecores: 16 });
+        assert_eq!((hybrid.recording_threads, hybrid.translate_workers, hybrid.submit_ahead_auto), (8, 10, true));
+    }
 }

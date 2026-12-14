@@ -90,7 +90,14 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 
 fn wait_for_room(s: &Stream) {
     let mut spins = 0u32;
+    let mut watchdog = None::<crate::watchdog::StallScope>;
+    let since = std::time::Instant::now();
     while s.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
+        if since.elapsed() >= crate::watchdog::STALL_THRESHOLD {
+            watchdog
+                .get_or_insert_with(|| crate::watchdog::StallScope::new("Audio/DSP"))
+                .note_stall("wait_for_room", since.elapsed());
+        }
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
@@ -114,11 +121,13 @@ fn threads() -> usize {
 }
 
 pub(crate) fn wait_until_none(count: &AtomicU32, what: &str) {
+    let mut watchdog = crate::watchdog::StallScope::new("Audio/DSP");
     let since = std::time::Instant::now();
     let mut said = false;
     while count.load(Ordering::Acquire) != 0 {
-        if !said && since.elapsed() > std::time::Duration::from_secs(5) {
+        if !said && since.elapsed() >= crate::watchdog::STALL_THRESHOLD {
             said = true;
+            watchdog.note_stall(what, since.elapsed());
             tracing::error!(what, left = count.load(Ordering::Relaxed), "audio: still waiting after 5 s for worker threads to drain");
         }
         std::thread::sleep(std::time::Duration::from_millis(1));

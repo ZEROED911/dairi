@@ -18,7 +18,49 @@
 //! second a worker makes and draws the panel from the recorded times, the
 //! frame line's figures ([`second`]), and the system's memory queries.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+/// Live status of the HLE mission-hang watchdog shown on the F9 HUD.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HleWatchdogStatus {
+    Off = 0,
+    Armed = 1,
+    Rescuing = 2,
+}
+
+static HLE_WATCHDOG_STATE: AtomicU8 = AtomicU8::new(HleWatchdogStatus::Off as u8);
+static HLE_WATCHDOG_RESCUES: AtomicU32 = AtomicU32::new(0);
+static UNSTICK_30FPS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static UNSTICK_30FPS_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Publishes live HLE mission-hang watchdog state into the lock-free F9 HUD slots.
+pub fn set_hle_watchdog(status: HleWatchdogStatus, rescues: u32) {
+    HLE_WATCHDOG_STATE.store(status as u8, Ordering::Release);
+    HLE_WATCHDOG_RESCUES.store(rescues, Ordering::Relaxed);
+}
+
+pub(crate) fn hle_watchdog_snapshot() -> (HleWatchdogStatus, u32) {
+    let status = match HLE_WATCHDOG_STATE.load(Ordering::Acquire) {
+        1 => HleWatchdogStatus::Armed,
+        2 => HleWatchdogStatus::Rescuing,
+        _ => HleWatchdogStatus::Off,
+    };
+    (status, HLE_WATCHDOG_RESCUES.load(Ordering::Relaxed))
+}
+
+/// Publishes live 30 FPS Mission Unstick active state and activation count to F9 HUD.
+pub fn set_unstick_30fps(active: bool, count: u32) {
+    UNSTICK_30FPS_ACTIVE.store(active, Ordering::Release);
+    UNSTICK_30FPS_COUNT.store(count, Ordering::Relaxed);
+}
+
+pub(crate) fn unstick_30fps_snapshot() -> (bool, u32) {
+    (
+        UNSTICK_30FPS_ACTIVE.load(Ordering::Acquire),
+        UNSTICK_30FPS_COUNT.load(Ordering::Relaxed),
+    )
+}
 
 /// The panel's size: off, simple (FPS, frame time, 1% low), or full.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -746,12 +788,14 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
+            let unstick = super::unstick_30fps_snapshot();
+            let (title_badge, title_badge_tone) = title_hud_badge(unstick.0);
             let mut rows = vec![
                 Row {
                     band: Band::Title,
                     spans: vec![
                         span(0, "DAIRI", Tone::Heading),
-                        right("F9 HUD", Tone::Dim),
+                        right(title_badge, title_badge_tone),
                     ],
                 },
                 Row { band: Band::Head, spans: head },
@@ -794,6 +838,12 @@ mod sampler {
                 for label in ["1% low", "0.1% low", "longest"] {
                     rows.push(line(label, "-", Tone::Dim));
                 }
+            }
+            for (label, value, tone) in diagnostic_status_rows(
+                self.minute.iter().copied(),
+                super::hle_watchdog_snapshot(),
+            ) {
+                rows.push(line(label, value, tone));
             }
             // The card's last second, from the frame line, plus CPU prep vs GPU wait bottleneck.
             let [busy, copied, cpu_prep, gpu_wait] = [&BUSY, &COPIED, &CPU_PREP_MS, &GPU_WAIT_MS]
@@ -853,11 +903,45 @@ mod sampler {
     }
 
     const CRIMSON_RGB: [u8; 3] = [0xe1, 0x1d, 0x48];
+    const AMBER_RGB: [u8; 3] = [0xfb, 0xbf, 0x24];
     const GUIDE_60_RGB: [u8; 3] = [0x33, 0x73, 0x4c];
     const GUIDE_30_RGB: [u8; 3] = [0x82, 0x62, 0x20];
     const SPARKLINE_MIN_TOP_MS: f32 = 40.0;
     const TARGET_60_MS: f32 = 1000.0 / 60.0;
     const TARGET_30_MS: f32 = 1000.0 / 30.0;
+
+    fn title_hud_badge(unstick_active: bool) -> (&'static str, Tone) {
+        if unstick_active {
+            ("30FPS UNSTICK", Tone::Rgb(CRIMSON_RGB))
+        } else {
+            ("F9 HUD", Tone::Dim)
+        }
+    }
+
+    fn diagnostic_status_rows(
+        minute_ms: impl IntoIterator<Item = f32>,
+        watchdog: (super::HleWatchdogStatus, u32),
+    ) -> [(&'static str, String, Tone); 2] {
+        let stutters_50ms = minute_ms.into_iter().filter(|&ms| ms > 50.0).count();
+        let stutter_tone = if stutters_50ms == 0 {
+            Tone::Rgb(super::super::ok_rgb())
+        } else if stutters_50ms <= 3 {
+            Tone::Rgb(AMBER_RGB)
+        } else {
+            Tone::Fixed
+        };
+        let (wd_val, wd_tone) = match watchdog {
+            (super::HleWatchdogStatus::Off, 0) => ("OK".to_owned(), Tone::Rgb(super::super::ok_rgb())),
+            (super::HleWatchdogStatus::Off, n) => (format!("OK ({n})"), Tone::Rgb(super::super::ok_rgb())),
+            (super::HleWatchdogStatus::Armed, 0) => ("ARMED".to_owned(), Tone::Rgb(super::super::ok_rgb())),
+            (super::HleWatchdogStatus::Armed, n) => (format!("WARN ({n})"), Tone::Rgb(AMBER_RGB)),
+            (super::HleWatchdogStatus::Rescuing, n) => (format!("STALL ({n})"), Tone::Fixed),
+        };
+        [
+            ("Stutters (>50ms)", format!("{stutters_50ms}/min"), stutter_tone),
+            ("HLE Watchdog", wd_val, wd_tone),
+        ]
+    }
 
     fn build_frametime_sparkline(times: &[f32]) -> (Vec<(u8, Tone)>, Vec<(u8, [u8; 3])>, f32) {
         let slice = if times.len() > GRAPH { &times[times.len() - GRAPH..] } else { times };
@@ -1025,6 +1109,28 @@ mod sampler {
                 assert!(rows[1].1.ends_with(expected_tag), "expected {expected_tag} in {}", rows[1].1);
                 for (label, value, _) in rows {
                     assert!(label.len() + 1 + value.len() <= COLUMNS as usize, "row too wide: {label} {value}");
+                }
+            }
+        }
+
+        #[test]
+        fn diagnostic_status_rows_and_unstick_badge_fit_hud_columns() {
+            assert_eq!(title_hud_badge(false).0, "F9 HUD");
+            assert_eq!(title_hud_badge(true).0, "30FPS UNSTICK");
+
+            for wd in [
+                (super::super::HleWatchdogStatus::Off, 0),
+                (super::super::HleWatchdogStatus::Armed, 0),
+                (super::super::HleWatchdogStatus::Armed, 2),
+                (super::super::HleWatchdogStatus::Rescuing, 14),
+            ] {
+                let rows = diagnostic_status_rows([16.0, 52.0, 12.0, 80.5], wd);
+                assert_eq!(rows[0].1, "2/min");
+                for (label, value, _) in rows {
+                    assert!(
+                        label.len() + 1 + value.len() <= COLUMNS as usize,
+                        "row too wide: '{label}' + '{value}' > {COLUMNS}"
+                    );
                 }
             }
         }

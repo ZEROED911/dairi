@@ -63,6 +63,8 @@ enum QuickProfile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuickRow {
     Profile(QuickProfile),
+    MissionUnstickBurst,
+    MissionUnstickToggle,
     EmergencyVramPurge,
     ToggleBenchmark,
 }
@@ -71,6 +73,8 @@ const QUICK_ROWS: &[QuickRow] = &[
     QuickRow::Profile(QuickProfile::Competitive),
     QuickRow::Profile(QuickProfile::Balanced),
     QuickRow::Profile(QuickProfile::Ultra),
+    QuickRow::MissionUnstickBurst,
+    QuickRow::MissionUnstickToggle,
     QuickRow::EmergencyVramPurge,
     QuickRow::ToggleBenchmark,
 ];
@@ -675,6 +679,21 @@ fn act_on_quick(s: &mut State, act: u32) {
                     quick_profile_name(profile)
                 ));
             }
+            QuickRow::MissionUnstickBurst => {
+                larp_gpu::frame::trigger_mission_unstick_burst(10);
+                s.menu.note = Some(
+                    "Mission Unstick: clamped to 30 FPS script ticks for 10s without restarting.".to_owned(),
+                );
+            }
+            QuickRow::MissionUnstickToggle => {
+                let on = larp_gpu::frame::toggle_mission_unstick();
+                s.menu.note = Some(if on {
+                    "Mission Unstick: 30 FPS script-tick lock ON (Ctrl+Shift+F10 to restore)."
+                } else {
+                    "Mission Unstick: 30 FPS lock OFF (restored prior FPS setting)."
+                }
+                .to_owned());
+            }
             QuickRow::EmergencyVramPurge => {
                 larp_gpu::cardmem::request_emergency_purge();
                 s.menu.note = Some(
@@ -1025,35 +1044,63 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
-fn quick_row_view(r: QuickRow) -> (&'static str, &'static str, &'static str, &'static str) {
+fn quick_row_view(r: QuickRow) -> (&'static str, String, &'static str, &'static str) {
     match r {
         QuickRow::Profile(QuickProfile::Competitive) => (
             "Profile: Competitive",
-            "Max FPS",
+            "Max FPS".to_owned(),
             "now",
             "Performance upscaling, 70% draw scale, 50% crowd/traffic, Reflex Boost, -1 tex mip.",
         ),
         QuickRow::Profile(QuickProfile::Balanced) => (
             "Profile: Balanced",
-            "Recommended",
+            "Recommended".to_owned(),
             "now",
             "Quality upscaling, 100% draw scale, 100% crowd/traffic, Reflex On, full textures.",
         ),
         QuickRow::Profile(QuickProfile::Ultra) => (
             "Profile: Ultra",
-            "Max Fidelity",
+            "Max Fidelity".to_owned(),
             "now",
             "Ultra Quality upscaling, 125% draw scale, 125% crowd/traffic, Reflex On, full textures.",
         ),
+        QuickRow::MissionUnstickBurst => {
+            let (active, rem) = larp_gpu::frame::mission_unstick_snapshot();
+            let value = if active && rem > 0 {
+                format!("BURST ({rem}s)")
+            } else {
+                "10s @ 30 FPS".to_owned()
+            };
+            (
+                "Mission Unstick (10s Burst)",
+                value,
+                "now",
+                "Temporarily clamps frame timing to console 30 FPS for 10s so stuck mission triggers/NPCs advance.",
+            )
+        }
+        QuickRow::MissionUnstickToggle => {
+            let (active, rem) = larp_gpu::frame::mission_unstick_snapshot();
+            let value = match (active, rem) {
+                (true, 0) => "ON (30 FPS)".to_owned(),
+                (true, s) => format!("BURST ({s}s)"),
+                (false, _) => "OFF".to_owned(),
+            };
+            (
+                "Mission Unstick (30 FPS)",
+                value,
+                "Ctrl+Shift+F10",
+                "Live 30 FPS script-tick mode toggle for softlocked console mission scripts or cutscenes.",
+            )
+        }
         QuickRow::EmergencyVramPurge => (
             "Emergency VRAM Purge",
-            "Ctrl+Shift+F9",
+            "Ctrl+Shift+F9".to_owned(),
             "next frame",
             "Reclaims kept mip caches, idle VRAM heaps, GPU scratch chunks, and idle shadows safely.",
         ),
         QuickRow::ToggleBenchmark => (
             "30-Second Benchmark",
-            "F11",
+            "F11".to_owned(),
             "now",
             "Starts or stops a 30s live benchmark saving Avg/1%/0.1% Low FPS & prep telemetry JSON.",
         ),
@@ -1105,12 +1152,12 @@ fn show_quick(s: &State) {
         .note
         .clone()
         .or_else(larp_gpu::cardmem::last_purge_summary)
-        .unwrap_or_else(|| "Hotkeys: F9 HUD   Ctrl+Shift+F9 VRAM Purge   F10 Settings   F11 Bench".to_owned());
+        .unwrap_or_else(|| "Hotkeys: F9 HUD  Ctrl+Shift+F9 VRAM Purge  Ctrl+Shift+F10 30FPS Unstick  F11 Bench".to_owned());
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     rows.push(row(
         Band::Plain,
-        vec![span(1, "Up/Down  Left/Right page  Enter apply  Esc close  Ctrl+Shift+F9 purge", Tone::Dim)],
+        vec![span(1, "Up/Down  Left/Right page  Enter apply  Esc close  Ctrl+Shift+F10 30FPS", Tone::Dim)],
     ));
     overlay::show(Panel { columns: COLUMNS, rows });
 }

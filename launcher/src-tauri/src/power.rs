@@ -26,10 +26,14 @@ pub struct ModConflict {
     pub severity: String,
     pub title: String,
     pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub culprit_file: Option<String>,
 }
 
+const ROOT_PROXY_DLLS: &[&str] = &["dxgi.dll", "dinput8.dll", "version.dll", "xinput1_3.dll", "winmm.dll"];
+
 /// Detects pre-launch mod conflicts:
-/// 1. An external `dxgi.dll` proxy sitting beside `dairi.exe` (especially alongside active `mods\`).
+/// 1. External proxy DLLs (`dxgi.dll`, `dinput8.dll`, `version.dll`, `xinput1_3.dll`, `winmm.dll`) beside `dairi.exe`.
 /// 2. Multiple trainer `.dll`/`.asi` modules enabled simultaneously inside `mods\`.
 pub fn detect_mod_conflicts(runtime_root: &Path, enabled_mod_names: &[String]) -> Vec<ModConflict> {
     const TRAINER_MARKERS: &[&str] = &[
@@ -41,22 +45,39 @@ pub fn detect_mod_conflicts(runtime_root: &Path, enabled_mod_names: &[String]) -
         "scripthook",
     ];
     let mut conflicts = Vec::new();
-    let dxgi_proxy = runtime_root.join("dxgi.dll");
-    if dxgi_proxy.is_file() {
-        let detail = if enabled_mod_names.is_empty() {
-            "Found an external dxgi.dll beside dairi.exe. Proxy dxgi.dll injectors frequently collide with D3D12/Streamline (0xC0000005). Rename it to version.dll or remove it if crashes occur.".to_owned()
+    for &proxy in ROOT_PROXY_DLLS {
+        let proxy_path = runtime_root.join(proxy);
+        if !proxy_path.is_file() {
+            continue;
+        }
+        if proxy == "dxgi.dll" {
+            let detail = if enabled_mod_names.is_empty() {
+                "Found an external dxgi.dll beside dairi.exe. Proxy dxgi.dll injectors frequently collide with D3D12/Streamline (0xC0000005). Rename it to version.dll or remove it if crashes occur.".to_owned()
+            } else {
+                format!(
+                    "Found an external dxgi.dll beside dairi.exe alongside {} active mod(s) in mods\\. Rename the proxy loader from dxgi.dll to version.dll or remove dxgi.dll to prevent 0xC0000005 crashes.",
+                    enabled_mod_names.len()
+                )
+            };
+            conflicts.push(ModConflict {
+                code: "dxgi-proxy".into(),
+                severity: "warn".into(),
+                title: "External dxgi.dll Proxy Detected".into(),
+                detail,
+                culprit_file: Some("dxgi.dll".into()),
+            });
         } else {
-            format!(
-                "Found an external dxgi.dll beside dairi.exe alongside {} active mod(s) in mods\\. Rename the proxy loader from dxgi.dll to version.dll or remove dxgi.dll to prevent 0xC0000005 crashes.",
-                enabled_mod_names.len()
-            )
-        };
-        conflicts.push(ModConflict {
-            code: "dxgi-proxy".into(),
-            severity: "warn".into(),
-            title: "External dxgi.dll Proxy Detected".into(),
-            detail,
-        });
+            let stem = proxy.trim_end_matches(".dll");
+            conflicts.push(ModConflict {
+                code: format!("proxy-{stem}"),
+                severity: "warn".into(),
+                title: format!("External {proxy} Proxy Detected"),
+                detail: format!(
+                    "Found {proxy} beside dairi.exe. If you encounter startup hangs, controller issues, or crashes, click Quarantine to rename {proxy} safely to {proxy}.disabled."
+                ),
+                culprit_file: Some(proxy.to_owned()),
+            });
+        }
     }
     let trainers: Vec<&str> = enabled_mod_names
         .iter()
@@ -75,9 +96,261 @@ pub fn detect_mod_conflicts(runtime_root: &Path, enabled_mod_names: &[String]) -
                 "Enabled trainers: {}. Running more than one trainer DLL/ASI at once can cause hotkey collisions or memory corruption — keep only one enabled.",
                 trainers.join(", ")
             ),
+            culprit_file: None,
         });
     }
     conflicts
+}
+
+/// Safely quarantines a root proxy DLL beside `dairi.exe` by renaming `<file>.dll` -> `<file>.dll.disabled`.
+pub fn quarantine_proxy_dll(runtime_root: &Path, file_name: &str) -> Result<String> {
+    ensure!(
+        !file_name.is_empty()
+            && !file_name.contains('/')
+            && !file_name.contains('\\')
+            && !file_name.contains(':')
+            && !file_name.contains(".."),
+        "Unsafe proxy DLL file name"
+    );
+    let lower = file_name.to_ascii_lowercase();
+    ensure!(
+        ROOT_PROXY_DLLS.contains(&lower.as_str()),
+        "Only external proxy DLLs beside dairi.exe can be quarantined here"
+    );
+    let src = runtime_root.join(file_name);
+    ensure!(src.is_file(), "Proxy DLL not found: {file_name}");
+    let disabled_name = format!("{file_name}.disabled");
+    let dst = runtime_root.join(&disabled_name);
+    ensure!(!dst.exists(), "Quarantined file already exists: {disabled_name}");
+    fs::rename(&src, &dst)
+        .with_context(|| format!("Quarantining {file_name} to {disabled_name}"))?;
+    Ok(disabled_name)
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTuneResult {
+    pub launch: LaunchOptions,
+    pub reasons: Vec<String>,
+    pub summary: String,
+}
+
+/// Computes optimal universal DAIRI launch configuration across 4C–32T CPUs,
+/// 6–32 GB GPUs (NVIDIA/AMD/Intel), and 16–64 GB RAM hosts.
+pub fn compute_auto_tune(hw: &crate::hardware::Hardware, current: &Config) -> AutoTuneResult {
+    let mut launch = current.launch.clone();
+    let mut reasons = Vec::new();
+    let vram_gib = hw.vram_bytes.map_or(8.0, |b| b as f64 / (1024.0 * 1024.0 * 1024.0));
+    let ram_gib = hw
+        .total_ram_bytes
+        .map_or(16.0, |b| b as f64 / (1024.0 * 1024.0 * 1024.0));
+    let logical = hw.logical_cores.max(1);
+    let physical = hw.physical_cores.max(1);
+
+    // 1. Dynamic thread budget + smart Submit-Ahead.
+    launch.subrender_workers = 0;
+    launch.submit_ahead = "auto".into();
+    if physical >= 12 || logical >= 20 {
+        reasons.push(format!(
+            "CPU ({physical}C/{logical}T): Auto threads + Submit-Ahead auto-ON for high core count"
+        ));
+    } else {
+        reasons.push(format!(
+            "CPU ({physical}C/{logical}T): Dynamic thread budget + Submit-Ahead auto-OFF to avoid single-core choke"
+        ));
+    }
+
+    // 2. Mesh pipeline residency vs RAM headroom.
+    launch.keep_mesh_pipelines = "auto".into();
+    if ram_gib >= 30.0 {
+        reasons.push(format!("RAM ({ram_gib:.0} GB): Auto-enables mesh pipeline residency"));
+    } else {
+        reasons.push(format!("RAM ({ram_gib:.0} GB): Lean mesh mode to protect pagefile"));
+    }
+
+    // 3. VRAM tier, Console Profile & Ray Tracing.
+    if vram_gib < 9.5 {
+        launch.console = "series-s".into();
+        launch.rt = "off".into();
+        reasons.push(format!("VRAM ({vram_gib:.1} GB): Series S + RT Off for rock-solid pacing"));
+    } else if vram_gib < 13.5 {
+        launch.console = "series-x".into();
+        launch.rt = if logical >= 12 { "hardware".into() } else { "off".into() };
+        reasons.push(format!(
+            "VRAM ({vram_gib:.1} GB): Series X + {}",
+            if launch.rt == "hardware" { "Hardware RT" } else { "RT Off" }
+        ));
+    } else {
+        launch.console = "series-x".into();
+        launch.rt = "hardware".into();
+        reasons.push(format!("VRAM ({vram_gib:.1} GB): Series X + Hardware RT + high residency cap"));
+    }
+
+    // 4. GPU Vendor / Architecture specialization.
+    let is_nvidia = hw.vendor_id == Some(0x10DE) || hw.gpu_arch.starts_with("NVIDIA");
+    if is_nvidia {
+        launch.dlss_preset = "K".into();
+        launch.use_mfg_unlocker = !hw.native_mfg;
+        if hw.gpu_arch.contains("RTX 30") || hw.gpu_arch.contains("RTX 20") {
+            launch.dlss_int8 = "auto-precision".into();
+        } else {
+            launch.dlss_int8 = "off".into();
+        }
+        if hw.native_mfg {
+            reasons.push("Blackwell RTX 50: Native Streamline MFG active (MFG-Unlocker disabled)".into());
+        } else {
+            reasons.push(format!("{}: DLSS Preset K enabled", hw.gpu_arch));
+        }
+    } else {
+        launch.dlss_preset = "default".into();
+        launch.dlss_int8 = "off".into();
+        launch.use_mfg_unlocker = false;
+        reasons.push(format!("{}: Universal FSR / XeSS + GPU safety guards active", hw.gpu_arch));
+    }
+
+    let summary = reasons.join(" · ");
+    AutoTuneResult {
+        launch,
+        reasons,
+        summary,
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAnalysis {
+    pub found: bool,
+    pub sample_count: usize,
+    pub duration_secs: f64,
+    pub median_fps: f64,
+    pub mean_fps: f64,
+    pub p95_fps: f64,
+    pub avg_prep_ms: f64,
+    pub max_prep_ms: f64,
+    pub max_thin_wait_ms: f64,
+    pub peak_vram_mb: u64,
+    pub warn_count: usize,
+    pub error_count: usize,
+    pub watchdog_alerts: usize,
+    pub hints: Vec<String>,
+}
+
+fn extract_metric_f64(line: &str, key: &str) -> Option<f64> {
+    let idx = line.find(key)?;
+    let rest = &line[idx + key.len()..];
+    let token: String = rest
+        .chars()
+        .skip_while(|c| *c == ' ' || *c == '=')
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    token.parse::<f64>().ok()
+}
+
+/// Parses `launcher.log` telemetry into structured session metrics and actionable hints.
+pub fn analyze_session_log(
+    raw: &str,
+    hw: &crate::hardware::Hardware,
+    submit_ahead_setting: &str,
+    subrender_workers_setting: u8,
+    username: Option<&str>,
+) -> SessionAnalysis {
+    let mut out = SessionAnalysis {
+        found: !raw.trim().is_empty(),
+        ..Default::default()
+    };
+    if !out.found {
+        return out;
+    }
+    let mut fps_samples = Vec::new();
+    let mut prep_samples = Vec::new();
+    let mut submit_ahead_active = submit_ahead_setting == "on";
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains(" warn ") || trimmed.contains("WARN ") {
+            out.warn_count += 1;
+        }
+        if lower.contains(" error ") || trimmed.contains("ERROR ") {
+            out.error_count += 1;
+        }
+        if trimmed.contains("[HLE-WATCHDOG]") {
+            out.watchdog_alerts += 1;
+        }
+        if lower.contains("submit_ahead=1") || lower.contains("larp-submit-ahead") {
+            submit_ahead_active = true;
+        }
+
+        // Periodic telemetry line patterns emitted by `larp-gpu::host::frame` / benchmarks.
+        if (lower.contains("fps=") || lower.contains("base fps") || lower.contains("frames/s"))
+            && let Some(fps) = extract_metric_f64(trimmed, "fps=")
+                .or_else(|| extract_metric_f64(trimmed, "base_fps="))
+                .or_else(|| extract_metric_f64(&lower, "fps="))
+            && fps > 0.5
+            && fps < 1000.0
+        {
+            fps_samples.push(fps);
+        }
+        if let Some(prep) = extract_metric_f64(trimmed, "prep_ms=")
+            .or_else(|| extract_metric_f64(trimmed, "avg_prep_ms="))
+        {
+            prep_samples.push(prep);
+            out.max_prep_ms = out.max_prep_ms.max(prep);
+        }
+        if let Some(thin) = extract_metric_f64(trimmed, "thin_wait_ms=")
+            .or_else(|| extract_metric_f64(trimmed, "max_thin_wait_ms="))
+        {
+            out.max_thin_wait_ms = out.max_thin_wait_ms.max(thin);
+        }
+        if let Some(vram) = extract_metric_f64(trimmed, "used_mb=")
+            .or_else(|| extract_metric_f64(trimmed, "vram_peak_mb="))
+        {
+            out.peak_vram_mb = out.peak_vram_mb.max(vram.round() as u64);
+        }
+    }
+
+    out.sample_count = fps_samples.len();
+    if !fps_samples.is_empty() {
+        fps_samples.sort_by(f64::total_cmp);
+        let n = fps_samples.len();
+        out.mean_fps = fps_samples.iter().sum::<f64>() / n as f64;
+        out.median_fps = fps_samples[n / 2];
+        out.p95_fps = fps_samples[((n * 95) / 100).min(n - 1)];
+        // Typical telemetry sample cadence ~1s when present; fall back gracefully.
+        out.duration_secs = out.sample_count as f64;
+    }
+    if !prep_samples.is_empty() {
+        out.avg_prep_ms = prep_samples.iter().sum::<f64>() / prep_samples.len() as f64;
+    }
+
+    if submit_ahead_active && hw.logical_cores <= 16 {
+        out.hints.push(sanitize_bug_report(
+            "Async Submit-Ahead was active on <=16 logical threads; switch it to Auto or Off to prevent single-thread saturation.",
+            username,
+        ));
+    }
+    if usize::from(subrender_workers_setting) > hw.logical_cores && subrender_workers_setting > 0 {
+        out.hints.push(format!(
+            "Rendering threads ({subrender_workers_setting}) exceeds CPU logical threads ({}); set Rendering threads to Auto.",
+            hw.logical_cores
+        ));
+    }
+    if out.max_thin_wait_ms > 25.0 {
+        out.hints.push(format!(
+            "Detected high deferred command wait ({:.1} ms); ensure Submit-Ahead is Auto and Rendering threads is Auto.",
+            out.max_thin_wait_ms
+        ));
+    }
+    if out.watchdog_alerts > 0 {
+        out.hints.push(format!(
+            "[HLE-WATCHDOG] logged {} mission stall warning(s); press Ctrl+Shift+F10 in-game to pulse 30 FPS Mission Unstick.",
+            out.watchdog_alerts
+        ));
+    }
+    if out.hints.is_empty() && out.warn_count == 0 && out.error_count == 0 {
+        out.hints.push("Clean session telemetry with zero critical warnings.".into());
+    }
+    out
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -711,5 +984,57 @@ mod tests {
         assert_eq!(after.dstorage_cache_bytes, 2048);
         assert!(pso.is_file() && ds.is_file());
         assert!(!stale1.exists() && !stale2.exists());
+    }
+
+    #[test]
+    fn auto_tune_adapts_across_vram_and_cpu_matrix_and_quarantines_proxies_safely() {
+        let mk_hw = |gpu: &str, vid: u32, did: u32, vram_gb: usize, ram_gb: u64, log: usize, phys: usize, native_mfg: bool| crate::hardware::Hardware {
+            gpu: Some(gpu.into()),
+            vendor_id: Some(vid),
+            device_id: Some(did),
+            gpu_arch: crate::hardware::classify_gpu_arch(Some(vid), Some(did), Some(gpu)),
+            vram_bytes: Some(vram_gb * 1024 * 1024 * 1024),
+            total_ram_bytes: Some(ram_gb * 1024 * 1024 * 1024),
+            logical_cores: log,
+            physical_cores: phys,
+            os: "Windows 11".into(),
+            native_mfg,
+        };
+        let cfg = Config::default();
+
+        // 8 GB RTX 3060 Ti + 6C/12T + 16 GB RAM -> Series S, RT Off, INT8 Auto, Submit-Ahead Auto.
+        let low = compute_auto_tune(&mk_hw("NVIDIA GeForce RTX 3060 Ti", 0x10DE, 0x2489, 8, 16, 12, 6, false), &cfg);
+        assert_eq!(low.launch.console, "series-s");
+        assert_eq!(low.launch.rt, "off");
+        assert_eq!(low.launch.dlss_int8, "auto-precision");
+        assert_eq!(low.launch.submit_ahead, "auto");
+
+        // 16 GB RTX 5060 Ti + 16C/32T + 32 GB RAM -> Series X, Hardware RT, native MFG (Unlocker OFF).
+        let high = compute_auto_tune(&mk_hw("NVIDIA GeForce RTX 5060 Ti", 0x10DE, 0x2C05, 16, 32, 32, 16, true), &cfg);
+        assert_eq!(high.launch.console, "series-x");
+        assert_eq!(high.launch.rt, "hardware");
+        assert!(!high.launch.use_mfg_unlocker);
+        assert_eq!(high.launch.dlss_preset, "K");
+
+        // AMD RDNA 2 12 GB + 8C/16T + 32 GB RAM -> Series X, AMD arch, MFG unlocker OFF.
+        let amd = compute_auto_tune(&mk_hw("AMD Radeon RX 6700 XT", 0x1002, 0x73DF, 12, 32, 16, 8, false), &cfg);
+        assert_eq!(amd.launch.console, "series-x");
+        assert_eq!(amd.launch.dlss_preset, "default");
+        assert!(!amd.launch.use_mfg_unlocker);
+
+        // Session analyzer flags submit-ahead saturation on 8C/16T hosts.
+        let log = "INFO frame fps=19.3 prep_ms=18.3 thin_wait_ms=38.2 used_mb=10062\n[HLE-WATCHDOG] stalled\n";
+        let analysis = analyze_session_log(log, &mk_hw("NVIDIA GeForce RTX 5060 Ti", 0x10DE, 0x2C05, 16, 32, 16, 8, true), "on", 8, None);
+        assert!(analysis.found);
+        assert_eq!(analysis.peak_vram_mb, 10062);
+        assert_eq!(analysis.watchdog_alerts, 1);
+        assert!(analysis.hints.iter().any(|h| h.contains("Submit-Ahead")));
+
+        // Proxy quarantine renames dinput8.dll safely and blocks traversal.
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("dinput8.dll"), b"proxy").unwrap();
+        assert!(quarantine_proxy_dll(temp.path(), "../dinput8.dll").is_err());
+        assert_eq!(quarantine_proxy_dll(temp.path(), "dinput8.dll").unwrap(), "dinput8.dll.disabled");
+        assert!(temp.path().join("dinput8.dll.disabled").is_file());
     }
 }

@@ -168,8 +168,27 @@ static SHARED_COUNTS: Counts = Counts {
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
 
+fn copy_slab_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if let Ok(v) = crate::env_var("COPY_SLAB") {
+            let trimmed = v.trim();
+            if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+                return false;
+            }
+            if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") {
+                return true;
+            }
+        }
+        !crate::host::host().is_some_and(|h| h.glass_safe_device())
+    })
+}
+
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    if !copy_slab_enabled() {
+        return None;
+    }
     SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(false))
 }
 

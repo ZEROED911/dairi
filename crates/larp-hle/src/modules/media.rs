@@ -327,7 +327,14 @@ extern "system" fn begin_from_url(
 ) -> HRESULT {
     let url = match checked(url) {
         Ok(url) => url,
-        Err(error) => return error,
+        Err(error) => {
+            if !cookie.is_null() {
+                // SAFETY: caller out-pointer initialized on refusal so COM callers
+                // never release garbage.
+                unsafe { cookie.write(std::ptr::null_mut()) };
+            }
+            return error;
+        }
     };
     let host = host(this);
     // SAFETY: slot 5 is `BeginCreateObjectFromURL`.

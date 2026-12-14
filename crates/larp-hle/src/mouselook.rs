@@ -474,6 +474,9 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     if !on {
         discard_raw();
         STICK_DELTA.clear();
+        LOOK_LOCKED_BY_BLOCK.store(false, Ordering::Relaxed);
+        *TICK_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = TickLock::NEW;
+        LAST_LOOK_US.store(0, Ordering::Relaxed);
         if was {
             // SAFETY: releases the clip.
             unsafe { ClipCursor(std::ptr::null()) };
