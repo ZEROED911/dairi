@@ -1880,6 +1880,8 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("views_clamped", crate::descriptor::host::views_clamped()),
         ("input_polls_late", INPUT_POLLS[1].load(Ordering::Relaxed)),
         ("input_poll_gap_most_ms", INPUT_POLLS[2].load(Ordering::Relaxed).saturating_add(500) / 1000),
+        ("hitches_unaccounted", HITCH_UNACCOUNTED[0].load(Ordering::Relaxed)),
+        ("unaccounted_ms_most", HITCH_UNACCOUNTED[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
     ]
 }
 
@@ -2026,6 +2028,60 @@ struct HitchSample {
     pso_wait_us: u64,
     draws: u64,
     making: u64,
+}
+
+impl HitchSample {
+    /// The longest of the frame's measured steps. They overlap (nested
+    /// waits, several workers), so the largest alone is what they explain of
+    /// the frame, never their sum.
+    fn largest_step_us(&self) -> u64 {
+        [
+            self.present_us,
+            self.dlssfg_us,
+            self.prep_us,
+            self.pre_prep_us,
+            self.gpu_wait_us,
+            self.thin_wait_us,
+            self.reflex_us,
+            self.frame_wait_us,
+            self.heapfeed_us,
+            self.pso_wait_us,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+    }
+
+    /// The frame's time no measured step explains: `dt` less the largest
+    /// step ([`HitchSample::largest_step_us`]).
+    fn unaccounted_us(&self) -> u64 {
+        self.dt_us.saturating_sub(self.largest_step_us())
+    }
+
+    /// No measured step explains [`UNEXPLAINED_SHARE_PCT`] of the frame:
+    /// the time went outside the layer's timed steps (the title's own
+    /// threads, or the whole process held: paging, a blocking read).
+    fn unexplained(&self) -> bool {
+        u128::from(self.largest_step_us()) * 100 < u128::from(self.dt_us) * UNEXPLAINED_SHARE_PCT
+    }
+}
+
+/// The share of a hitch below which its largest measured step does not
+/// explain it ([`HitchSample::unexplained`]).
+const UNEXPLAINED_SHARE_PCT: u128 = 40;
+
+/// Severe hitches after start-up that no measured step explains
+/// ([`HitchSample::unexplained`]), and the most unaccounted time of any
+/// severe hitch (microseconds): the session summary's
+/// `hitches_unaccounted` and `unaccounted_ms_most`.
+static HITCH_UNACCOUNTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A severe hitch's sample, counted into `into` ([`HITCH_UNACCOUNTED`]).
+fn note_unaccounted_in(into: &[AtomicU64; 2], sample: &HitchSample) {
+    if sample.unexplained() {
+        into[0].fetch_add(1, Ordering::Relaxed);
+    }
+    into[1].fetch_max(sample.unaccounted_us(), Ordering::Relaxed);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -14998,6 +15054,9 @@ impl Meter {
                     draws: frame_draws,
                     making: crate::pipeline::making(),
                 };
+                if sample.dt_us >= SEVERE_HITCH_US {
+                    note_unaccounted_in(&HITCH_UNACCOUNTED, &sample);
+                }
                 let (immediate, summary) = self.hitches.record(now, sample, log_all);
                 if immediate {
                     // Samples overlap across workers and nested waits. They
@@ -15014,6 +15073,7 @@ impl Meter {
                         frame_wait_ms = format_args!("{:.1}", sample.frame_wait_us as f64 / 1e3),
                         heapfeed_ms = format_args!("{:.1}", sample.heapfeed_us as f64 / 1e3),
                         pso_wait_ms = format_args!("{:.1}", sample.pso_wait_us as f64 / 1e3),
+                        unaccounted_ms = format_args!("{:.1}", sample.unaccounted_us() as f64 / 1e3),
                         draws = sample.draws,
                         making = sample.making,
                         "hitch: frame interval exceeded threshold"
@@ -18416,7 +18476,9 @@ mod mips_retire_batch_tests {
                 "uav_on_grid",
                 "views_clamped",
                 "input_polls_late",
-                "input_poll_gap_most_ms"
+                "input_poll_gap_most_ms",
+                "hitches_unaccounted",
+                "unaccounted_ms_most"
             ]
         );
         let s = super::SessionStats::new();
@@ -18462,6 +18524,43 @@ mod mips_retire_batch_tests {
 
         // `log_all = true` bypasses rate limiting and summary aggregation.
         assert_eq!(agg.record(t_due + Duration::from_millis(10), s1, true), (true, None));
+    }
+
+    #[test]
+    fn a_hitch_no_step_explains_is_counted_unaccounted_by_its_largest_step_alone() {
+        use super::{HitchSample, note_unaccounted_in};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let counts: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let read = || counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+        // The worst of Machine B's cluster (launcher1.log:3618): 3,558.8 ms
+        // with prep 29.5, thin_wait 71.8 and present 6.8: none explains 40%.
+        let b = HitchSample { dt_us: 3_558_800, prep_us: 29_500, thin_wait_us: 71_800, present_us: 6_800, ..Default::default() };
+        assert!(b.unexplained());
+        assert_eq!(b.unaccounted_us(), 3_558_800 - 71_800);
+        note_unaccounted_in(&counts, &b);
+        assert_eq!(read(), [1, 3_487_000]);
+        // Steps overlap: their sum (here more than the frame) explains
+        // nothing; only the largest counts. thin_wait 1,711.8 ms of a
+        // 2,679.6 ms frame (launcher1.log:2918) is 64%: explained.
+        let explained = HitchSample {
+            dt_us: 2_679_600,
+            thin_wait_us: 1_711_800,
+            pso_wait_us: 673_100,
+            prep_us: 176_200,
+            present_us: 155_000,
+            ..Default::default()
+        };
+        assert!(!explained.unexplained());
+        note_unaccounted_in(&counts, &explained);
+        // Counted only when unexplained; the most is kept, not replaced.
+        assert_eq!(read(), [1, 3_487_000]);
+        // Exactly 40% explains; one microsecond under does not.
+        let edge = HitchSample { dt_us: 1_000_000, pso_wait_us: 400_000, ..Default::default() };
+        assert!(!edge.unexplained());
+        assert!(HitchSample { pso_wait_us: 399_999, ..edge }.unexplained());
+        // A step longer than the frame (a wait begun in the frame before)
+        // leaves nothing unaccounted, never an underflow.
+        assert_eq!(HitchSample { dt_us: 200_000, gpu_wait_us: 300_000, ..Default::default() }.unaccounted_us(), 0);
     }
 
     #[test]
