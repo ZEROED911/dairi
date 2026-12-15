@@ -609,6 +609,12 @@ fn keep_lowest() -> bool {
 static WARM_PAGES: AtomicU64 = AtomicU64::new(0);
 static FRESH_PAGES: AtomicU64 = AtomicU64::new(0);
 
+/// The memory pressure's giver (`crate::pressure`): the arena's kept free
+/// pages, decommitted under pressure ([`State::pressure`]).
+pub(crate) fn pressure(pressed: bool) -> u64 {
+    state().as_mut().map_or(0, |s| s.pressure(pressed))
+}
+
 /// [`WARM_PAGES`] and [`FRESH_PAGES`] in bytes.
 pub(crate) fn warm_and_fresh() -> (u64, u64) {
     (WARM_PAGES.load(Relaxed) * PAGE as u64, FRESH_PAGES.load(Relaxed) * PAGE as u64)
@@ -695,6 +701,19 @@ impl State {
         for (first, n) in kept.let_go(page, pages) {
             Self::decommit_at(base, first, n);
         }
+    }
+
+    /// Under memory pressure (`crate::pressure`) no free page stays
+    /// committed: those kept are decommitted, and none is kept until it
+    /// ends. The bytes decommitted.
+    fn pressure(&mut self, pressed: bool) -> u64 {
+        self.kept.limit = if pressed { 0 } else { keep_pages() };
+        let mut pages = 0u64;
+        for (first, n) in self.kept.shrink_to(self.kept.limit) {
+            Self::decommit_at(self.base, first, n);
+            pages += u64::from(n);
+        }
+        pages * PAGE as u64
     }
 
     fn address(&self, page: u32) -> usize {

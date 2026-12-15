@@ -10,11 +10,14 @@
 //!   memory;
 //! - page faults per second (`GetProcessMemoryInfo`), and hard faults per
 //!   second (the system's process list, one call);
-//! - the private bytes by owner ([`Owners`]): the title's own reservations,
-//!   the streamed-memory arena, and the rest (the layer, the driver and the
-//!   runtimes), of which the kept pipelines, the DirectStorage caches and the
-//!   card pools placed in the PC's memory are named from their own counts,
-//!   and what is left is said as `host_other_mb`.
+//! - the private bytes by owner ([`Owner`]): the title's own reservations,
+//!   the streamed-memory arena, the layer's own allocator (`heap_mb`, of
+//!   which the DirectStorage caches are part), and the rest (the driver and
+//!   the runtimes), of which the card's own memory in use (`card_mb`: the
+//!   driver commits every buffer and texture on the card in the process),
+//!   the kept pipelines and the card pools placed in the PC's memory are
+//!   named from their own counts, and what is left is said as
+//!   `host_other_mb`.
 //!
 //! The owners come from one walk of the address space ([`walk`]): every
 //! private committed region, by the reservation it lies in. A walk takes a
@@ -109,7 +112,14 @@ fn hard_faults_in(list: &[u8], pid: usize) -> Option<u64> {
 /// This process's hard faults since it began (pages read from disk): one
 /// call into the system's process list. `None` where it answers nothing.
 pub(crate) fn hard_faults() -> Option<u64> {
-    let mut buffer: Vec<u8> = vec![0; 1 << 20];
+    // One buffer for every call (a megabyte or more, every five seconds and
+    // at long hitches): not made and zeroed again each time.
+    static BUFFER: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+    let mut guard = BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+    let buffer: &mut Vec<u8> = &mut guard;
+    if buffer.is_empty() {
+        buffer.resize(1 << 20, 0);
+    }
     for _ in 0..4 {
         let mut needed = 0u32;
         // SAFETY: a writable buffer of the length passed; the system writes
@@ -124,7 +134,7 @@ pub(crate) fn hard_faults() -> Option<u64> {
         if status < 0 {
             return None;
         }
-        return hard_faults_in(&buffer, std::process::id() as usize);
+        return hard_faults_in(buffer, std::process::id() as usize);
     }
     None
 }
@@ -136,11 +146,22 @@ pub(crate) enum Owner {
     Title = 0,
     /// The streamed-memory arena (`crate::pager`).
     Arena = 1,
-    /// Everything else: the layer, the driver, the runtimes.
+    /// Everything else: the driver, the runtimes, the card's memory.
     Host = 2,
+    /// The layer's own allocator ([`on_heap_test`]).
+    Heap = 3,
 }
 
-const OWNERS: usize = 3;
+const OWNERS: usize = 4;
+
+/// Whether an address is in the layer's allocator's memory (`apps/larp`:
+/// mimalloc's `mi_is_in_heap_region`).
+static HEAP_TEST: OnceLock<fn(usize) -> bool> = OnceLock::new();
+
+/// `apps/larp` says how to tell its allocator's memory ([`Owner::Heap`]).
+pub fn on_heap_test(test: fn(usize) -> bool) {
+    let _ = HEAP_TEST.set(test);
+}
 
 /// The private committed bytes of the address space by [`Owner`], and
 /// their sum.
@@ -217,17 +238,21 @@ fn owner_now(base: usize, len: usize) -> Owner {
         Owner::Arena
     } else if crate::regions::in_title_reservation(base) {
         Owner::Title
+    } else if HEAP_TEST.get().is_some_and(|test| test(base)) {
+        Owner::Heap
     } else {
         Owner::Host
     }
 }
 
-/// What the host's share holds by its own counts, in bytes: the kept
-/// pipelines (their count times the measured bytes of a pipeline's cached
-/// blob), the DirectStorage caches (`larp-hle`, [`on_dstorage_bytes`]) and
-/// the card pools placed in the PC's memory (`crate::hostmem`).
+/// What the shares hold by their own counts, in bytes: of the host's, the
+/// card's own memory in use (`crate::cardmem`), the kept pipelines (their
+/// count times the measured bytes of a pipeline's cached blob) and the card
+/// pools placed in the PC's memory (`crate::hostmem`); of the layer's
+/// allocator, the DirectStorage caches (`larp-hle`, [`on_dstorage_bytes`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Named {
+    pub(crate) card: u64,
     pub(crate) pipelines: u64,
     pub(crate) dstorage: u64,
     pub(crate) pc_pools: u64,
@@ -236,6 +261,7 @@ pub(crate) struct Named {
 impl Named {
     fn now() -> Named {
         Named {
+            card: crate::cardmem::figures().map_or(0, |f| f.used),
             pipelines: crate::pipeline::kept_bytes(),
             dstorage: DSTORAGE_BYTES.get().map_or(0, |f| f()),
             pc_pools: crate::hostmem::now().placed(crate::hostmem::Place::Pc),
@@ -244,7 +270,7 @@ impl Named {
 
     /// What the host's share holds that none of these names.
     pub(crate) fn host_other(&self, host: u64) -> u64 {
-        host.saturating_sub(self.pipelines.saturating_add(self.dstorage).saturating_add(self.pc_pools))
+        host.saturating_sub(self.card.saturating_add(self.pipelines).saturating_add(self.pc_pools))
     }
 }
 
@@ -298,14 +324,16 @@ pub(crate) fn line(
     if let Some((w, n)) = owners {
         let host = w.by[Owner::Host as usize];
         text.push_str(&format!(
-            " walked_private_mb={} title_mb={} arena_mb={} host_mb={} pipelines_mb={} dstorage_mb={} pc_pools_mb={} \
-             host_other_mb={}",
+            " walked_private_mb={} title_mb={} arena_mb={} heap_mb={} dstorage_mb={} host_mb={} card_mb={} \
+             pipelines_mb={} pc_pools_mb={} host_other_mb={}",
             mb(w.total),
             mb(w.by[Owner::Title as usize]),
             mb(w.by[Owner::Arena as usize]),
-            mb(host),
-            mb(n.pipelines),
+            mb(w.by[Owner::Heap as usize]),
             mb(n.dstorage),
+            mb(host),
+            mb(n.card),
+            mb(n.pipelines),
             mb(n.pc_pools),
             mb(n.host_other(host)),
         ));
@@ -336,6 +364,7 @@ fn run() {
         if now.avail_commit > 0 {
             COMMIT_FREE_LEAST.fetch_min(now.avail_commit, Relaxed);
         }
+        crate::pressure::line(now.private, now.avail_commit);
         // The programs other than the title take processors too: every
         // other line (10 s) the system's process list is read (`crate::busy`).
         if lines % (crate::busy::EVERY_SECS / EVERY.as_secs()) == 0 {
@@ -448,14 +477,14 @@ mod tests {
     fn the_line_says_rates_and_names_what_the_host_holds() {
         let before = Sample { private: 20 << 30, working_set: 10 << 30, faults: 1_000, avail_commit: 4 << 30, avail_phys: 2 << 30 };
         let now = Sample { faults: 6_000, ..before };
-        let walked = Walked { by: [2 << 30, 512 << 20, 17 << 30], total: (19 << 30) + (512 << 20) };
-        let named = Named { pipelines: 6 << 30, dstorage: 1 << 30, pc_pools: 2 << 30 };
+        let walked = Walked { by: [2 << 30, 512 << 20, 15 << 30, 2 << 30], total: (19 << 30) + (512 << 20) };
+        let named = Named { card: 4 << 30, pipelines: 6 << 30, dstorage: 1 << 30, pc_pools: 2 << 30 };
         let text = line(&now, &before, 5.0, Some(500), Some((&walked, &named)));
         assert_eq!(
             text,
             "memory: private_mb=20480 working_set_mb=10240 avail_commit_mb=4096 avail_phys_mb=2048 faults_per_s=1000 \
-             hard_faults_per_s=100 walked_private_mb=19968 title_mb=2048 arena_mb=512 host_mb=17408 \
-             pipelines_mb=6144 dstorage_mb=1024 pc_pools_mb=2048 host_other_mb=8192"
+             hard_faults_per_s=100 walked_private_mb=19968 title_mb=2048 arena_mb=512 heap_mb=2048 dstorage_mb=1024 \
+             host_mb=15360 card_mb=4096 pipelines_mb=6144 pc_pools_mb=2048 host_other_mb=3072"
         );
         // Without a walk, no owners; without hard faults, said so.
         let text = line(&now, &before, 5.0, None, None);

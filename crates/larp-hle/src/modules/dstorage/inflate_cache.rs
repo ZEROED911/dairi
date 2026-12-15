@@ -3,7 +3,7 @@
 //! already in the OS cache. BCPack uses the separate persistent store.
 use super::{HRESULT, MEMORY_SOURCE, Request, ZLIB};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SHARDS: usize = 16;
@@ -55,9 +55,22 @@ impl Shard {
         if cost > budget || self.data.contains_key(&key) {
             return;
         }
-        while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
+        if !self.evict_to(budget - cost) {
+            return;
+        }
+        self.order.push_back(key);
+        self.used += cost;
+        HELD.fetch_add(cost as u64, Relaxed);
+        self.data.insert(key, (value, false));
+    }
+
+    /// Evicts (second chance first) until at most `room` bytes are held and
+    /// an entry is free; false where nothing is left to evict. The bytes held
+    /// before less those after are what it gave back.
+    fn evict_to(&mut self, room: usize) -> bool {
+        while self.used > room || self.order.len() >= MAX_ENTRIES {
             let Some(old) = self.order.pop_front() else {
-                return;
+                return false;
             };
             if let Some((_, referenced)) = self.data.get_mut(&old)
                 && std::mem::take(referenced)
@@ -70,11 +83,46 @@ impl Shard {
                 HELD.fetch_sub(old.capacity() as u64, Relaxed);
             }
         }
-        self.order.push_back(key);
-        self.used += cost;
-        HELD.fetch_add(cost as u64, Relaxed);
-        self.data.insert(key, (value, false));
+        true
     }
+
+    /// Evicts down to `room` bytes, second chances ignored: memory pressure.
+    fn shrink(&mut self, room: usize) {
+        while self.used > room {
+            let Some(old) = self.order.pop_front() else { return };
+            if let Some((old, _)) = self.data.remove(&old) {
+                self.used -= old.capacity();
+                HELD.fetch_sub(old.capacity() as u64, Relaxed);
+            }
+        }
+    }
+}
+
+/// The share of the budget held under memory pressure (`larp_gpu`'s
+/// `pressure`): a quarter, so that the camera's repeated asks still hit.
+const PRESSED_SHARE: usize = 4;
+
+static PRESSED: AtomicBool = AtomicBool::new(false);
+
+/// The budget now: all of it, or [`PRESSED_SHARE`] of it under pressure.
+fn budget_now(budget: usize, pressed: bool) -> usize {
+    if pressed { budget / PRESSED_SHARE } else { budget }
+}
+
+/// The memory pressure's giver: under pressure the working set shrinks to
+/// a quarter of its budget, at once and on every insert after; the bytes
+/// it gave back.
+pub(crate) fn pressure(pressed: bool) -> u64 {
+    PRESSED.store(pressed, Relaxed);
+    if !pressed {
+        return 0;
+    }
+    let before = held();
+    let room = budget_now(budget(), true);
+    for shard in shards() {
+        shard.lock().unwrap_or_else(|e| e.into_inner()).shrink(room);
+    }
+    before.saturating_sub(held())
 }
 
 /// Adaptive decoded zlib working-set budget (MiB) scaled by physical RAM:
@@ -121,9 +169,13 @@ fn budget() -> usize {
     })
 }
 
-fn shard(key: &Key) -> &'static Mutex<Shard> {
+fn shards() -> &'static [Mutex<Shard>; SHARDS] {
     static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
-    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+    CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()))
+}
+
+fn shard(key: &Key) -> &'static Mutex<Shard> {
+    let shards = shards();
     let seed = match key.source {
         Source::File {
             generation, offset, ..
@@ -165,7 +217,7 @@ fn count(hit: bool, size: usize, memory: bool) {
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
 pub(super) fn serve(request: &Request) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
-    serve_with_limit(request, budget())
+    serve_with_limit(request, budget_now(budget(), PRESSED.load(Relaxed)))
 }
 
 fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
@@ -234,6 +286,28 @@ mod tests {
             size: 8,
         }
     }
+    #[test]
+    fn pressure_shrinks_a_shard_to_its_quarter_and_inserts_stay_under_it() {
+        let mut cache = Shard::default();
+        for i in 0..16 {
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 128);
+        }
+        assert_eq!(cache.used, 128);
+        // Hot or not, pressure evicts down to the room it is given.
+        assert!(cache.get(&key(15)).is_some());
+        cache.shrink(budget_now(128, true));
+        assert_eq!(cache.used, 32);
+        assert_eq!(cache.data.len(), 4);
+        assert_eq!(cache.order.len(), 4);
+        // Inserts under pressure keep to the quarter.
+        for i in 16..24 {
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), budget_now(128, true));
+        }
+        assert!(cache.used <= 32);
+        // Pressure over: the whole budget again.
+        assert_eq!(budget_now(128, false), 128);
+    }
+
     #[test]
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {
         let mut cache = Shard::default();

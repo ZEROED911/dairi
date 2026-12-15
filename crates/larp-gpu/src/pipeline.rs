@@ -1270,6 +1270,11 @@ pub fn compile_slots(max: usize) -> usize {
 }
 
 /// Universal process private-commit ceiling for offline/online shader compilation.
+/// The commit ceiling in bytes, for the memory pressure (`crate::pressure`).
+pub(crate) fn commit_ceiling() -> u64 {
+    make::compile_commit_ceiling()
+}
+
 pub fn compile_commit_ceiling_bytes() -> u64 {
     make::compile_commit_ceiling()
 }

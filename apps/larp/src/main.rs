@@ -55,6 +55,8 @@ unsafe extern "C" {
     // Exported by the mimalloc library the `mimalloc` crate links (without
     // its `extended` feature the binding is not re-exported).
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
+    fn mi_collect(force: bool);
 }
 
 /// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
@@ -67,6 +69,23 @@ fn tune_allocator() {
         mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
         mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
     }
+    // The memory line names the allocator's memory (`heap_mb`), and under
+    // memory pressure the allocator gives its freed pages back at once
+    // rather than after its purge delay.
+    larp_gpu::on_heap_test(|at| {
+        // SAFETY: a query about an address; nothing is read there.
+        unsafe { mi_is_in_heap_region(at as *const std::ffi::c_void) }
+    });
+    larp_gpu::on_pressure(|pressed| {
+        if !pressed {
+            return 0;
+        }
+        let before = larp_gpu::private_commit();
+        // SAFETY: collects this thread's heap and purges the freed pages
+        // of every arena; no pointer is given.
+        unsafe { mi_collect(true) };
+        before.saturating_sub(larp_gpu::private_commit())
+    });
 }
 
 /// The build's identity (`build.rs` `build_id`), kept in the executable as

@@ -36,6 +36,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod freeruns;
+mod pressure;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
@@ -218,7 +219,8 @@ pub fn thread_budget() -> ThreadBudget {
     thread_budget_for(cpu_topology())
 }
 pub use hostmem::title_wc_heap;
-pub use memline::on_dstorage_bytes;
+pub use memline::{on_dstorage_bytes, on_heap_test};
+pub use pressure::{Giver, on_pressure};
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
