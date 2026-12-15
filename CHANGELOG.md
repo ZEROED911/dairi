@@ -1,5 +1,170 @@
 # Changelog
 
+## 2.3.0
+
+A build release: seven changes of behaviour in the runtime, each with a
+test and a number, two fixes of what the logs said, two measurements the
+hitch lines lacked, and two launcher changes (one of them a fix: Stop no
+longer kills the game). The title is not installed on the machine this
+was built on, so **no in-game effect below is measured**: each is marked
+UNMEASURED, and the numbers given are from tests and timings on that
+machine (an 8-core laptop CPU, 16 GB, release build without LTO, one
+thread unless said).
+
+### Found
+- **Card memory is in the private bytes.** On NVIDIA every buffer, heap
+  and texture on the card raises the process's private bytes and shows
+  in the address space as committed private memory (probe on this
+  machine's driver). The v2.2.0 memory line's `host_other_mb` (about
+  22 GB in the 32 GB session) therefore held the card's own memory in
+  use (11 to 13 GB); what no line named on the CPU side was 8 to 9 GB.
+  The commit ceiling (60% of RAM) compared RAM with bytes that included
+  card memory.
+- **The latency 99th percentile was the longest latency.** The histogram
+  ended at 250 ms; a session with more than 1% of its frames past it
+  said its longest as its 99th (`latency_p99_ms=1386` =
+  `latency_most_ms=1386`). Fixed below; the earlier p99 values are not
+  percentiles.
+- **Moving the small and tail texture pieces to the GPU is not worth
+  it** (measured): their CPU detile costs 0.02 to 11.5 us each, 1.23 us
+  on average; the 5.2 million pieces of the 118-minute session are 6 to
+  16 CPU-seconds, about 0.01% of the PC. Not done.
+- **Late DirectStorage reads follow the hitches.** In the last session
+  65,371 of 3,323,371 reads the title waited on (1.97%) landed late,
+  about 108 per severe hitch: reads in flight while the whole process is
+  held land late whatever the queue order. Reads the title waits on
+  already go first. The queue order is not changed; the memory changes
+  below aim at the hitches.
+- **From the first playtest of this release's early build** (stopped
+  from the launcher, so without a summary): about 18 fps, 58 ms a frame,
+  22 ms of it preparing submissions; its 98 severe frames averaged
+  173 ms, of which 118 ms were spent before the frame reached the layer
+  and 43 ms waiting for the list translators. The watcher put them down
+  to starvation (39), the presenting thread busy (26) or waiting (25),
+  and paging (9); up to 32 threads stood ready with no CPU. Free commit
+  stayed at 3 to 4 GB with the pressure governor on from minute three.
+- **The memory line's `heap_mb` was always 0** and the layer's own heap
+  sat in `host_other_mb` (8.3 GB in that playtest). Fixed below.
+
+### Changes of behaviour
+- **The streamed arena keeps its lowest free pages committed** and hands
+  them out first: the buddy hands out lowest first, so a kept page is
+  the next one used; past the keep limit the highest kept pages are
+  decommitted first. Same addresses as before. A fresh 64 KiB page costs
+  17.9 us against 6.4 us for a kept one; in the simulated arena the
+  pages handed out fresh fall from 57.5 / 55.4 / 56.9% to 28.9 / 27.7 /
+  28.3% (3 seeds). New summary counts `arena_warm_mb`, `arena_fresh_mb`.
+  `LARP_ARENA_KEEP_LOWEST=0` restores 2.2.0. In-game effect on the page
+  fault storms of the severe hitches (100k to 270k faults each):
+  UNMEASURED.
+- **A memory pressure governor.** With each memory line: pressure begins
+  when free commit is under 3 GB, or when CPU-side private bytes
+  (private less card memory in use on NVIDIA; the private bytes whole on
+  other vendors, where no probe has shown card memory in them) pass the
+  ceiling; it ends only at
+  5 GB free and 90% of the ceiling. Under pressure the arena keeps no
+  free page, the DirectStorage zlib cache shrinks to a quarter of its
+  budget, and the allocator returns its free memory. Each begin and end
+  is logged with what was given back. The memory line now names
+  `heap_mb` (the layer's allocator) and `card_mb`. New summary counts
+  `pressure_lines`, `pressure_given_mb`, `cpu_private_mb_most`. Effect:
+  UNMEASURED (the last session spent most of its time with 0.6 to 2 GB
+  of free commit, where it would have been on).
+- **A view written into a staging slot no longer waits on the CPU for
+  its texture's residency.** A staging slot is handed out only after
+  every list that could name it has run, and every list sent later
+  waits on its queue for the textures pending, so only a view rewritten
+  in place in the title's own heap needs that wait. New summary count
+  `residency_waits_spared`. `LARP_STAGED_VIEWS_WAIT=1` restores 2.2.0.
+  The last session waited 3 s on the CPU in all (123 ms at most); the
+  share this removes: UNMEASURED.
+- **The XMA IMDCT runs its AVX2 build where the CPU has it**, bit for bit
+  the same: 333 -> 261 ns (n=128), 1,556 -> 1,073 ns (n=512). In-game:
+  UNMEASURED.
+- **Card-memory buffers find room through an index of their free runs**
+  instead of walking them: the same placement (tested against the walk),
+  482,636 -> 3,505 ns for a take and give past 100k runs, 269,894 ->
+  196 ns for a search that finds no room. In-game: UNMEASURED.
+- **A DirectStorage worker reads and inflates into buffers it keeps**
+  (one of each kind up to 4 MiB; 96 MiB at most over twelve workers)
+  instead of a zeroed new one per request; the bytes are the same. With
+  the layer's allocator settings: 1 MiB 45.1 -> 32.6 us, 3 MiB 551.5 ->
+  428.7 us a read back to back; 3 MiB 888.5 -> 562.7 us and 19.2 -> 0
+  page faults a read when reads are 250 ms apart. In-game: UNMEASURED.
+- **A long frame is looked at less often as it goes on**: past 100 ms
+  the next look comes as long after as the frame has been watched, plus
+  16 ms, at most 256 ms apart. A look reads the whole system's process
+  list, 4.6 to 12.4 ms of a CPU here (393 processes); in the playtest
+  the watcher was the second-busiest thread of the longest frame. Looks:
+  173 ms frame 5 -> 3, a frame of 2 s or more 119 -> 11. In-game:
+  UNMEASURED.
+
+### Fixes
+- **The memory line finds the layer's allocator.** It asked the
+  allocator's test at each reservation's base, where a mimalloc v3 arena
+  keeps its bookkeeping, so it found none: 0 of 4,681 MB in a test with
+  4,329 MB allocated; asked at each region, 4,466 MB.
+- **The launcher's Stop closes the game as its close button does**
+  instead of ending the process: the title suspends, queued saves are
+  written, the pipelines compiled since the list's last write are kept
+  and the summary is logged; ended outright only if still running 15 s
+  later. Closing the launcher still ends the game at once.
+
+### Measurement
+- **Long frames are looked at while they last.** Once a frame runs past
+  100 ms, a thread looks every 16 ms at every thread of the process
+  (scheduler state, wait reason, CPU used), at other programs' CPU, and
+  at the waits the layer's own threads noted. At the present, a
+  `hitch: who held it` line names the cause (`OurWait`, `Paging`,
+  `Starved`, `PresenterBusy`, `PresenterWaits`), the presenting and the
+  first thread's states, the three busiest threads by name, the thread
+  most held by paging or a kernel lock, and the layer's longest wait.
+  Summary counts `hitches_watched`, `hitch_our_wait`, `hitch_paging`,
+  `hitch_starved`, `hitch_presenter_busy`, `hitch_presenter_waits`,
+  `hitches_unattributed`. `LARP_HITCH_WATCH=0` turns it off.
+- **The latency histogram runs to 4 s** (10 ms buckets past 250 ms), so
+  `latency_p99_ms` is a percentile again.
+- **The session so far, every minute** (`SESSION SO FAR:`, the summary's
+  keys as they stand), so a session that ends without its summary still
+  says how it went, and a **`GOALS:` line** after it and after the
+  summary: `smooth` (severe hitches a minute, 0.1% low), `on_time` (late
+  reads the title was blocked on, longest read, longest wait for a
+  worker), `fast` (average fps, 1% low), `instant` (latency average and
+  p99), `light` (most private MB, least free commit, CPU busy share).
+
+### Launcher
+- The last-session analysis reads the session summary: when at least
+  three in ten of the long frames it looked at waited for memory, or had
+  no CPU free, or were held by the runtime's own waits, it says so with
+  one thing to do; and it says when memory ran low and how much the
+  runtime gave back. It reads only the last session (an earlier one's
+  summary no longer stands in for a session without one), and that
+  session's last `SESSION SO FAR:` line when it has no summary.
+- Settings audit: all 31 launch options reach the runtime (each sets a
+  variable the runtime reads). Nothing removed.
+
+### Not done, and why
+- **The DSP convolution in AVX2, with the half of the last inverse FFT
+  stage whose output is thrown away skipped** (bit for bit the same):
+  measured 152.9 -> 150.5 us per block (1.6%, within noise). Dropped: no
+  gain to show for code that needs `unsafe`.
+- **Judging the pipeline compiler's ceiling on CPU-side bytes.** Card
+  memory in the private bytes is also in the system's commit charge, and
+  the last session ran with 0.6 to 2 GB of commit free; pipeline
+  retention has no commit check of its own, so taking card memory out of
+  its measure could let the commit run out. Left as in 2.2.0.
+- A calibration run and a continuous auto-tuner: nothing here can
+  measure the title, and a tuner that moves settings without data would
+  claim gains it cannot show. The pressure governor is the one adaptive
+  control this release has evidence for.
+- A whole-build AVX2 target: an older CPU would crash; the two hot
+  decoders dispatch per function instead.
+- GPU decompression: the title's data is zlib; DirectStorage's GPU path
+  decodes GDeflate only.
+- GPU-driven submission: the draws are translated call by call with the
+  title's per-draw state; output equality cannot be shown without
+  playing.
+
 ## 2.2.0
 
 A release of tools and a measurement, and one default put back. The
