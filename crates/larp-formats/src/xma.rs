@@ -519,7 +519,37 @@ fn log2(v: usize) -> u32 {
 /// `n` coefficients to the middle `n` samples of the 2n-sample window,
 /// negated and scaled by `scale`. Computed as a DCT-IV through an
 /// n/2-point complex FFT.
+///
+/// Where the processor has AVX2 the transform runs in four lanes of f64
+/// instead of two: each sample is the same IEEE operations in the same
+/// order (nothing is fused), so its bits are those of the SSE2 build
+/// (tested).
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+    if avx2() {
+        // SAFETY: the processor runs AVX2 (asked above).
+        unsafe { imdct_half_avx2(input, out, scale) }
+    } else {
+        imdct_half_body(input, out, scale)
+    }
+}
+
+/// Whether the processor runs AVX2, asked once.
+fn avx2() -> bool {
+    static AVX2: OnceLock<bool> = OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+/// [`imdct_half_body`] compiled for AVX2.
+///
+/// # Safety
+/// The processor runs AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn imdct_half_avx2(input: &[f32], out: &mut [f32], scale: f32) {
+    imdct_half_body(input, out, scale)
+}
+
+#[inline(always)]
+fn imdct_half_body(input: &[f32], out: &mut [f32], scale: f32) {
     let n = input.len();
     if n < 2 {
         return;
@@ -685,6 +715,7 @@ impl Rotations {
     }
 
     /// In-place radix-2 forward DFT on points in bit-reversed order.
+    #[inline(always)]
     fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
         let m = re.len().min(im.len());
         if m < 2 {
@@ -1492,6 +1523,66 @@ mod tests {
         assert_eq!(second.next, None);
         assert_eq!(scratch, [0, 32]);
         assert_eq!(scratch.capacity(), capacity);
+    }
+
+    /// The SSE2 and the AVX2 builds of the transform: the same bits for
+    /// every subframe size, over coefficients of every magnitude the
+    /// decoder makes (and some denormals).
+    #[test]
+    fn imdct_gives_the_same_bits_on_every_path() {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let bits = state.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let unit = (bits >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+            match bits & 0xF {
+                0 => unit * 1e-40,
+                1 => unit * 30_000.0,
+                _ => unit,
+            }
+        };
+        for n in [128, 256, 512] {
+            for round in 0..200 {
+                let input: Vec<f32> = (0..n).map(|_| next()).collect();
+                let scale = 1.0 / (1 + round % 7) as f32;
+                let (mut a, mut b) = (vec![0.0; n], vec![0.0; n]);
+                imdct_half_body(&input, &mut a, scale);
+                if avx2() {
+                    // SAFETY: AVX2 is there (asked).
+                    unsafe { imdct_half_avx2(&input, &mut b, scale) };
+                } else {
+                    b.clone_from(&a);
+                }
+                let (a, b): (Vec<u32>, Vec<u32>) = (a.iter().map(|v| v.to_bits()).collect(), b.iter().map(|v| v.to_bits()).collect());
+                assert_eq!(a, b, "n={n}, round {round}");
+            }
+        }
+    }
+
+    /// Release-mode timing of the transform per 512-coefficient subframe:
+    /// `cargo test --release -p larp-formats --lib xma::tests::time_imdct --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn time_imdct() {
+        for n in [128usize, 512] {
+            let input: Vec<f32> = (0..n).map(|i| ((i * 17) as f32 * 0.031).sin()).collect();
+            let mut out = vec![0.0; n];
+            let rounds = 200_000;
+            let t = std::time::Instant::now();
+            for _ in 0..rounds {
+                imdct_half_body(std::hint::black_box(&input), &mut out, 0.5);
+            }
+            let sse2 = t.elapsed().as_secs_f64() * 1e9 / rounds as f64;
+            let t = std::time::Instant::now();
+            for _ in 0..rounds {
+                imdct_half(std::hint::black_box(&input), &mut out, 0.5);
+            }
+            let dispatched = t.elapsed().as_secs_f64() * 1e9 / rounds as f64;
+            println!("imdct n={n}: SSE2 {sse2:.0} ns, dispatched {dispatched:.0} ns (avx2={})", avx2());
+        }
     }
 
     #[test]
