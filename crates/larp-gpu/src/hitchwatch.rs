@@ -4,8 +4,9 @@
 //! log 65 to 77% of the severe hitches were explained by none of them
 //! (`hitches_unaccounted`), and a line made after the frame cannot say what
 //! the threads were doing during it. Here a thread of ours ([`start`]) looks
-//! at the frame in progress every [`STEP`]: once it has run past
-//! [`WATCH_FROM`] without a present, each look takes, from one call into the
+//! at the frame in progress: once it has run past [`WATCH_FROM`] without a
+//! present, at first a [`STEP`] apart and then further apart the longer it
+//! runs ([`until_next_look`]), to [`WATCH_UNTIL`]. Each look takes, from one call into the
 //! system's process list, every thread of the process (its scheduler state,
 //! the reason it waits, the CPU time it has used) and the CPU time used by
 //! every other program, and from `crate::stall` the waits our own threads
@@ -23,11 +24,13 @@ use std::time::{Duration, Instant};
 
 /// A frame this long without a present is looked at.
 const WATCH_FROM: Duration = Duration::from_millis(100);
-/// Between two looks.
+/// Between the first two looks.
 const STEP: Duration = Duration::from_millis(16);
-/// Looks kept for one frame at most (two seconds): a frame longer than
-/// that (a menu, the window minimized) is not looked at further.
-const LOOKS_MOST: usize = 125;
+/// Between two looks at most.
+const STEP_MOST: Duration = Duration::from_millis(256);
+/// A frame this long (a menu, the window minimized) is not looked at
+/// further.
+const WATCH_UNTIL: Duration = Duration::from_secs(2);
 
 /// One thread at one look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,14 +362,8 @@ fn start() {
                 std::thread::sleep(until_next_look(since));
                 let frame = PRESENTED.load(Relaxed);
                 let since = clock().saturating_sub(PRESENTED_AT.load(Relaxed));
-                if since < WATCH_FROM.as_micros() as u64 {
+                if since < WATCH_FROM.as_micros() as u64 || since > WATCH_UNTIL.as_micros() as u64 {
                     continue;
-                }
-                {
-                    let w = WATCH.lock().unwrap_or_else(|e| e.into_inner());
-                    if w.frame == frame && w.looks.len() >= LOOKS_MOST {
-                        continue;
-                    }
                 }
                 let Some(look) = look() else { continue };
                 let mut w = WATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -385,9 +382,18 @@ fn start() {
 }
 
 /// How long the looking thread sleeps when the frame in progress has run
-/// `since_us`: to [`WATCH_FROM`], and a [`STEP`] at least.
+/// `since_us`: to [`WATCH_FROM`]; past it, as long as the frame has been
+/// watched and a [`STEP`] more, at most [`STEP_MOST`]. A look takes the
+/// whole system's process list (4.6 to 12.4 ms of a CPU on the build
+/// machine, 393 processes), and a frame is judged by the shares of the
+/// looks, so a long frame is looked at less often as it goes on: at 100,
+/// 116, 148, 212 ms and so on, rather than every 16 ms.
 fn until_next_look(since_us: u64) -> Duration {
-    Duration::from_micros((WATCH_FROM.as_micros() as u64).saturating_sub(since_us)).max(STEP)
+    let watch = WATCH_FROM.as_micros() as u64;
+    if since_us < watch {
+        return Duration::from_micros(watch - since_us).max(STEP);
+    }
+    (Duration::from_micros(since_us - watch) + STEP).clamp(STEP, STEP_MOST)
 }
 
 /// A frame was presented on this thread, `dt_us` after the one before:
@@ -472,12 +478,63 @@ mod tests {
         Look { threads, others_cpu, ours: Vec::new() }
     }
 
+    /// The cost of one look on this machine (`cargo test -p larp-gpu --lib
+    /// time_a_look -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn time_a_look() {
+        let _ = look();
+        let n = 200;
+        let started = Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(look());
+        }
+        let per = started.elapsed() / n;
+        let threads = look().map_or(0, |l| l.threads.len());
+        let started = Instant::now();
+        let mut len = 0;
+        for _ in 0..n {
+            len = crate::memline::with_process_list(|list| list.len()).unwrap_or(0);
+        }
+        let query = started.elapsed() / n;
+        println!("one look: {per:?} ({threads} threads of ours); the system's list alone {query:?} ({len} bytes)");
+    }
+
     #[test]
     fn the_looking_thread_sleeps_to_the_watch_then_by_steps() {
         assert_eq!(until_next_look(0), WATCH_FROM);
         assert_eq!(until_next_look(45_000), Duration::from_millis(55));
         assert_eq!(until_next_look(95_000), STEP);
-        assert_eq!(until_next_look(400_000), STEP);
+        assert_eq!(until_next_look(100_000), STEP);
+        assert_eq!(until_next_look(116_000), Duration::from_millis(32));
+        assert_eq!(until_next_look(400_000), STEP_MOST);
+    }
+
+    /// The looks a frame of `ms` gets: at every 16 ms before, now further
+    /// apart as it goes on.
+    fn looks_in(ms: u64) -> usize {
+        let (mut at, mut looks) = (0u64, 0);
+        loop {
+            at += until_next_look(at).as_micros() as u64;
+            if at > ms * 1000 {
+                return looks;
+            }
+            if at >= WATCH_FROM.as_micros() as u64 && at <= WATCH_UNTIL.as_micros() as u64 {
+                looks += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_frame_is_looked_at_less_often_as_it_goes_on() {
+        // The last playtest's severe frames: 173 ms on average; its longest
+        // 6.8 s. Before: 5 looks, 4 at 150 ms, and 119 (125 at most).
+        assert_eq!(looks_in(173), 3);
+        assert_eq!(looks_in(150), 3);
+        assert_eq!(looks_in(6_800), 11);
+        // Still a look at once past the watch, and the next a step later.
+        assert_eq!(looks_in(100), 1);
+        assert_eq!(looks_in(116), 2);
     }
 
     #[test]
