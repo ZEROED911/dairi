@@ -983,8 +983,14 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 
 #[cfg(windows)]
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+/// Room for each limit register's thunk: 15 of them fill the block's page.
 #[cfg(windows)]
-const ZERO_THUNK_SIZE: usize = 128;
+const ZERO_THUNK_SIZE: usize = 256;
+/// Bytes from which an aligned zeroing loop's thunk zeroes with one `rep
+/// stosb` instead of eight stores a line: fast-string stores write whole
+/// lines without reading them first, as `clzero` does.
+#[cfg(windows)]
+const ZERO_STRING_FROM: i32 = 2048;
 #[cfg(windows)]
 const THUNK_STATS_PAGE_OFFSET: usize = 4096;
 #[cfg(windows)]
@@ -1140,18 +1146,76 @@ fn build_zero_loop_thunk(
     thunk_offset: usize,
     stats_page_offset: Option<usize>,
 ) -> Vec<u8> {
+    build_zero_loop_thunk_from(limit, thunk_offset, stats_page_offset, ZERO_STRING_FROM)
+}
+
+/// [`build_zero_loop_thunk`], zeroing aligned runs of `string_from` bytes
+/// or more with `rep stosb` (`i32::MAX`: never).
+///
+/// That path keeps what the loop leaves: RAX after the last line, the
+/// other registers, DF and the other flags as they were, then the
+/// arithmetic flags of the last `cmp rax, limit`. RCX, RDI and the flags
+/// wait on the stack meanwhile (below the return address the `call`
+/// pushed: Windows x64 code keeps nothing under RSP). A run that would
+/// pass the top of the address space takes the loop, as before.
+#[cfg(windows)]
+fn build_zero_loop_thunk_from(
+    limit: u8,
+    thunk_offset: usize,
+    stats_page_offset: Option<usize>,
+    string_from: i32,
+) -> Vec<u8> {
     debug_assert!(limit != 0 && limit != 4 && limit < 16);
     let cmp_rex = 0x48u8 | ((limit >> 3) << 2);
     let cmp_modrm = 0xC0u8 | ((limit & 7) << 3);
+    // mov rcx, limit (8B /r: reg rcx, r/m the limit).
+    let mov_rex = 0x48u8 | (limit >> 3);
+    let mov_modrm = 0xC0u8 | (1 << 3) | (limit & 7);
 
-    let mut code = Vec::with_capacity(112);
-    // test al, 0x3f; jnz .unaligned
-    code.extend_from_slice(&[0xA8, 0x3F, 0x75, 0x00]);
-    let jnz_disp_at = code.len() - 1;
+    let mut code = Vec::with_capacity(ZERO_THUNK_SIZE);
+    // test al, 0x3f; jnz .unaligned (rel32)
+    code.extend_from_slice(&[0xA8, 0x3F, 0x0F, 0x85, 0, 0, 0, 0]);
+    let jnz_disp_at = code.len() - 4;
 
     if let Some(stats_off) = stats_page_offset {
         emit_lock_inc_rip(&mut code, thunk_offset, stats_off + THUNK_ALIGNED_HITS_OFFSET);
     }
+
+    // push rcx; mov rcx, limit; sub rcx, rax: the bytes asked for.
+    code.extend_from_slice(&[0x51, mov_rex, 0x8B, mov_modrm, 0x48, 0x29, 0xC1]);
+    // jbe .lines (the limit not above RAX: one line, as the loop does)
+    code.extend_from_slice(&[0x76, 0x00]);
+    let to_lines = [code.len() - 1];
+    // cmp rcx, string_from; jb .lines
+    code.extend_from_slice(&[0x48, 0x81, 0xF9]);
+    code.extend_from_slice(&string_from.to_le_bytes());
+    code.extend_from_slice(&[0x72, 0x00]);
+    let to_lines = [to_lines[0], code.len() - 1];
+    // test rcx, rcx; js .lines (rounding up would wrap)
+    code.extend_from_slice(&[0x48, 0x85, 0xC9, 0x78, 0x00]);
+    let to_lines = [to_lines[0], to_lines[1], code.len() - 1];
+    code.extend_from_slice(&[
+        0x57, // push rdi
+        0x9C, // pushfq
+        0x48, 0x89, 0xC7, // mov rdi, rax
+        0x48, 0x83, 0xC1, 0x3F, // add rcx, 63
+        0x48, 0x83, 0xE1, 0xC0, // and rcx, -64: whole lines
+        0x31, 0xC0, // xor eax, eax
+        0xFC, // cld
+        0xF3, 0xAA, // rep stosb
+        0x48, 0x89, 0xF8, // mov rax, rdi: after the last line
+        0x9D, // popfq
+        0x5F, // pop rdi
+        0x59, // pop rcx
+    ]);
+    code.extend_from_slice(&[cmp_rex, 0x39, cmp_modrm]);
+    code.push(0xC3);
+    let lines = code.len();
+    for at in to_lines {
+        code[at] = (lines - (at + 1)) as u8;
+    }
+    // .lines: pop rcx
+    code.push(0x59);
 
     let aligned_start = code.len();
     code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]);
@@ -1165,8 +1229,8 @@ fn build_zero_loop_thunk(
     code.push(0xC3);
 
     let unaligned_entry = code.len();
-    let jnz_rel = (unaligned_entry as isize) - ((jnz_disp_at as isize) + 1);
-    code[jnz_disp_at] = jnz_rel as i8 as u8;
+    let jnz_rel = (unaligned_entry - (jnz_disp_at + 4)) as i32;
+    code[jnz_disp_at..jnz_disp_at + 4].copy_from_slice(&jnz_rel.to_le_bytes());
     if let Some(stats_off) = stats_page_offset {
         emit_lock_inc_rip(
             &mut code,
@@ -1412,6 +1476,156 @@ mod clzero_patch_tests {
         assert_eq!(&buf[25..29], &i32::try_from(expected_rel).unwrap().to_le_bytes());
         assert_eq!(&buf[29..36], &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(&buf[5..17], &loop_bytes);
+    }
+
+    /// One thunk's code in a page of its own, executable: the page.
+    #[cfg(target_arch = "x86_64")]
+    fn executable(code: &[u8]) -> *mut u8 {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+        // SAFETY: a fresh page of our own, written then made executable.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old), 0);
+            FlushInstructionCache(GetCurrentProcess(), page as _, 4096);
+            page
+        }
+    }
+
+    /// Calls the thunk at `thunk` (its limit register `reg`: RCX, RDX or
+    /// RDI) with RAX `start` and the limit `limit`, the other registers
+    /// holding marks: RAX after, the limit register after, the marks after,
+    /// and the flags after.
+    #[cfg(target_arch = "x86_64")]
+    fn call_thunk(thunk: usize, reg: u8, start: u64, limit: u64) -> (u64, u64, [u64; 3], u64) {
+        const MARKS: [u64; 3] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC];
+        let (mut rax, mut rcx, mut rdx, mut rdi, mut r8) = (start, MARKS[0], MARKS[1], MARKS[2], 0x1234_5678_9ABC_DEF0u64);
+        match reg {
+            1 => rcx = limit,
+            2 => rdx = limit,
+            7 => rdi = limit,
+            _ => unreachable!(),
+        }
+        let flags: u64;
+        // SAFETY: the thunk zeroes `[start, limit)` rounded to lines, which
+        // the callers own, and changes only RAX and the flags.
+        unsafe {
+            std::arch::asm!(
+                "call r11",
+                "pushfq",
+                "pop {flags}",
+                flags = out(reg) flags,
+                in("r11") thunk,
+                inout("rax") rax,
+                inout("rcx") rcx,
+                inout("rdx") rdx,
+                inout("rdi") rdi,
+                inout("r8") r8,
+            );
+        }
+        assert_eq!(r8, 0x1234_5678_9ABC_DEF0);
+        let (limit_after, marks) = match reg {
+            1 => (rcx, [MARKS[0], rdx, rdi]),
+            2 => (rdx, [rcx, MARKS[1], rdi]),
+            _ => (rdi, [rcx, rdx, MARKS[2]]),
+        };
+        (rax, limit_after, marks, flags)
+    }
+
+    /// Aligned runs on each side of [`ZERO_STRING_FROM`], limits not on a
+    /// line and limits not above the start, with the limit in each register
+    /// the string path borrows: the bytes, RAX, the registers and the flags
+    /// are the loop's.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn string_zeroing_leaves_what_the_loop_leaves() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+        const CF_BIT: u64 = 1;
+        const ZF_BIT: u64 = 1 << 6;
+        const DF_BIT: u64 = 1 << 10;
+        const SPAN: usize = 1 << 20;
+        // SAFETY: a fresh buffer of our own, freed at the end.
+        let buf = unsafe { VirtualAlloc(std::ptr::null(), SPAN, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
+        assert!(!buf.is_null());
+        // SAFETY: the buffer just allocated, SPAN bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(buf, SPAN) };
+        let from = ZERO_STRING_FROM as u64;
+        let asked: [i64; 12] = [64, 100, from as i64 - 64, from as i64 - 1, from as i64, from as i64 + 1, 4096, 64 * 1000 + 5, 300_000, 0, -64, -4096];
+        for reg in [1u8, 2, 7] {
+            let page = executable(&build_zero_loop_thunk(reg, 0, None));
+            for &n in &asked {
+                bytes.fill(0xA5);
+                let start = buf as u64 + 4096;
+                let limit = start.wrapping_add_signed(n);
+                let lines = if limit > start { (limit - start).div_ceil(64) } else { 1 };
+                let (rax, limit_after, marks, flags) = call_thunk(page as usize, reg, start, limit);
+                let end = start + 64 * lines;
+                assert_eq!(rax, end, "reg {reg} asked {n}");
+                assert_eq!(limit_after, limit, "reg {reg} asked {n}");
+                // (The limit register's place holds its mark: it was checked above.)
+                assert_eq!(
+                    marks,
+                    [0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC],
+                    "reg {reg} asked {n}"
+                );
+                assert_eq!(flags & CF_BIT, 0, "reg {reg} asked {n}");
+                assert_eq!(flags & ZF_BIT != 0, end == limit, "reg {reg} asked {n}");
+                assert_eq!(flags & DF_BIT, 0);
+                let (a, b) = ((start - buf as u64) as usize, (end - buf as u64) as usize);
+                assert!(bytes[..a].iter().all(|&x| x == 0xA5), "reg {reg} asked {n}: before");
+                assert!(bytes[a..b].iter().all(|&x| x == 0), "reg {reg} asked {n}: the lines");
+                assert!(bytes[b..].iter().all(|&x| x == 0xA5), "reg {reg} asked {n}: after");
+            }
+            // SAFETY: the thunk's page, no longer called.
+            unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+        }
+        // SAFETY: the buffer, no longer used.
+        unsafe { VirtualFree(buf as _, 0, MEM_RELEASE) };
+    }
+
+    /// `cargo test --release -p larp-loader --lib timing_of_zeroing_thunks -- --ignored --nocapture`:
+    /// a title's aligned zeroing loop through the thunk, eight stores a line
+    /// against `rep stosb` from [`ZERO_STRING_FROM`].
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn timing_of_zeroing_thunks() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+        const SPAN: usize = 64 << 20;
+        // SAFETY: a fresh buffer of our own, freed at the end.
+        let buf = unsafe { VirtualAlloc(std::ptr::null(), SPAN, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
+        assert!(!buf.is_null());
+        // SAFETY: the buffer just allocated: every page touched once.
+        unsafe { std::ptr::write_bytes(buf, 1, SPAN) };
+        let lines = executable(&build_zero_loop_thunk_from(2, 0, None, i32::MAX));
+        let string = executable(&build_zero_loop_thunk(2, 0, None));
+        for size in [1024usize, 2048, 4096, 16 << 10, 64 << 10, 1 << 20, 16 << 20, 64 << 20] {
+            let rounds = ((1usize << 30) / size).clamp(8, 200_000);
+            let time = |thunk: *mut u8| {
+                let started = std::time::Instant::now();
+                for _ in 0..rounds {
+                    call_thunk(thunk as usize, 2, buf as u64, buf as u64 + size as u64);
+                }
+                started.elapsed().as_secs_f64() / rounds as f64
+            };
+            let (before, now) = (time(lines), time(string));
+            println!(
+                "{:>9} B: eight stores a line {:>10.1} ns ({:>5.1} GB/s), rep stosb {:>10.1} ns ({:>5.1} GB/s)",
+                size,
+                before * 1e9,
+                size as f64 / before / 1e9,
+                now * 1e9,
+                size as f64 / now / 1e9
+            );
+        }
+        // SAFETY: the pages, no longer used.
+        unsafe {
+            VirtualFree(lines as _, 0, MEM_RELEASE);
+            VirtualFree(string as _, 0, MEM_RELEASE);
+            VirtualFree(buf as _, 0, MEM_RELEASE);
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
