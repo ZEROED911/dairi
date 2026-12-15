@@ -1,5 +1,73 @@
 # Changelog
 
+## 1.9.0
+
+A systems release: less locking and fewer kernel calls on the threads
+that record and submit, a faster title zeroing path on CPUs without
+`CLZERO`, HDR taken from the display the game is on, and a fuller F9
+panel. Timings are from release builds on a Ryzen 7 4800H. No field run
+is in these notes yet.
+
+### Title Memory
+- **Reads of title memory in place take no lock while no remap is
+  pending.** Every in-place read used to register in one global mutex
+  and take it again on release. Now each thread publishes its read in a
+  slot of its own, and a change of mapping counts itself pending before
+  it scans the slots, so one side always sees the other. With 8 threads,
+  holding and releasing a read went from 253-256 ns to 15-18 ns. Reads
+  during a remap, a second read on one thread, and threads past 256
+  still take the old locked path.
+- **Small in-place reads use an overlapping-move routine.** Reads of
+  0-64 bytes went from about 12 ns to 1.9-2.7 ns. The AVX2 routine's
+  last 0-31 bytes are now one 32-byte move ending at the range's end.
+  Faults still fall back to the kernel read.
+- **A close's table fills are read under one guarded span.** Each fill
+  took three process-wide locks; now the span is checked once and the
+  fills are copied with no lock. A span that is too wide or not fully
+  shown goes fill by fill as before.
+- **Write journals in flat 64 MiB stripes.** The page journal and the
+  4 KiB sub-page journal were ordered maps that never shrank. They are
+  now flat per-stripe arrays: a journal note went from 145.2 ns to
+  13.6 ns.
+
+### Title Code
+- **Patched `CLZERO` loops zero large aligned runs with `rep stosb`.**
+  This applies on hosts without `CLZERO` (Intel and older AMD). The
+  native thunk wrote each 64-byte line with eight 8-byte stores. From
+  2 KiB it now uses one fast-string store, which writes whole lines as
+  `CLZERO` does, and leaves the same registers and flags as the loop:
+  2 KiB 60.8 to 35.4 ns, 64 KiB 1.92 to 0.50 us, 1 MiB 31.0 to
+  13.3 us. Clears that run at DRAM speed are unchanged on this CPU.
+  Shorter, unaligned and wrapping runs keep the old loops.
+
+### Frame Preparation
+- **Copy heaps are made off the lock, and the next one ahead.** Threads
+  no longer wait on the slab lock during a 1-3 ms `CreateHeap`. Once a
+  heap is half full, the next is made on a thread of its own, within
+  the same budget.
+- **A wave's GPU detiles are recorded together.** The barriers are now
+  one call before the wave's dispatches, one to copy source and one
+  back to common, and the pass is bound once, instead of three barrier
+  calls and a pass bind per level.
+- **The heap pass no longer looks at a slot twice.** Making a written
+  slot's view used to name the slot again for the next pass.
+
+### Display
+- **HDR follows the display the game is on.** The HDR10 decision and the
+  display's luminance range came from the first HDR display found. On a
+  PC with an HDR display beside an SDR one, the game could get HDR10 on
+  the SDR display, or another display's peak nits. They now come from
+  the display that holds the game's window (or the primary before any
+  window), then the old rule.
+
+### Overlay
+- **F9 panel groups, pacing evenness, upscaler and commit rows.** New:
+  - thin rules between the panel's groups;
+  - "pacing N% even": frames within 8% of their median, green from 90%,
+    amber under 75%;
+  - the upscaler and frame generator in use;
+  - the process's commit charge beside its resident memory.
+
 ## 1.8.0
 
 A correctness release for descriptors the layer made wrong or left null,
