@@ -1137,15 +1137,23 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
     }
 }
 
+/// How often the list of creations is appended to: every 2 s while the
+/// title is held (the workers make hundreds a second then, and a start
+/// that is closed or killed keeps all but the last 2 s of them listed),
+/// else every 20 s.
+fn save_every_ms(held: bool) -> u64 {
+    if held { 2_000 } else { 20_000 }
+}
+
 /// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
+/// every 20 s (2 s while the title is held, [`save_every_ms`]), when the title created pipelines the list lacks or
 /// entries were written since the last time, the writer appends to the
 /// list and says the counts.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    if now < LAST.load(Relaxed) + save_every_ms(super::make::startup_active()) {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
@@ -1235,6 +1243,12 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_of_creations_is_saved_every_two_seconds_while_the_title_is_held() {
+        assert_eq!(save_every_ms(true), 2_000);
+        assert_eq!(save_every_ms(false), 20_000);
+    }
 
     #[test]
     fn a_full_writer_queue_no_longer_drops_worker_or_title_blobs() {

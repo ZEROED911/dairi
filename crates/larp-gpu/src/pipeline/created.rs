@@ -717,6 +717,51 @@ mod tests {
         std::fs::remove_dir(dir)
     }
 
+    const KILLED_APPENDS: usize = 30;
+    const KILLED_CHILD: &str = "LARP_TEST_CREATED_KILLED_WRITER";
+
+    #[test]
+    fn appends_made_before_the_process_is_terminated_are_listed_after_it() -> std::io::Result<()> {
+        if let Ok(dir) = std::env::var(KILLED_CHILD) {
+            // The child: 30 saves of a few bodies each, as the held
+            // title's saves every 2 s, then waits to be killed.
+            let dir = std::path::PathBuf::from(dir);
+            let path = dir.join(SHADERS_FILE);
+            let mut whole = 0;
+            for save in 0..KILLED_APPENDS {
+                let bodies: Vec<Vec<u8>> = (0..4).map(|i| format!("shader {save} {i}").into_bytes()).collect();
+                whole = append(&path, whole, SHADERS_TAG, bodies.iter().map(Vec::as_slice))?;
+            }
+            std::fs::write(dir.join("written"), b"")?;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-created-killed-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "pipeline::created::tests::appends_made_before_the_process_is_terminated_are_listed_after_it"])
+            .args(["--nocapture", "--test-threads=1"])
+            .env(KILLED_CHILD, &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let began = std::time::Instant::now();
+        while !dir.join("written").exists() {
+            assert!(began.elapsed().as_secs() < 60, "the writer never finished");
+            assert!(child.try_wait()?.is_none(), "the writer exited before it was killed");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // TerminateProcess: nothing of the child's is flushed or closed.
+        child.kill()?;
+        child.wait()?;
+        let indexed = load_disk(&dir)?;
+        assert_eq!(indexed.shaders.len(), KILLED_APPENDS * 4);
+        assert_eq!(indexed.shaders_whole, std::fs::metadata(dir.join(SHADERS_FILE))?.len());
+        std::fs::remove_dir_all(dir)
+    }
+
     #[test]
     fn append_replaces_an_incomplete_tail_and_writes_the_tag_once() -> std::io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
