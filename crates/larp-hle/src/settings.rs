@@ -352,7 +352,7 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// Legacy LarpCity `settings.ini` keys that DAIRI intentionally ignores without
 /// spamming `WARN` lines on every startup.
 fn is_legacy_ignored_key(key: &str) -> bool {
-    matches!(key.trim().to_ascii_lowercase().as_str(), "language" | "exposure" | "nvapi_cvv")
+    larp_game::settings::retired(key)
 }
 
 pub fn load(path: PathBuf) {

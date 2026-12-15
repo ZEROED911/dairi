@@ -175,7 +175,10 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             continue;
         };
         let Some(def) = defs.get(key) else {
-            out.push(line.to_owned());
+            // A key no release reads any more goes; one of a newer release stays.
+            if !title::retired(key) {
+                out.push(line.to_owned());
+            }
             continue;
         };
 
@@ -296,6 +299,7 @@ mod tests {
             "taa = default ; existing note\r\n",
             "upscaler_mode = 0.5\r\n",
             "newer_key = setting\r\n",
+            "neural_rendering = on\r\n",
             "[untested]\r\n",
             "water_quality = high\r\n",
         );
@@ -313,6 +317,8 @@ mod tests {
             assert!(updated.contains(comment));
         }
         assert!(updated.contains("newer_key = setting"));
+        // A retired key is dropped from the file.
+        assert!(!updated.contains("neural_rendering"));
         assert_eq!(loaded["water_quality"], "high");
         assert_eq!(loaded["frame_rate"], "30");
         assert_eq!(loaded, load(temp.path()).unwrap());

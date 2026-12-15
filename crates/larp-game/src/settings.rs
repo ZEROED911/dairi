@@ -355,6 +355,19 @@ const fn untested(
 /// presentation decides on this host (adapter and output, the other
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
 /// fields (the layer's swap chain is not an HDR one).
+/// Keys an earlier release wrote to `settings.ini` that no option reads
+/// now: the layer passes over them without a warning, and the launcher
+/// drops them when it rewrites the file. Both read this one list (the
+/// launcher includes this file). `neural_rendering` was written by an
+/// earlier launcher and warned at every start (Machine B's log, twice).
+pub const RETIRED_KEYS: &[&str] = &["language", "exposure", "nvapi_cvv", "neural_rendering"];
+
+/// Whether `key` is one of [`RETIRED_KEYS`] (any case, spaces trimmed).
+pub fn retired(key: &str) -> bool {
+    let key = key.trim();
+    RETIRED_KEYS.iter().any(|r| r.eq_ignore_ascii_case(key))
+}
+
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "resolution",
@@ -832,6 +845,15 @@ pub const SETTINGS: &[Setting] = &[
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_option_reads_a_retired_key_and_the_retired_ones_are_known() {
+        for def in super::SETTINGS {
+            assert!(!super::retired(def.key), "{} is an option and retired", def.key);
+        }
+        assert!(super::retired("neural_rendering"));
+        assert!(super::retired(" Neural_Rendering "));
+        assert!(!super::retired("frame_generation"));
+    }
     use super::*;
 
     fn lines(text: &str, width: usize) -> usize {
