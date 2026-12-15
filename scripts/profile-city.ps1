@@ -60,8 +60,16 @@ function Invoke-Wpr([string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "wpr $($Arguments[0]) failed with exit code $LASTEXITCODE." }
 }
 
+function Stop-Wpr {
+    # wpr -cancel prints to stderr when nothing is recording; with
+    # $ErrorActionPreference = 'Stop', Windows PowerShell 5.1 turns that into an error.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $wpr.Source -cancel *> $null } finally { $ErrorActionPreference = $previous }
+}
+
 # A recording left running by an earlier run would refuse the start.
-& $wpr.Source -cancel 2>$null | Out-Null
+Stop-Wpr
 
 Invoke-Wpr @('-start', 'CPU', '-start', 'GPU', '-filemode')
 $stopped = $false
@@ -76,7 +84,7 @@ try {
     $stopped = $true
 } finally {
     if (-not $stopped) {
-        & $wpr.Source -cancel 2>$null | Out-Null
+        Stop-Wpr
     }
 }
 
