@@ -1038,6 +1038,23 @@ struct Context {
 /// were not the title's.
 static CREATED: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// The longest a feature took the driver to make, in microseconds.
+static MAKE_MOST_US: AtomicU64 = AtomicU64::new(0);
+
+/// A feature took `us` to make: keeps the longest.
+fn note_make(us: u64) -> u64 {
+    MAKE_MOST_US.fetch_max(us, Relaxed).max(us)
+}
+
+/// The longest a feature took the driver to make since the start, in ms
+/// (the session summary's `dlss_feature_make_most_ms`). The title's change
+/// of upscaler mode resets its frame and has the feature made again: on
+/// Machine B the reset came 788-803 ms before the feature was made and
+/// each was followed by a hitch of 1,214-1,625 ms (launcher1.log
+/// 3232-3238, 3243-3248, 3768-3772); this says the driver's share.
+pub(crate) fn feature_make_most_ms() -> u64 {
+    MAKE_MOST_US.load(Relaxed).saturating_add(500) / 1000
+}
 static FORCED: AtomicU64 = AtomicU64::new(0);
 /// Since the last report: evaluations, failed evaluations or creations,
 /// resets asked, dispatches with nothing recorded (no host list or
@@ -1458,8 +1475,11 @@ fn make_feature(
     } else {
         "right before the DLSS feature is made"
     });
+    let making = std::time::Instant::now();
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
+    let make_us = u64::try_from(making.elapsed().as_micros()).unwrap_or(u64::MAX);
+    note_make(make_us);
     memory(if packed.is_some() {
         "right after the DLSS Ray Reconstruction feature is made"
     } else {
@@ -1490,6 +1510,7 @@ fn make_feature(
         flags = format_args!("{flags:#x}"),
         ray_reconstruction = packed.is_some(),
         packed_roughness = packed,
+        ms = format_args!("{:.1}", make_us as f64 / 1000.0),
         "DLSS: feature made"
     );
     Some(Feature {
@@ -2603,6 +2624,15 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_longest_feature_make_is_kept_and_said_in_whole_ms() {
+        // The tests of this module make no feature: only these notes.
+        super::note_make(120_400);
+        assert_eq!(super::note_make(80_000), 120_400, "a shorter make does not lower it");
+        assert_eq!(super::note_make(640_600), 640_600);
+        assert_eq!(super::feature_make_most_ms(), 641);
+    }
+
     use super::{
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure, ngx_quality, quality_fallback,
