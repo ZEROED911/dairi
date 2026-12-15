@@ -1716,11 +1716,20 @@ pub fn wait_until_all_made() {
     let mut last_finished = FINISHED.load(Ordering::Relaxed);
     let mut last_progress = Instant::now();
     let mut timed_out = false;
+    let finished_at_start = last_finished;
+    let mut said = Instant::now();
+    let mut said_any = false;
     while (LISTED_STARTED.load(Ordering::Acquire) && !LISTED_QUEUED.load(Ordering::Acquire))
         || WAITING.load(Ordering::Relaxed) > 0
     {
         let w = WAITING.load(Ordering::Relaxed);
         let f = FINISHED.load(Ordering::Relaxed);
+        if w > 0 && said.elapsed() >= Duration::from_secs(1) {
+            said = Instant::now();
+            said_any = true;
+            let done = f.saturating_sub(finished_at_start);
+            println!("{}", progress_line(done, w, began.elapsed()));
+        }
         if LISTED_QUEUED.load(Ordering::Acquire)
             && watchdog_stalled(w, f, &mut last_finished, &mut last_progress, Instant::now(), timeout)
         {
@@ -1739,6 +1748,10 @@ pub fn wait_until_all_made() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    if said_any {
+        let done = FINISHED.load(Ordering::Relaxed).saturating_sub(finished_at_start);
+        println!("{}", progress_line(done, 0, began.elapsed()));
+    }
     AT_PHASES.store(false, Ordering::Release);
     wake_all();
     sync_driver_compiler_priority(false);
@@ -1751,6 +1764,21 @@ pub fn wait_until_all_made() {
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
+}
+
+/// The line the launcher reads while the title is held (`PROGRESS
+/// <done>/<total>`, the launcher's format): pipelines made since the hold
+/// began of those made and still waiting, and the seconds left at the rate
+/// so far (once 5 s have gone by, so the first bursts of blobs loaded from
+/// disk do not promise a short wait).
+fn progress_line(done: u64, waiting: u64, elapsed: Duration) -> String {
+    let total = done.saturating_add(waiting);
+    let secs = elapsed.as_secs_f64();
+    let eta = (secs >= 5.0 && done > 0).then(|| (waiting as f64 * secs / done as f64).ceil() as u64);
+    match eta {
+        Some(eta) => format!("PROGRESS {done}/{total} pipelines eta_s={eta}"),
+        None => format!("PROGRESS {done}/{total} pipelines"),
+    }
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -2912,6 +2940,19 @@ mod tests {
         assert_eq!(effective_compile_slots(1, Some(0)), 1);
         assert_eq!(effective_compile_slots(0, None), 1);
         assert_eq!(effective_compile_slots(0, Some(0)), 1);
+    }
+
+    #[test]
+    fn the_held_title_says_its_progress_and_time_left_to_the_launcher() {
+        let secs = Duration::from_secs;
+        // The first seconds: no time left promised.
+        assert_eq!(progress_line(900, 80_000, secs(2)), "PROGRESS 900/80900 pipelines");
+        assert_eq!(progress_line(0, 80_583, secs(30)), "PROGRESS 0/80583 pipelines");
+        // Machine B's first start: 80,583 pipelines in 1,913 s, about 42 a
+        // second; 600 s in at that rate, 55,349 left is 1,317 s.
+        assert_eq!(progress_line(25_234, 55_349, secs(600)), "PROGRESS 25234/80583 pipelines eta_s=1317");
+        // Done: nothing left.
+        assert_eq!(progress_line(80_583, 0, secs(1_913)), "PROGRESS 80583/80583 pipelines eta_s=0");
     }
 
     #[test]

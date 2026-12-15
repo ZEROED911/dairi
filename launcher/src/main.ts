@@ -259,6 +259,15 @@ function formatDuration(ms: number): string {
   return hours > 0 ? `${pad(hours)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`
 }
 
+/** While the title is held for its first pipelines: the share made and,
+ * once the game can tell, the time left; empty once they are all made. */
+function heldProgress(p: ProcessStatus): string {
+  if (p.done == null || p.total == null || p.total <= 0 || p.done >= p.total) return ''
+  const pct = Math.round((p.done / p.total) * 100)
+  const left = p.etaS != null ? ` · ${t('{0} left', formatDuration(p.etaS * 1000))}` : ''
+  return t('Building pipelines {0}%', String(pct)) + left
+}
+
 function formatTimestamp(): string {
   const d = new Date()
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -724,7 +733,9 @@ function updateTopbarLiveChip(): void {
     chip.hidden = false
     const label = el('topbar-live-label')
     if (label) {
-      if (process.kind === 'play') {
+      if (process.kind === 'play' && heldProgress(process)) {
+        label.textContent = heldProgress(process)
+      } else if (process.kind === 'play') {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
         label.textContent = t('Running {0}{1}', elapsed, fpsPart)
@@ -842,7 +853,9 @@ function updateChrome(): void {
       statusText.textContent = t('Stopping…')
     } else if (process?.active) {
       statusDot.classList.add('live')
-      if (process.kind === 'play') {
+      if (process.kind === 'play' && heldProgress(process)) {
+        statusText.textContent = heldProgress(process)
+      } else if (process.kind === 'play') {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         statusText.textContent = t('Running · {0}', elapsed)
       } else if (process.kind === 'shaders') {

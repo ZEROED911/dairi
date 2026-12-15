@@ -55,6 +55,8 @@ struct Status {
     message: String,
     done: Option<u64>,
     total: Option<u64>,
+    /// Seconds left of the title's pipelines while it is held, by its rate.
+    eta_s: Option<u64>,
     failed: bool,
     crash_report: Option<CrashReport>,
 }
@@ -690,6 +692,16 @@ pub(crate) fn apply_safe_mode_overrides(child: &mut Command) {
         .env("LARP_SUBMIT_AHEAD", "0");
 }
 
+/// The seconds left a `PROGRESS` line of the held title gives (`eta_s=`).
+fn eta(text: &str) -> Option<u64> {
+    let text = text.trim();
+    text.strip_prefix("PROGRESS ")?
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("eta_s="))?
+        .parse()
+        .ok()
+}
+
 fn progress(text: &str) -> Option<(u64, u64)> {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix("PROGRESS ") {
@@ -831,6 +843,7 @@ impl Runner {
                 message: String::new(),
                 done: None,
                 total: None,
+                eta_s: None,
                 failed: false,
                 crash_report: None,
             },
@@ -1073,6 +1086,15 @@ impl Runner {
                         || lower.contains("unknown command")
                         || lower.contains("unexpected argument")
                         || lower.contains("unknown subcommand"));
+                if output.status.kind == Kind::Play
+                    && let Some((done, total)) = progress(&line.text)
+                {
+                    // The title held while its pipelines are made.
+                    output.status.done = Some(done);
+                    output.status.total = Some(total);
+                    output.status.eta_s = eta(&line.text);
+                    update = Some(line.text.clone());
+                }
                 if output.status.kind == Kind::Shaders {
                     if let Some((done, total)) = progress(&line.text) {
                         output.status.done = Some(done);
@@ -1814,6 +1836,12 @@ mod tests {
             Some((59, 60))
         );
         assert_eq!(progress("PROGRESS 0/0"), None);
+        // The held title's line.
+        let held = "PROGRESS 25234/80583 pipelines eta_s=1317";
+        assert_eq!(progress(held), Some((25_234, 80_583)));
+        assert_eq!(eta(held), Some(1_317));
+        assert_eq!(eta("PROGRESS 900/80900 pipelines"), None);
+        assert_eq!(eta("programs 59 translated of 60 eta_s=4"), None);
         assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
     }
 

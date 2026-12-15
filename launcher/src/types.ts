@@ -268,6 +268,7 @@ export interface ProcessStatus {
   message: string
   done: number | null
   total: number | null
+  etaS?: number | null
   failed: boolean
   crashReport?: CrashReport | null
 }
