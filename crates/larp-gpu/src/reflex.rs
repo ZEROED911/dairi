@@ -424,7 +424,9 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 /// own report (input sample to display) is not read: its layout is not in
 /// this tree.
 pub(crate) struct Latency {
-    /// By [`LATENCY_STEP_US`] up to the last, which holds every longer one.
+    /// By [`LATENCY_STEP_US`] to [`LATENCY_FINE_US`], then by
+    /// [`LATENCY_COARSE_STEP_US`] to [`LATENCY_TOP_US`]; the last holds
+    /// every longer one ([`Latency::bucket`]).
     buckets: [AtomicU64; LATENCY_BUCKETS],
     count: AtomicU64,
     sum_us: AtomicU64,
@@ -432,7 +434,16 @@ pub(crate) struct Latency {
 }
 
 const LATENCY_STEP_US: u64 = 250;
-const LATENCY_BUCKETS: usize = 1000;
+/// The fine buckets end here. The v2.2.0 histogram ended here too, and a
+/// session with more than 1% of its frames past it said its longest frame
+/// as its 99th percentile (`latency_p99_ms=1386` = `latency_most_ms`).
+const LATENCY_FINE_US: u64 = 250_000;
+const LATENCY_COARSE_STEP_US: u64 = 10_000;
+/// Past this, the last bucket: the 99th percentile is said as the longest.
+const LATENCY_TOP_US: u64 = 4_000_000;
+const LATENCY_FINE: usize = (LATENCY_FINE_US / LATENCY_STEP_US) as usize;
+const LATENCY_BUCKETS: usize =
+    LATENCY_FINE + ((LATENCY_TOP_US - LATENCY_FINE_US) / LATENCY_COARSE_STEP_US) as usize + 1;
 
 impl Latency {
     pub(crate) const fn new() -> Latency {
@@ -444,8 +455,27 @@ impl Latency {
         }
     }
 
+    /// The bucket of `us`.
+    fn bucket(us: u64) -> usize {
+        if us < LATENCY_FINE_US {
+            (us / LATENCY_STEP_US) as usize
+        } else {
+            let coarse = (us - LATENCY_FINE_US) / LATENCY_COARSE_STEP_US;
+            LATENCY_FINE + usize::try_from(coarse).unwrap_or(usize::MAX).min(LATENCY_BUCKETS - 1 - LATENCY_FINE)
+        }
+    }
+
+    /// The top of bucket `at` (below the last).
+    fn top(at: usize) -> u64 {
+        if at < LATENCY_FINE {
+            (at as u64 + 1) * LATENCY_STEP_US
+        } else {
+            LATENCY_FINE_US + (at - LATENCY_FINE + 1) as u64 * LATENCY_COARSE_STEP_US
+        }
+    }
+
     pub(crate) fn record(&self, us: u64) {
-        let at = usize::try_from(us / LATENCY_STEP_US).unwrap_or(usize::MAX).min(LATENCY_BUCKETS - 1);
+        let at = Self::bucket(us);
         self.buckets[at].fetch_add(1, Relaxed);
         self.count.fetch_add(1, Relaxed);
         self.sum_us.fetch_add(us, Relaxed);
@@ -470,7 +500,7 @@ impl Latency {
                 seen >= rank
             })
             .filter(|&at| at < LATENCY_BUCKETS - 1)
-            .map_or(most, |at| ((at as u64 + 1) * LATENCY_STEP_US).min(most));
+            .map_or(most, |at| Self::top(at).min(most));
         [self.sum_us.load(Relaxed) / count, p99, most]
     }
 }
@@ -686,6 +716,26 @@ mod latency_tests {
         // Eleven slow ones out of 1,001 move it.
         l.record(80_000);
         assert_eq!(l.summary()[1], 80_000);
+        // A session with 2% of its frames past a quarter second (hitches)
+        // and one of 1.4 s: the 99th percentile is the top of its 10 ms
+        // bucket, not the longest (v2.2.0 said 1,386 ms for both).
+        let hitchy = Latency::new();
+        for _ in 0..980 {
+            hitchy.record(120_000);
+        }
+        for _ in 0..19 {
+            hitchy.record(400_000 + 1_000);
+        }
+        hitchy.record(1_386_000);
+        assert_eq!(hitchy.summary()[1], 410_000);
+        assert_eq!(hitchy.summary()[2], 1_386_000);
+        // Every bucket's top is above what it holds, and the buckets meet.
+        for us in [0, 249, 250, 249_999, 250_000, 259_999, 260_000, 3_999_999] {
+            let at = Latency::bucket(us);
+            assert!(Latency::top(at) > us, "{us}");
+            assert!(at == 0 || Latency::top(at - 1) <= us, "{us}");
+        }
+        assert_eq!(Latency::bucket(4_000_000), super::LATENCY_BUCKETS - 1);
         // Longer than the last bucket: counted there, the longest kept.
         let long = Latency::new();
         long.record(u64::MAX / 2);
