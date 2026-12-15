@@ -182,9 +182,10 @@ extern "system" fn create_status_array(
         "dstorage: status array"
     );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    let waited = (0..capacity).map(|_| AtomicBool::new(false)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray { entries, waited },
     );
     put(out, array)
 }
@@ -211,7 +212,7 @@ extern "system" fn create_queue(
         return E_INVALIDARG;
     };
     let name = text(desc.name);
-    tracing::debug!(
+    tracing::info!(
         source = desc.source_type,
         capacity = desc.capacity,
         priority = desc.priority,
@@ -348,6 +349,10 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    /// The title asked for the entry while it was pending: it is blocked on
+    /// the reads before it ([`Lane::blocked_before`]). Cleared when the
+    /// entry is enqueued again.
+    waited: Box<[AtomicBool]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -356,10 +361,23 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
+    let state = &unsafe { &*this }.state;
+    let result = state
+        .entries
         .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire));
+    if result == E_PENDING
+        && let Some(waited) = state.waited.get(index as usize)
+        && !waited.swap(true, Ordering::AcqRel)
+        && let Some(scheduler) = scheduler()
+    {
+        // The first ask while pending: its reads go first now, and a worker
+        // kept for such reads may start one. Taken under the lock, so a
+        // worker that looked before the flag was set is waiting already.
+        drop(scheduler.lock());
+        scheduler.work.notify_all();
+    }
+    result
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -464,7 +482,15 @@ struct Lanes {
     clock: [u64; 4],
     now: u64,
     lane_now: [u64; 4],
+    /// A lane whose oldest read waited this long offers it next, newest
+    /// first or not ([`Lane::next_read`]).
+    oldest_first_after: std::time::Duration,
 }
+
+/// A read no status the title waits on covers, older than this, goes
+/// before newer ones of its queue: the summary's queue wait target is a
+/// tenth of a second.
+const OLDEST_FIRST_AFTER: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// A queue's requests in the scheduler.
 struct Lane {
@@ -509,6 +535,8 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    /// The title was waiting on a status entry after it when it started.
+    blocked: bool,
 }
 
 // SAFETY: as for `Lane`.
@@ -652,6 +680,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; 4],
                     now: 0,
                     lane_now: [0; 4],
+                    oldest_first_after: OLDEST_FIRST_AFTER,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -673,11 +702,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                 },
                 |n| n.clamp(1, 64),
             );
+        let reserved = reserved_workers(workers);
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
+                let kept = i >= workers - reserved;
                 std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .name(if kept { format!("dstorage {i} blocked") } else { format!("dstorage {i}") })
+                    .spawn(move || work(scheduler, kept))
                     .is_ok()
             })
             .count();
@@ -694,7 +725,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         if overridden.is_some() {
             tracing::info!(workers = started, decode_slots = slots, "dstorage: decode slots set by DAIRI_EXP_DSTORAGE_SLOTS");
         } else {
-            tracing::debug!(workers = started, decode_slots = slots, "dstorage: workers");
+            tracing::info!(workers = started, kept_for_blocked_reads = reserved, decode_slots = slots, "dstorage: workers");
         }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -733,24 +764,33 @@ fn urgent_class(class: usize) -> bool {
     class >= 2
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// Workers that start only reads the title is blocked on, so one is free
+/// for them while the others decode a burst: one in six, at least one when
+/// there are two or more workers. The decode slots stay one per worker.
+fn reserved_workers(workers: usize) -> usize {
+    if workers < 2 { 0 } else { (workers / 6).max(1) }
+}
+
+/// A worker: runs the next read of the most deserving queue; one kept for
+/// blocked reads (`reserved`) runs only those.
+fn work(scheduler: &'static Scheduler, reserved: bool) {
     // Isolate bulk decompression onto E-cores / secondary L3 domain and
     // BELOW_NORMAL priority (opt-out via `DAIRI_BG_PRIORITY=normal`) so
     // streaming bursts never preempt `larp-relay` or title render threads.
     crate::modules::placement::configure_background_worker(true);
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(mut job) = lanes.start_for(reserved) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
-        // A read of a high or real-time queue (the title's world and
-        // vehicle streaming at speed) runs at NORMAL priority, so busy
+        // A read the title is blocked on runs at NORMAL priority, so busy
         // render and translator threads cannot starve it; the rest stay
-        // BELOW_NORMAL.
-        crate::modules::placement::set_background_urgent(urgent_class(job.class));
+        // BELOW_NORMAL. Every late read of both playtests came from a high
+        // or real-time queue (dstorage_reads_late equal to
+        // dstorage_urgent_reads_late), so the class alone raised them all.
+        crate::modules::placement::set_background_urgent(job.blocked);
         let waited = job.queued.elapsed();
         stats::started(job.queued);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -787,7 +827,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         // From its submission to its bytes landed (a mip read's detiled and
         // its copy queued), and how long of that it waited for a worker.
-        larp_gpu::note_dstorage_read(urgent_class(job.class), waited, job.queued.elapsed());
+        larp_gpu::note_dstorage_read(urgent_class(job.class), job.blocked, waited, job.queued.elapsed());
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
@@ -817,14 +857,27 @@ impl Lanes {
     /// smaller front requests from other lanes to bypass, then pauses bypasses
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
+    #[cfg(test)]
     fn start(&mut self) -> Option<Job> {
+        self.start_for(false)
+    }
+
+    /// As [`Lanes::start`], for a worker: one kept for blocked reads
+    /// (`reserved`) starts only a read the title waits on.
+    ///
+    /// Reads the title is blocked on (a status entry after them asked for
+    /// while pending) go first, by the weighted round robin among them;
+    /// then the rest by it, each lane offering its newest read unless its
+    /// oldest has waited [`OLDEST_FIRST_AFTER`] ([`Lane::next_read`]).
+    fn start_for(&mut self, reserved: bool) -> Option<Job> {
+        let after = self.oldest_first_after;
         if let Some(blocked) = self.blocked {
-            let still_front = self
+            let still_next = self
                 .lanes
                 .get(&blocked.lane)
-                .and_then(|l| l.reads.front())
-                .is_some_and(|(seq, ..)| *seq == blocked.seq);
-            if !still_front {
+                .and_then(|l| l.next_read(after))
+                .is_some_and(|(seq, ..)| seq == blocked.seq);
+            if !still_next {
                 self.blocked = None;
             }
         }
@@ -832,15 +885,16 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        // On equal virtual time the higher class goes first.
+        let key = |l: &Lane, seq: u64, waits: bool| (!waits, clock[l.class], std::cmp::Reverse(l.class), l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
+                let (seq, at, waits) = l.next_read(after)?;
+                (waits || !reserved).then(|| (key(l, seq, waits), id, seq, staging_bytes(&l.reads[at].1)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
 
@@ -869,8 +923,8 @@ impl Lanes {
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                    let (seq, at, waits) = l.next_read(after)?;
+                    ((waits || !reserved) && fits(staging_bytes(&l.reads[at].1))).then_some((key(l, seq, waits), id))
                 })
                 .min_by_key(|&(k, _)| k)
                 .map(|(_, id)| id)
@@ -886,7 +940,8 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (_, at, blocked) = lane.next_read(after)?;
+        let (seq, request, queued, into) = lane.reads.remove(at)?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -903,6 +958,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            blocked,
         })
     }
 
@@ -1031,6 +1087,27 @@ impl Lane {
             + self.statuses.len()
             + self.signals.len()
             + self.running.len()
+    }
+
+    /// The sequence number after which no read is waited on: that of the
+    /// last status entry the title asked for while pending.
+    fn blocked_before(&self) -> Option<u64> {
+        self.statuses.iter().rev().find(|(_, s)| s.waited()).map(|&(seq, _)| seq)
+    }
+
+    /// The read this lane offers next: its sequence number, its index in
+    /// `reads` and whether the title waits on it. Its oldest when the
+    /// title waits on that one or it has waited `after`; else its newest
+    /// (the title's latest view of what it needs). A status entry still
+    /// waits for every read before it, whatever their order.
+    fn next_read(&self, after: std::time::Duration) -> Option<(u64, usize, bool)> {
+        let (oldest, _, submitted, _) = self.reads.front()?;
+        let waits = self.blocked_before().is_some_and(|before| *oldest < before);
+        if waits || submitted.elapsed() >= after {
+            return Some((*oldest, 0, waits));
+        }
+        let at = self.reads.len() - 1;
+        Some((self.reads[at].0, at, false))
     }
 
     fn has_earlier_read(&self, seq: u64) -> bool {
@@ -1305,6 +1382,12 @@ impl Status {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
+
+    /// Whether the title has asked for it while pending.
+    fn waited(&self) -> bool {
+        // SAFETY: as in `entry`; `waited` is as long as `entries`.
+        unsafe { &*self.array }.state.waited[self.index as usize].load(Ordering::Acquire)
+    }
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
@@ -1327,6 +1410,10 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
+    // SAFETY: as above; `waited` is as long as `entries`.
+    if let Some(waited) = unsafe { &*array }.state.waited.get(index as usize) {
+        waited.store(false, Ordering::Release);
+    }
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     queue(
@@ -2055,7 +2142,7 @@ mod queue_tests {
     }
 
     #[test]
-    fn only_high_and_real_time_queues_raise_a_worker_to_normal() {
+    fn only_high_and_real_time_queues_count_as_urgent() {
         // Priority -1..=2 maps to class 0..=3 (low, normal, high, real-time).
         assert!(!urgent_class(0));
         assert!(!urgent_class(1));
@@ -2160,6 +2247,8 @@ mod queue_tests {
             clock: [0; 4],
             now: 0,
             lane_now: [0; 4],
+            // Oldest first, as these tests of staging were written for.
+            oldest_first_after: std::time::Duration::ZERO,
         }
     }
 
@@ -2369,14 +2458,84 @@ mod queue_tests {
         assert_eq!(ready[0].value, 42);
     }
 
+    fn test_array(entries: usize) -> Array {
+        let pending = (0..entries).map(|_| AtomicI32::new(S_OK)).collect();
+        let waited = (0..entries).map(|_| AtomicBool::new(false)).collect();
+        Instance::create(Object::new("test status", &STATUS_VTABLE), StatusArray { entries: pending, waited }).cast()
+    }
+
+    fn push_status(lanes: &mut Lanes, id: u64, array: Array, index: u32) {
+        // SAFETY: an array made by `test_array` with more than `index` entries.
+        unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
+        add_ref_instance(array);
+        let status = Status { array, index, submitted: Stamp::now() };
+        lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Status(status));
+        lanes.submit(id);
+    }
+
+    #[test]
+    fn reads_the_title_waits_on_go_first_then_each_queue_newest_first_and_its_status_waits_for_all() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.oldest_first_after = std::time::Duration::from_secs(3600);
+        // A real-time queue with three reads and nothing waited on, and a
+        // low queue with one read and a status entry after it.
+        lanes.lanes.insert(1, Lane::new(2, 16));
+        lanes.lanes.insert(2, Lane::new(-1, 16));
+        let array = test_array(2);
+        for _ in 0..3 {
+            push_read(&mut lanes, 1, 4096);
+        }
+        push_read(&mut lanes, 2, 4096);
+        push_status(&mut lanes, 2, array, 0);
+        push_status(&mut lanes, 1, array, 1);
+        // Nothing waited on: the real-time queue first, its newest read.
+        let newest = lanes.start().expect("a read");
+        assert_eq!((newest.lane, newest.seq, newest.blocked), (1, 2, false));
+        // A worker kept for blocked reads starts none of the others.
+        assert!(lanes.start_for(true).is_none());
+        // The title asks for the low queue's status: its read goes first,
+        // before the real-time queue's, and a kept worker may start it.
+        assert_eq!(status_result(array, 0), E_PENDING);
+        let waited = lanes.start_for(true).expect("the blocked read");
+        assert_eq!((waited.lane, waited.seq, waited.blocked), (2, 3, true));
+        lanes.finish(&waited, Ok(()));
+        assert!(is_complete(array, 0));
+        // The status entry after reads run newest first is written only
+        // once all of them have finished.
+        let middle = lanes.start().expect("a read");
+        assert_eq!((middle.lane, middle.seq), (1, 1));
+        lanes.finish(&newest, Ok(()));
+        lanes.finish(&middle, Ok(()));
+        assert!(!is_complete(array, 1));
+        // Its oldest, past the age guard, comes next all the same.
+        lanes.oldest_first_after = std::time::Duration::ZERO;
+        let oldest = lanes.start().expect("a read");
+        assert_eq!((oldest.lane, oldest.seq, oldest.blocked), (1, 0, true));
+        lanes.finish(&oldest, Ok(()));
+        assert!(is_complete(array, 1));
+        assert!(lanes.start().is_none());
+        release(array);
+    }
+
+    #[test]
+    fn one_worker_in_six_is_kept_for_blocked_reads() {
+        assert_eq!(reserved_workers(1), 0);
+        assert_eq!(reserved_workers(2), 1);
+        assert_eq!(reserved_workers(6), 1);
+        // Both playtest machines ran 12 workers.
+        assert_eq!(reserved_workers(12), 2);
+        assert_eq!(reserved_workers(64), 10);
+    }
+
     #[test]
     fn close_lane_aborts_pending_status_entries_instead_of_leaving_pending() {
         let scheduler = scheduler().expect("scheduler");
         let error_event = Arc::new(AtomicUsize::new(0));
         let entries = vec![AtomicI32::new(E_PENDING)].into_boxed_slice();
+        let waited = vec![AtomicBool::new(false)].into_boxed_slice();
         let array: Array = Instance::create(
             Object::new("test status", &STATUS_VTABLE),
-            StatusArray { entries },
+            StatusArray { entries, waited },
         )
         .cast();
         let id = {

@@ -1859,6 +1859,10 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("dstorage_wait_ms", DSTORAGE_WAITS[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("dstorage_reads_late", DSTORAGE_READS[0].load(Ordering::Relaxed)),
         ("dstorage_urgent_reads_late", DSTORAGE_READS[1].load(Ordering::Relaxed)),
+        ("dstorage_reads", DSTORAGE_READ_KINDS[0].load(Ordering::Relaxed)),
+        ("dstorage_urgent_reads", DSTORAGE_READ_KINDS[1].load(Ordering::Relaxed)),
+        ("dstorage_blocked_reads", DSTORAGE_READ_KINDS[2].load(Ordering::Relaxed)),
+        ("dstorage_blocked_reads_late", DSTORAGE_READ_KINDS[3].load(Ordering::Relaxed)),
         ("dstorage_read_most_ms", DSTORAGE_READS[2].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("dstorage_queue_most_ms", DSTORAGE_READS[3].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("gpu_detiles", crate::detile_gpu::totals()[0]),
@@ -1919,6 +1923,11 @@ static DSTORAGE_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// landing and the longest wait for a worker (microseconds).
 static DSTORAGE_READS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// DirectStorage reads since the start, all of them: from a high or
+/// real-time queue, and of them and late, those the title was blocked on
+/// (a status entry after them asked for while pending).
+static DSTORAGE_READ_KINDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// A read landed this long after the title submitted it shows late: a
 /// quarter second is several frames of a world streaming past at speed.
 const DSTORAGE_READ_LATE: std::time::Duration = std::time::Duration::from_millis(250);
@@ -1927,8 +1936,17 @@ const DSTORAGE_READ_LATE: std::time::Duration = std::time::Duration::from_millis
 /// `queued` for a worker and landed `landed` after its submission: counted
 /// for the session summary (`dstorage_reads_late`, `dstorage_urgent_reads_late`,
 /// `dstorage_read_most_ms`, `dstorage_queue_most_ms`).
-pub fn note_dstorage_read(urgent: bool, queued: std::time::Duration, landed: std::time::Duration) {
+pub fn note_dstorage_read(urgent: bool, blocked: bool, queued: std::time::Duration, landed: std::time::Duration) {
     note_dstorage_read_in(&DSTORAGE_READS, urgent, queued, landed);
+    note_dstorage_read_kind_in(&DSTORAGE_READ_KINDS, urgent, blocked, landed > DSTORAGE_READ_LATE);
+}
+
+/// Counts a read by kind: all, urgent, blocked on, blocked on and late.
+fn note_dstorage_read_kind_in(kinds: &[AtomicU64; 4], urgent: bool, blocked: bool, late: bool) {
+    kinds[0].fetch_add(1, Ordering::Relaxed);
+    kinds[1].fetch_add(u64::from(urgent), Ordering::Relaxed);
+    kinds[2].fetch_add(u64::from(blocked), Ordering::Relaxed);
+    kinds[3].fetch_add(u64::from(blocked && late), Ordering::Relaxed);
 }
 
 fn note_dstorage_read_in(reads: &[AtomicU64; 4], urgent: bool, queued: std::time::Duration, landed: std::time::Duration) {
@@ -18415,6 +18433,30 @@ mod mips_retire_batch_tests {
     }
 
     #[test]
+    fn late_reads_equal_to_urgent_late_reads_means_every_late_read_was_high_or_real_time() {
+        use super::{note_dstorage_read_in, note_dstorage_read_kind_in};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+        let late = [const { AtomicU64::new(0) }; 4];
+        let kinds = [const { AtomicU64::new(0) }; 4];
+        let get = |a: &[AtomicU64; 4]| a.each_ref().map(|r| r.load(Ordering::Relaxed));
+        let ms = Duration::from_millis;
+        // Both playtests: dstorage_reads_late equal to the urgent ones
+        // (Machine A 7,078 and 7,078; Machine B 221,307 and 221,307). A
+        // single late read of a low or normal queue breaks the equality.
+        for (urgent, blocked, landed) in [(true, true, 400), (true, false, 900), (false, false, 10)] {
+            note_dstorage_read_in(&late, urgent, ms(1), ms(landed));
+            note_dstorage_read_kind_in(&kinds, urgent, blocked, ms(landed) > ms(250));
+        }
+        assert_eq!(get(&late)[..2], [2, 2]);
+        assert_eq!(get(&kinds), [3, 2, 1, 1]);
+        note_dstorage_read_in(&late, false, ms(1), ms(300));
+        note_dstorage_read_kind_in(&kinds, false, false, true);
+        assert_eq!(get(&late)[..2], [3, 2]);
+        assert_eq!(get(&kinds), [4, 2, 1, 1]);
+    }
+
+    #[test]
     fn input_poll_gaps_count_late_polls_and_keep_the_longest() {
         use super::note_input_poll_in;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -18478,6 +18520,10 @@ mod mips_retire_batch_tests {
                 "dstorage_wait_ms",
                 "dstorage_reads_late",
                 "dstorage_urgent_reads_late",
+                "dstorage_reads",
+                "dstorage_urgent_reads",
+                "dstorage_blocked_reads",
+                "dstorage_blocked_reads_late",
                 "dstorage_read_most_ms",
                 "dstorage_queue_most_ms",
                 "gpu_detiles",
