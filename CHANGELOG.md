@@ -1,5 +1,74 @@
 # Changelog
 
+## 2.0.0
+
+A latency and evidence release, from the v1.9.0 playtest's dense-city
+driving (RTX 5060 Ti, Ryzen 7 3700X, 1440p, DLSS Quality + RR + frame
+generation; about 20 fps average, entirely CPU-bound: 0.0 ms waiting for
+the GPU). Controller input reaches the title sooner and is no longer at
+the mercy of busy threads. Two waits on the frame's path end sooner. The
+session summary now says why each streaming fallback happened. Timings
+are from release builds on a Ryzen 7 4800H.
+
+**Not fixed here:** the city's low frame rate itself. Its time goes to
+translating 5,000-20,000 draws a frame and to the title's own threads.
+These changes take milliseconds off the waits around that work, not the
+work itself.
+
+**Unit-tested only:** every change below. None has been checked in a
+playtest yet. The summary keys listed under Diagnostics are there so the
+next playtest can check them.
+
+### Input
+- **A pad change wakes the poll thread.** The hub read the host pads
+  every 8 ms, so a press or a steer waited up to 8 ms (4 ms on average)
+  after SDL or the PlayStation HID reader had it. Now both readers wake
+  the poll thread when a pad's state changes, and it reads the pad at
+  most 2 ms after its last poll (at most 500 reads a second while a
+  stick moves). With no change it still polls every 8 ms, for the
+  keyboard and connections.
+- **The input threads run at high priority.** The poll thread, SDL's
+  thread and the PlayStation readers now run at `HIGHEST`. Each wake is
+  microseconds of work. At normal priority, on a CPU kept busy by the
+  title and the translators, a wake could wait for other threads' time
+  slices first.
+
+### Frame Preparation
+- **The fed heap's wait ends when the last writer finishes.** A
+  submission waiting for title threads still copying descriptors slept
+  1 ms at a time once it had spun for 250 us. Now the writer that
+  finishes last wakes it. From a writer's finish to the submission going
+  on: 1 ms sleeps took 559 us median (2,089 us p99); the wake takes
+  16 us (49 us p99). `heapfeed_ms` averaged 2.8 ms a frame in the
+  playtest.
+- **Residency checks skip the paging lock once everything is resident.**
+  While any entry was left in the pending table, every view written and
+  every host submission took the paging lock and asked the fence for its
+  value; writing a view also scanned the table. Now the last value
+  handed out and the fence's value as last seen are kept: at or past it,
+  both go on with no lock, no scan and no wait. Placed textures, which
+  are never paged asynchronously, no longer look at the table at all.
+  The CPU waits that remain are for a title texture still paging, which
+  a list already sent may read.
+
+### Diagnostics
+New keys in the session summary:
+- **Why CPU detiles happen:** `cpu_detiles_loaded`, `_cpu_read`,
+  `_small`, `_tail`, `_format`, `_footprint`, `_layout`. Most of
+  v1.9.0's 1.8 million CPU pieces are not refusals. Loaded textures are
+  detiled whole by the CPU by design, and every chain's small levels and
+  tail are CPU pieces too. Each piece is cheap: a whole BC1 1024x1024
+  chain in 64 KiB blocks detiles in 37 us.
+- **Why textures are made inline:** `mips_inline_queued` (still with
+  the makers ahead), `mips_early_held_back` and `mips_early_full`.
+- **What residency costs:** `residency_cpu_wait_ms`, the time the
+  remaining residency CPU waits took.
+- **How late DirectStorage reads land:** `dstorage_reads_late` and
+  `dstorage_urgent_reads_late` (more than 250 ms from submission to
+  landing), `dstorage_read_most_ms` and `dstorage_queue_most_ms`.
+- **Whether the input poll is held up:** `input_polls_late` and
+  `input_poll_gap_most_ms`.
+
 ## 1.9.0
 
 A systems release: less locking and fewer kernel calls on the threads
