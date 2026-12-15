@@ -531,7 +531,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation_min_base_fps",
         page: Page::Picture,
         label: "Frame generation floor",
-        about: "Frame generation pauses while the title's own frame rate stays under this, and resumes once it is 15% over it. Under about 40 each frame held back for the pictures between adds 25 ms or more before the pad shows on screen. 40 by default.",
+        about: "Frame generation pauses while the title's own frame rate stays under this, and resumes once it is 15% over it. Under about 40 each frame held back for the pictures between adds 25 ms or more before the pad shows on screen; pausing keeps the pad quick and shows fewer frames. Off by default: generation keeps running at any frame rate.",
         target: Target::FrameGenerationMinBaseFps,
         choices: &[c("off", 0.0), c("30", 30.0), c("40", 40.0), c("50", 50.0), c("60", 60.0)],
         when: When::Now,

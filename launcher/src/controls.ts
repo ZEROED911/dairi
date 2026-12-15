@@ -621,9 +621,9 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '4x', label: '4×' },
   ],
   frame_generation_min_base_fps: [
-    { value: 'default', label: '40', matches: ['default', '40'] },
-    { value: 'off', label: 'Off' },
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
     { value: '30', label: '30' },
+    { value: '40', label: '40' },
     { value: '50', label: '50' },
     { value: '60', label: '60' },
   ],
