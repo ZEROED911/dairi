@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  A narrow recording profile for scripts\profile-city.ps1: CPU samples with
+  stacks, and context switches with stacks (who a thread waited for and who
+  woke it). No disk, network, GPU or registry providers: the trace is a
+  fraction of the size the stock CPU and GPU profiles write.
+-->
+<WindowsPerformanceRecorder Version="1.0">
+  <Profiles>
+    <SystemCollector Id="DairiSystem" Name="NT Kernel Logger">
+      <BufferSize Value="1024" />
+      <Buffers Value="192" />
+    </SystemCollector>
+    <SystemProvider Id="DairiSystemProvider">
+      <Keywords>
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="Loader" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="ReadyThread" />
+        <Keyword Value="SampledProfile" />
+      </Keywords>
+      <Stacks>
+        <Stack Value="SampledProfile" />
+        <Stack Value="CSwitch" />
+        <Stack Value="ReadyThread" />
+      </Stacks>
+    </SystemProvider>
+    <Profile Id="DairiCity.Verbose.File" Name="DairiCity" Description="CPU samples and context switches of the title, with stacks" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="DairiSystem">
+          <SystemProviderId Value="DairiSystemProvider" />
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>
