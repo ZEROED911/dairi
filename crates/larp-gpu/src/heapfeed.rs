@@ -1763,8 +1763,54 @@ struct Pending {
 impl Pending {
     fn take(self) {
         take(self.src, self.dst, self.len);
-        self.writer.fetch_sub(1, Ordering::Release);
+        writer_finished(self.writer, &FEED_WAITERS, &FEED_DONE);
     }
+}
+
+/// Submissions in the sleeping part of [`writers_done`].
+static FEED_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Moved on by a writer that finished while a submission slept in
+/// [`writers_done`]: the address the submission waits on.
+static FEED_DONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A writer's bytes are copied: its count goes down and, when it reaches
+/// zero while a submission sleeps waiting for the writers, `done` moves on
+/// and wakes it. (SeqCst on both sides, with [`sleep_until_written`]: a
+/// writer that does not see the waiter is one the waiter sees finished.)
+fn writer_finished(
+    writer: &std::sync::atomic::AtomicUsize,
+    waiters: &std::sync::atomic::AtomicUsize,
+    done: &std::sync::atomic::AtomicU32,
+) {
+    if writer.fetch_sub(1, Ordering::SeqCst) == 1 && waiters.load(Ordering::SeqCst) != 0 {
+        done.fetch_add(1, Ordering::SeqCst);
+        crate::fence::wake_address(std::ptr::from_ref(done).cast());
+    }
+}
+
+/// Sleeps at most `most_ms` for the writers `busy` says are copying: until
+/// one finishes ([`writer_finished`]), not a whole timer tick past it.
+fn sleep_until_written(
+    busy: impl Fn() -> bool,
+    waiters: &std::sync::atomic::AtomicUsize,
+    done: &std::sync::atomic::AtomicU32,
+    most_ms: u32,
+) {
+    let seen = done.load(Ordering::SeqCst);
+    waiters.fetch_add(1, Ordering::SeqCst);
+    if busy() {
+        // SAFETY: `done` and `seen` are live, aligned 4-byte values for the
+        // whole call; 4 is a width `WaitOnAddress` takes.
+        unsafe {
+            crate::fence::wait_on_address(
+                std::ptr::from_ref(done).cast(),
+                std::ptr::from_ref(&seen).cast(),
+                4,
+                most_ms,
+            );
+        }
+    }
+    waiters.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// Whether announcements use the 8-shard unlocked-copy path: `LARP_OPT_FEED_UNLOCKED`,
@@ -1794,12 +1840,15 @@ fn next_generation() -> usize {
 
 /// With the locks released: waits until every writer of `generation` has
 /// finished copying its bytes into upload memory using bounded exponential spin
-/// + yield backoff up to 250 us before falling back to 1 ms sleep.
+/// + yield backoff up to 250 us, then sleeps until a writer finishes (at most
+/// 1 ms a time, [`sleep_until_written`]). The sleep was a plain 1 ms sleep:
+/// a writer done 50 us into it still left the submission asleep for the rest
+/// of the tick (1-2 ms with the process's 1 ms timer), on the frame's path.
 fn writers_done(generation: usize) {
     let active = &SHARD_WRITING[..SHARDS_MADE];
     let busy = || {
-        WRITING[generation].load(Ordering::Acquire) != 0
-            || active.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
+        WRITING[generation].load(Ordering::SeqCst) != 0
+            || active.iter().any(|w| w.0[generation].load(Ordering::SeqCst) != 0)
     };
     let mut spin_budget = 1u32;
     let mut since = None;
@@ -1819,7 +1868,7 @@ fn writers_done(generation: usize) {
             // 250 us so transient copy waits never hitch on timer sleep while still
             // preventing priority starvation (@recompdev / issue #266).
             since.get_or_insert(spin_start);
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            sleep_until_written(busy, &FEED_WAITERS, &FEED_DONE, 1);
         }
     }
     if let Some(since) = since {
@@ -3865,6 +3914,138 @@ mod layer_piece_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finishing_writer_wakes_the_sleeping_submission_before_its_timer() {
+        use std::sync::atomic::{AtomicU32, AtomicUsize};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let writer = Arc::new(AtomicUsize::new(1));
+        let waiters = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicU32::new(0));
+        let (w, n, d) = (writer.clone(), waiters.clone(), done.clone());
+        let thread = std::thread::spawn(move || {
+            // Finishes once the submission sleeps.
+            while n.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            writer_finished(&w, &n, &d);
+        });
+        let at = Instant::now();
+        // A 10 s timer: only the writer's wake ends this sleep early.
+        sleep_until_written(|| writer.load(Ordering::SeqCst) != 0, &waiters, &done, 10_000);
+        let slept = at.elapsed();
+        thread.join().unwrap();
+        assert_eq!(writer.load(Ordering::SeqCst), 0);
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+        assert_eq!(waiters.load(Ordering::SeqCst), 0);
+        assert!(slept < Duration::from_secs(5), "{slept:?}");
+    }
+
+    #[test]
+    fn no_sleep_when_the_writers_finished_and_no_wake_without_a_sleeper() {
+        use std::sync::atomic::{AtomicU32, AtomicUsize};
+        use std::time::{Duration, Instant};
+        let writer = AtomicUsize::new(2);
+        let waiters = AtomicUsize::new(0);
+        let done = AtomicU32::new(0);
+        // No one sleeps: the counts go down with no wake.
+        writer_finished(&writer, &waiters, &done);
+        writer_finished(&writer, &waiters, &done);
+        assert_eq!((writer.load(Ordering::SeqCst), done.load(Ordering::SeqCst)), (0, 0));
+        // Nothing copying: back at once, whatever the timer.
+        let at = Instant::now();
+        sleep_until_written(|| writer.load(Ordering::SeqCst) != 0, &waiters, &done, 10_000);
+        assert!(at.elapsed() < Duration::from_secs(5));
+        assert_eq!(waiters.load(Ordering::SeqCst), 0);
+        // A writer done while another still copies wakes no one either.
+        writer.store(2, Ordering::SeqCst);
+        waiters.store(1, Ordering::SeqCst);
+        writer_finished(&writer, &waiters, &done);
+        assert_eq!(done.load(Ordering::SeqCst), 0);
+        writer_finished(&writer, &waiters, &done);
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+    }
+
+    /// The time from a writer finishing to the sleeping submission going on:
+    /// a 1 ms sleep's (as before) against the wake's. `cargo test --release
+    /// -p larp-gpu --lib timing_of_feed_sleeps -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn timing_of_feed_sleeps() {
+        use std::sync::atomic::{AtomicU32, AtomicUsize};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let late = |woken: bool| {
+            let mut lates = Vec::new();
+            for _ in 0..200 {
+                let writer = Arc::new(AtomicUsize::new(1));
+                let waiters = Arc::new(AtomicUsize::new(0));
+                let done = Arc::new(AtomicU32::new(0));
+                let finished = Arc::new(std::sync::Mutex::new(None));
+                let (w, n, d, f) = (writer.clone(), waiters.clone(), done.clone(), finished.clone());
+                let thread = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_micros(300));
+                    *f.lock().unwrap() = Some(Instant::now());
+                    writer_finished(&w, &n, &d);
+                });
+                while writer.load(Ordering::SeqCst) != 0 {
+                    if woken {
+                        sleep_until_written(|| writer.load(Ordering::SeqCst) != 0, &waiters, &done, 1);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                let back = Instant::now();
+                thread.join().unwrap();
+                let at = finished.lock().unwrap().unwrap();
+                lates.push(back.saturating_duration_since(at).as_secs_f64() * 1e6);
+            }
+            lates.sort_by(f64::total_cmp);
+            (lates[lates.len() / 2], lates[lates.len() * 99 / 100])
+        };
+        let (sleep_med, sleep_p99) = late(false);
+        let (wake_med, wake_p99) = late(true);
+        println!(
+            "after the writer finished: 1 ms sleeps median {sleep_med:.0} us, p99 {sleep_p99:.0} us; \
+             woken median {wake_med:.0} us, p99 {wake_p99:.0} us"
+        );
+    }
+
+    #[test]
+    fn many_writers_and_sleeps_never_lose_a_finish() {
+        use std::sync::atomic::{AtomicU32, AtomicUsize};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        // Rounds of 4 writers each; the waiter sleeps with a 10 s timer, so a
+        // lost wake shows as a round past 5 s.
+        let waiters = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicU32::new(0));
+        for round in 0..200 {
+            let writer = Arc::new(AtomicUsize::new(4));
+            let threads: Vec<_> = (0..4)
+                .map(|i| {
+                    let (w, n, d) = (writer.clone(), waiters.clone(), done.clone());
+                    std::thread::spawn(move || {
+                        if (round + i) % 3 == 0 {
+                            std::thread::yield_now();
+                        }
+                        writer_finished(&w, &n, &d);
+                    })
+                })
+                .collect();
+            let at = Instant::now();
+            while writer.load(Ordering::SeqCst) != 0 {
+                sleep_until_written(|| writer.load(Ordering::SeqCst) != 0, &waiters, &done, 10_000);
+                assert!(at.elapsed() < Duration::from_secs(5), "round {round}: a finish was lost");
+            }
+            for t in threads {
+                t.join().unwrap();
+            }
+            assert_eq!(waiters.load(Ordering::SeqCst), 0);
+        }
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
