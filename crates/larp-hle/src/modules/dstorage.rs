@@ -748,6 +748,7 @@ fn work(scheduler: &'static Scheduler) {
         // render and translator threads cannot starve it; the rest stay
         // BELOW_NORMAL.
         crate::modules::placement::set_background_urgent(urgent_class(job.class));
+        let waited = job.queued.elapsed();
         stats::started(job.queued);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let result = execute(&job.request, job.into.as_ref());
@@ -781,6 +782,9 @@ fn work(scheduler: &'static Scheduler) {
                 Err(E_FAIL)
             }
         };
+        // From its submission to its bytes landed (a mip read's detiled and
+        // its copy queued), and how long of that it waited for a worker.
+        larp_gpu::note_dstorage_read(urgent_class(job.class), waited, job.queued.elapsed());
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).

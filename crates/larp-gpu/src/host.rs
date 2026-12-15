@@ -1857,6 +1857,10 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("tex_inline", crate::texevents::drain_reads()),
         ("dstorage_waits", DSTORAGE_WAITS[0].load(Ordering::Relaxed)),
         ("dstorage_wait_ms", DSTORAGE_WAITS[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
+        ("dstorage_reads_late", DSTORAGE_READS[0].load(Ordering::Relaxed)),
+        ("dstorage_urgent_reads_late", DSTORAGE_READS[1].load(Ordering::Relaxed)),
+        ("dstorage_read_most_ms", DSTORAGE_READS[2].load(Ordering::Relaxed).saturating_add(500) / 1000),
+        ("dstorage_queue_most_ms", DSTORAGE_READS[3].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("gpu_detiles", crate::detile_gpu::totals()[0]),
         ("cpu_detiles", crate::detile_gpu::totals()[1]),
         ("detile_no_scratch", crate::detile_gpu::totals()[2]),
@@ -1904,6 +1908,36 @@ fn note_input_poll_in(polls: &[AtomicU64; 3], gap: std::time::Duration) {
 }
 
 static DSTORAGE_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// DirectStorage reads since the start (`larp-hle`'s `dstorage` workers):
+/// landed later than [`DSTORAGE_READ_LATE`] after their submission, those of
+/// them from a high or real-time queue, the longest from submission to
+/// landing and the longest wait for a worker (microseconds).
+static DSTORAGE_READS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A read landed this long after the title submitted it shows late: a
+/// quarter second is several frames of a world streaming past at speed.
+const DSTORAGE_READ_LATE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A DirectStorage read (from a high or real-time queue: `urgent`) waited
+/// `queued` for a worker and landed `landed` after its submission: counted
+/// for the session summary (`dstorage_reads_late`, `dstorage_urgent_reads_late`,
+/// `dstorage_read_most_ms`, `dstorage_queue_most_ms`).
+pub fn note_dstorage_read(urgent: bool, queued: std::time::Duration, landed: std::time::Duration) {
+    note_dstorage_read_in(&DSTORAGE_READS, urgent, queued, landed);
+}
+
+fn note_dstorage_read_in(reads: &[AtomicU64; 4], urgent: bool, queued: std::time::Duration, landed: std::time::Duration) {
+    let us = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    if landed > DSTORAGE_READ_LATE {
+        reads[0].fetch_add(1, Ordering::Relaxed);
+        if urgent {
+            reads[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    reads[2].fetch_max(us(landed), Ordering::Relaxed);
+    reads[3].fetch_max(us(queued), Ordering::Relaxed);
+}
 
 /// A DirectStorage decode waited `waited` for a decode slot (`larp-hle`'s
 /// `dstorage`): counted for the session summary.
@@ -18278,6 +18312,27 @@ mod mips_retire_batch_tests {
     }
 
     #[test]
+    fn storage_reads_count_late_landings_by_class_and_keep_the_longest() {
+        use super::note_dstorage_read_in;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+        let reads: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        let read = || reads.each_ref().map(|r| r.load(Ordering::Relaxed));
+        let ms = Duration::from_millis;
+        // Prompt reads, urgent or not: none late.
+        note_dstorage_read_in(&reads, false, ms(1), ms(12));
+        note_dstorage_read_in(&reads, true, ms(0), ms(250));
+        assert_eq!(read(), [0, 0, 250_000, 1_000]);
+        // Past a quarter second: late, counted by class.
+        note_dstorage_read_in(&reads, false, ms(900), ms(1_200));
+        note_dstorage_read_in(&reads, true, ms(30), Duration::from_micros(250_001));
+        assert_eq!(read(), [2, 1, 1_200_000, 900_000]);
+        // Saturates, never wraps.
+        note_dstorage_read_in(&reads, true, Duration::MAX, Duration::MAX);
+        assert_eq!(read(), [3, 2, u64::MAX, u64::MAX]);
+    }
+
+    #[test]
     fn input_poll_gaps_count_late_polls_and_keep_the_longest() {
         use super::note_input_poll_in;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -18339,6 +18394,10 @@ mod mips_retire_batch_tests {
                 "tex_inline",
                 "dstorage_waits",
                 "dstorage_wait_ms",
+                "dstorage_reads_late",
+                "dstorage_urgent_reads_late",
+                "dstorage_read_most_ms",
+                "dstorage_queue_most_ms",
                 "gpu_detiles",
                 "cpu_detiles",
                 "detile_no_scratch",
