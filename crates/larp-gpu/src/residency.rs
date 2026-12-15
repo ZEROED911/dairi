@@ -61,7 +61,7 @@ static COMPLETED: AtomicU64 = AtomicU64::new(0);
 
 /// Textures made resident asynchronously, enqueues refused, CPU waits in
 /// [`settle`], queue waits put by [`gate`], microseconds of those CPU waits.
-static ASYNC_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static ASYNC_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
@@ -275,6 +275,7 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
         wait_for(fence, value);
         let waited = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
         ASYNC_COUNTS[4].fetch_add(waited, Ordering::Relaxed);
+        ASYNC_COUNTS[5].fetch_max(waited, Ordering::Relaxed);
     }
 }
 
@@ -299,11 +300,12 @@ pub(crate) fn async_counts() -> [u64; 4] {
     std::array::from_fn(|i| ASYNC_COUNTS[i].load(Ordering::Relaxed))
 }
 
-/// Queue waits put by [`gate`], CPU waits in [`settle`] and the
-/// microseconds they took, since the start (the session summary's
-/// `residency_waits`, `residency_cpu_waits`, `residency_cpu_wait_ms`).
-pub(crate) fn waits() -> [u64; 3] {
-    [3, 2, 4].map(|i| ASYNC_COUNTS[i].load(Ordering::Relaxed))
+/// Queue waits put by [`gate`], CPU waits in [`settle`], the microseconds
+/// they took and the longest of them, since the start (the session
+/// summary's `residency_waits`, `residency_cpu_waits`,
+/// `residency_cpu_wait_ms`, `residency_cpu_wait_most_ms`).
+pub(crate) fn waits() -> [u64; 4] {
+    [3, 2, 4, 5].map(|i| ASYNC_COUNTS[i].load(Ordering::Relaxed))
 }
 
 #[cfg(test)]

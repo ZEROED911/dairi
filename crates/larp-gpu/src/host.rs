@@ -1878,6 +1878,7 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("residency_waits", crate::residency::waits()[0]),
         ("residency_cpu_waits", crate::residency::waits()[1]),
         ("residency_cpu_wait_ms", crate::residency::waits()[2].saturating_add(500) / 1000),
+        ("residency_cpu_wait_most_ms", crate::residency::waits()[3].saturating_add(500) / 1000),
         ("byteview_by_element", crate::byteviews::refused_totals()[0]),
         ("byteview_null", crate::byteviews::refused_totals()[1]),
         ("uav_on_grid", crate::descriptor::host::uavs_on_grid()),
@@ -1888,6 +1889,9 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("unaccounted_ms_most", HITCH_UNACCOUNTED[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("private_mb_most", crate::memline::private_most() >> 20),
         ("pipelines_unkept_at_ceiling", crate::pipeline::unkept_at_ceiling()),
+        ("vram_emergency_passes", crate::cardmem::passes()[0]),
+        ("vram_rescue_passes", crate::cardmem::passes()[1]),
+        ("vram_budget_drops", crate::cardmem::passes()[2]),
     ]
 }
 
@@ -18539,6 +18543,7 @@ mod mips_retire_batch_tests {
                 "residency_waits",
                 "residency_cpu_waits",
                 "residency_cpu_wait_ms",
+                "residency_cpu_wait_most_ms",
                 "byteview_by_element",
                 "byteview_null",
                 "uav_on_grid",
@@ -18548,7 +18553,10 @@ mod mips_retire_batch_tests {
                 "hitches_unaccounted",
                 "unaccounted_ms_most",
                 "private_mb_most",
-                "pipelines_unkept_at_ceiling"
+                "pipelines_unkept_at_ceiling",
+                "vram_emergency_passes",
+                "vram_rescue_passes",
+                "vram_budget_drops"
             ]
         );
         let s = super::SessionStats::new();

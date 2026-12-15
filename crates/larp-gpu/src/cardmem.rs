@@ -460,6 +460,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = figures() {
         crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+        budget_drop_tick(f);
         overflow_tick(f);
         pre_overflow_tick(f);
     }
@@ -533,12 +534,33 @@ pub fn last_purge_summary() -> Option<String> {
         .clone()
 }
 
-fn execute_emergency_purge(f: Option<Figures>, reason: &'static str) {
-    let dropped_mips = crate::mips::emergency_trim();
-    let trimmed_heaps = crate::heaps::trim_all_idle_card_spares();
-    let trimmed_scratch = crate::host::trim_card_spare_chunks();
+/// Sheds card memory, cheapest to lose first: the idle shadow copies of
+/// title memory and their uploads (remade on use), the upload scratch
+/// chunks, the idle spare heaps, and last the kept far mip levels (the
+/// title asks for them again); the textures being drawn are not touched.
+/// Returns the mips' bytes, the heaps and the scratch bytes let go.
+fn shed(trim_mips: bool) -> (u64, usize, u64) {
     crate::shadow::let_go_idle();
     crate::shadow::trim_uploads(crate::host::finished(), crate::host::now_ms());
+    let trimmed_scratch = crate::host::trim_card_spare_chunks();
+    let trimmed_heaps = crate::heaps::trim_all_idle_card_spares();
+    let dropped_mips = if trim_mips { crate::mips::emergency_trim() } else { 0 };
+    (dropped_mips, trimmed_heaps, trimmed_scratch)
+}
+
+/// Emergency passes (overflow and manual), rescue passes before an
+/// overflow, and drops of the card's budget reacted to (the session
+/// summary's `vram_emergency_passes`, `vram_rescue_passes`,
+/// `vram_budget_drops`).
+static PASSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn passes() -> [u64; 3] {
+    PASSES.each_ref().map(|n| n.load(Relaxed))
+}
+
+fn execute_emergency_purge(f: Option<Figures>, reason: &'static str) {
+    PASSES[0].fetch_add(1, Relaxed);
+    let (dropped_mips, trimmed_heaps, trimmed_scratch) = shed(true);
     let summary_text = format!(
         "Purged {} MB mips, {} idle heaps, {} MB scratch",
         dropped_mips >> 20,
@@ -587,6 +609,49 @@ fn overflow_tick(f: Figures) {
     if trigger {
         execute_emergency_purge(Some(f), "overflow");
     }
+}
+
+/// A budget this much under the last frame's (in percent) is a drop.
+const BUDGET_DROP_PCT: u128 = 5;
+/// After a drop, the use at this share of the new budget sheds at once.
+const BUDGET_DROP_USE_PCT: u128 = 80;
+
+/// The budget of the last frame, for [`budget_drop_step`].
+static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the card's budget fell from `last` to `budget` (by
+/// [`BUDGET_DROP_PCT`] or more) with `used` at [`BUDGET_DROP_USE_PCT`] of
+/// the new budget or more: then `Some(trim_mips)`, the far mips only when
+/// the use is at the tier's mip share of it.
+fn budget_drop_step(last: u64, budget: u64, used: u64, tier: PreTier) -> Option<bool> {
+    let (last, budget, used) = (u128::from(last), u128::from(budget), u128::from(used));
+    if budget == 0 || last == 0 || budget * 100 > last * (100 - BUDGET_DROP_PCT) {
+        return None;
+    }
+    (used * 100 >= budget * BUDGET_DROP_USE_PCT).then_some(used * 100 >= budget * tier.mip)
+}
+
+/// The budget the system gives the process can fall in a frame (another
+/// program took the card's memory): the use is then near or over the new
+/// budget before the rescue pass's 20 or 30 frames have gone by and the
+/// system pages the card's memory. Sheds at once ([`shed`]).
+fn budget_drop_tick(f: Figures) {
+    let last = LAST_BUDGET.swap(f.budget, Relaxed);
+    let Some(trim_mips) = budget_drop_step(last, f.budget, f.used, pre_tier(f.budget)) else {
+        return;
+    };
+    PASSES[2].fetch_add(1, Relaxed);
+    let (dropped_mips, trimmed_heaps, trimmed_scratch) = shed(trim_mips);
+    tracing::warn!(
+        last_budget_mb = last >> 20,
+        budget_mb = f.budget >> 20,
+        used_mb = f.used >> 20,
+        trim_mips,
+        dropped_mips_mb = dropped_mips >> 20,
+        trimmed_heaps,
+        trimmed_scratch_mb = trimmed_scratch >> 20,
+        "card memory: the budget fell; shed copies, scratch and idle heaps (far mips last)"
+    );
 }
 
 const PRE_OVERFLOW_TRIGGER_PCT: u128 = 90;
@@ -713,11 +778,8 @@ fn pre_overflow_tick(f: Figures) {
     else {
         return;
     };
-    let dropped_mips = if trim_mips { crate::mips::emergency_trim() } else { 0 };
-    let trimmed_heaps = crate::heaps::trim_all_idle_card_spares();
-    let trimmed_scratch = crate::host::trim_card_spare_chunks();
-    crate::shadow::let_go_idle();
-    crate::shadow::trim_uploads(crate::host::finished(), crate::host::now_ms());
+    PASSES[1].fetch_add(1, Relaxed);
+    let (dropped_mips, trimmed_heaps, trimmed_scratch) = shed(trim_mips);
     let summary_text = format!(
         "Auto-rescue (>={}%): {} MB mips, {} idle heaps, {} MB scratch",
         pre_tier(f.budget).trigger,
@@ -1034,6 +1096,31 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn a_fallen_budget_sheds_at_once_and_far_mips_only_near_its_end() {
+        const MIB: u64 = 1 << 20;
+        let at = |last: u64, budget: u64, used: u64| {
+            budget_drop_step(last * MIB, budget * MIB, used * MIB, pre_tier(budget * MIB))
+        };
+        // Machine B (launcher1.log 2894 to 2958): 11,345 MB fell to 8,145
+        // MB with 7,092 MB in use, 87%: shed now, its far mips kept (the
+        // tier of a card under 11 GB trims mips from 89%).
+        assert_eq!(at(11_345, 8_145, 7_092), Some(false));
+        // 9,093 MB to 8,217 MB with 8,256 MB in use (3904): over the new
+        // budget, far mips too.
+        assert_eq!(at(9_093, 8_217, 8_256), Some(true));
+        // A budget that falls with little in use, a fall under 5%, a rise,
+        // the first look and no figures: nothing.
+        assert_eq!(at(11_345, 8_145, 1_206), None);
+        assert_eq!(at(9_070, 9_067, 8_900), None);
+        assert_eq!(at(8_145, 11_345, 7_092), None);
+        assert_eq!(at(0, 8_145, 8_000), None);
+        assert_eq!(at(11_345, 0, 8_000), None);
+        // A large card's standard tier trims mips from 93%.
+        assert_eq!(at(14_000, 12_000, 11_000), Some(false));
+        assert_eq!(at(14_000, 12_000, 11_200), Some(true));
+    }
 
     #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
