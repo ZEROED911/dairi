@@ -737,7 +737,7 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
-                let _ = window.state::<Launcher>().runner.stop();
+                let _ = window.state::<Launcher>().runner.end_now();
             }
         })
         .invoke_handler(tauri::generate_handler![

@@ -79,6 +79,74 @@ pub struct Runner {
     active: Arc<Mutex<Active>>,
 }
 
+/// How long a game asked to close has before it is ended outright: its
+/// own end takes the title's suspend (1 s at most), its saves (3 s at
+/// most) and the pipeline list's last write.
+const CLOSE_GRACE: Duration = Duration::from_secs(15);
+
+/// Ends the game `pid` if it is still the one running `grace` from now;
+/// returns as soon as it has ended or another run has replaced it.
+fn end_after_grace(active: &Mutex<Active>, pid: u32, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        {
+            let mut active = active.lock().unwrap();
+            let Some(child) = active.child.as_mut().filter(|c| c.id() == pid) else {
+                return;
+            };
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Sends the close command (`WM_SYSCOMMAND` `SC_CLOSE`, what the close
+/// button and Alt+F4 send) to the game's windows that the layer took over
+/// (they carry its `larp.wndproc` property): the layer ends the title
+/// from there. Whether one was sent.
+#[cfg(windows)]
+fn ask_game_to_close(pid: u32) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetPropW, GetWindowThreadProcessId, PostMessageW, SC_CLOSE, WM_SYSCOMMAND,
+    };
+    use windows::core::{BOOL, w};
+
+    struct Ask {
+        pid: u32,
+        sent: bool,
+    }
+    extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is the `Ask` below, alive for the whole enumeration.
+        let ask = unsafe { &mut *(lparam.0 as *mut Ask) };
+        let mut owner = 0;
+        // SAFETY: a window handle the system enumerated; `owner` is ours.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+        // SAFETY: a property query of an enumerated window; nothing is read
+        // through the handle it returns.
+        if owner == ask.pid && !unsafe { GetPropW(hwnd, w!("larp.wndproc")) }.is_invalid() {
+            // SAFETY: posts a message; nothing is passed by pointer.
+            ask.sent |= unsafe { PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) }.is_ok();
+        }
+        BOOL(1)
+    }
+    let mut ask = Ask { pid, sent: false };
+    // SAFETY: `each` reads `ask` only during this call.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut ask as isize)) };
+    ask.sent
+}
+
+#[cfg(not(windows))]
+fn ask_game_to_close(_pid: u32) -> bool {
+    false
+}
+
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(path);
     #[cfg(windows)]
@@ -790,14 +858,36 @@ impl Runner {
         self.active.lock().unwrap().kind.is_some()
     }
 
+    /// Stops what runs. A game is asked to close as its window's close
+    /// button does (the title suspends, its pending saves are written, the
+    /// pipelines it compiled are kept and the session's summary is logged),
+    /// and ended outright only if it is still running [`CLOSE_GRACE`] later
+    /// or has no window to ask. Anything else is ended at once.
     pub fn stop(&self) -> Result<()> {
+        self.stop_with(true)
+    }
+
+    /// Ends what runs at once: the launcher is closing and would not be
+    /// there to end a game that did not close.
+    pub fn end_now(&self) -> Result<()> {
+        self.stop_with(false)
+    }
+
+    fn stop_with(&self, ask_first: bool) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         if active.kind.is_some() {
             active.cancelled = true;
+            let play = active.kind == Some(Kind::Play);
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
-                child.kill().context("Stopping dairi.exe")?;
+                let pid = child.id();
+                if ask_first && play && ask_game_to_close(pid) {
+                    let active = Arc::clone(&self.active);
+                    thread::spawn(move || end_after_grace(&active, pid, CLOSE_GRACE));
+                } else {
+                    child.kill().context("Stopping dairi.exe")?;
+                }
             }
         }
         Ok(())
@@ -1708,6 +1798,76 @@ fn build_crash_doctor_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A child that would run 60 s, as a game does until it is stopped.
+    fn long_child() -> Child {
+        Command::new("cmd.exe")
+            .args(["/c", "ping -n 60 localhost >nul"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_close_command_reaches_only_a_window_the_layer_took_over() {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, SC_CLOSE, SetPropW, WINDOW_EX_STYLE,
+            WM_SYSCOMMAND, WS_OVERLAPPED,
+        };
+        use windows::core::w;
+
+        // SAFETY: two hidden windows of this test's own, on this thread,
+        // destroyed below; the property is a marker, never read through.
+        unsafe {
+            let make = || {
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_OVERLAPPED, 0, 0, 10, 10, None, None, None, None)
+                    .unwrap()
+            };
+            let (layer, plain) = (make(), make());
+            SetPropW(layer, w!("larp.wndproc"), Some(HANDLE(1 as _))).unwrap();
+            assert!(ask_game_to_close(std::process::id()));
+            // The posted commands, read off this thread's queue.
+            let mut closed = Vec::new();
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_SYSCOMMAND && msg.wParam.0 & 0xFFF0 == SC_CLOSE as usize {
+                    closed.push(msg.hwnd);
+                }
+            }
+            assert_eq!(closed, [layer]);
+            let _ = DestroyWindow(layer);
+            let _ = DestroyWindow(plain);
+        }
+    }
+
+    #[test]
+    fn a_game_is_ended_outright_once_its_grace_is_over_and_a_finished_one_is_left_alone() {
+        let child = long_child();
+        let pid = child.id();
+        let active = Arc::new(Mutex::new(Active { kind: Some(Kind::Play), child: Some(child), cancelled: true }));
+        // No window of the layer's to ask: nothing is sent.
+        assert!(!ask_game_to_close(pid));
+        let started = Instant::now();
+        end_after_grace(&active, pid, Duration::from_millis(300));
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(300) && waited < Duration::from_secs(5), "{waited:?}");
+        let mut guard = active.lock().unwrap();
+        let ended = guard.child.as_mut().unwrap().wait().unwrap();
+        assert!(!ended.success());
+        drop(guard);
+        // Another run's child (another pid): returns at once, nothing ended.
+        let other = long_child();
+        let mut active = Active { kind: Some(Kind::Play), child: Some(other), cancelled: false };
+        let shared = Mutex::new(Active { kind: None, child: active.child.take(), cancelled: false });
+        let started = Instant::now();
+        end_after_grace(&shared, pid, Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let mut guard = shared.lock().unwrap();
+        let child = guard.child.as_mut().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+    }
 
     #[test]
     fn breakpoint_hints_require_the_actual_game_fault_site() {
