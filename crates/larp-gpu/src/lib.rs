@@ -148,7 +148,7 @@ pub use host::{
     FastHash, FastMap, FastSet, alt_enter, ask_display_mode, display_mode_status,
     on_background_thread, on_every_report, on_failure, on_frame_thread,
     on_latency_critical_thread, private_commit, set_frame_threads, set_offline_probe,
-    trim_working_set, on_report, on_window_input, window_input, log_session_summary, note_dstorage_slot_wait, note_dstorage_read, note_input_poll,
+    trim_working_set, on_report, on_window_input, window_input, log_session_summary, note_dstorage_slot_wait, note_dstorage_read, note_input_poll, note_input_poll_took,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -418,7 +418,99 @@ static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
+/// Simulation start to present end of each frame, from the latency markers
+/// the layer passes on ([`mark`]): the session summary's
+/// `latency_avg_ms`, `latency_p99_ms` and `latency_most_ms`. The driver's
+/// own report (input sample to display) is not read: its layout is not in
+/// this tree.
+pub(crate) struct Latency {
+    /// By [`LATENCY_STEP_US`] up to the last, which holds every longer one.
+    buckets: [AtomicU64; LATENCY_BUCKETS],
+    count: AtomicU64,
+    sum_us: AtomicU64,
+    most_us: AtomicU64,
+}
+
+const LATENCY_STEP_US: u64 = 250;
+const LATENCY_BUCKETS: usize = 1000;
+
+impl Latency {
+    pub(crate) const fn new() -> Latency {
+        Latency {
+            buckets: [const { AtomicU64::new(0) }; LATENCY_BUCKETS],
+            count: AtomicU64::new(0),
+            sum_us: AtomicU64::new(0),
+            most_us: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn record(&self, us: u64) {
+        let at = usize::try_from(us / LATENCY_STEP_US).unwrap_or(usize::MAX).min(LATENCY_BUCKETS - 1);
+        self.buckets[at].fetch_add(1, Relaxed);
+        self.count.fetch_add(1, Relaxed);
+        self.sum_us.fetch_add(us, Relaxed);
+        self.most_us.fetch_max(us, Relaxed);
+    }
+
+    /// Average, 99th percentile (the top of its bucket) and longest, in
+    /// microseconds; zeros with none recorded.
+    pub(crate) fn summary(&self) -> [u64; 3] {
+        let count = self.count.load(Relaxed);
+        if count == 0 {
+            return [0; 3];
+        }
+        let most = self.most_us.load(Relaxed);
+        let rank = count - count / 100;
+        let mut seen = 0;
+        let p99 = self
+            .buckets
+            .iter()
+            .position(|b| {
+                seen += b.load(Relaxed);
+                seen >= rank
+            })
+            .filter(|&at| at < LATENCY_BUCKETS - 1)
+            .map_or(most, |at| ((at as u64 + 1) * LATENCY_STEP_US).min(most));
+        [self.sum_us.load(Relaxed) / count, p99, most]
+    }
+}
+
+static LATENCY: Latency = Latency::new();
+/// The simulation starts of the last frames, by frame number mod their count.
+static SIM_STARTS: Mutex<[(u64, Option<Instant>); 16]> = Mutex::new([(0, None); 16]);
+
+/// A marker of frame `frame` passed on: a present end closes the frame
+/// whose simulation start was seen.
+fn note_latency(kind: Kind, frame: u64) {
+    let at = (frame % 16) as usize;
+    match kind {
+        Kind::SimulationStart => SIM_STARTS.lock().unwrap_or_else(PoisonError::into_inner)[at] = (frame, Some(Instant::now())),
+        Kind::PresentEnd => {
+            let start = {
+                let mut starts = SIM_STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+                match starts[at] {
+                    (f, Some(start)) if f == frame => {
+                        starts[at].1 = None;
+                        Some(start)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(start) = start {
+                LATENCY.record(u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// [`Latency::summary`] of the session so far.
+pub(crate) fn latency() -> [u64; 3] {
+    LATENCY.summary()
+}
+
 fn mark(api: Backend, frame: u64, kind: Kind) {
+    note_latency(kind, frame);
     let given = match api {
         Backend::Streamline => crate::streamline::marker(kind as u32, frame),
         Backend::Nvapi(api) => {
@@ -572,6 +664,33 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::Latency;
+
+    #[test]
+    fn latency_says_its_average_99th_percentile_and_longest() {
+        let l = Latency::new();
+        assert_eq!(l.summary(), [0, 0, 0]);
+        // 990 frames of 20 ms and 10 of 80 ms: the 99th is still 20 ms (the
+        // top of its quarter-millisecond bucket), the longest 80 ms.
+        for _ in 0..990 {
+            l.record(20_000);
+        }
+        for _ in 0..10 {
+            l.record(80_000);
+        }
+        assert_eq!(l.summary(), [20_600, 20_250, 80_000]);
+        // Eleven slow ones out of 1,001 move it.
+        l.record(80_000);
+        assert_eq!(l.summary()[1], 80_000);
+        // Longer than the last bucket: counted there, the longest kept.
+        let long = Latency::new();
+        long.record(u64::MAX / 2);
+        assert_eq!(long.summary(), [u64::MAX / 2, u64::MAX / 2, u64::MAX / 2]);
+    }
 }
 
 #[cfg(test)]

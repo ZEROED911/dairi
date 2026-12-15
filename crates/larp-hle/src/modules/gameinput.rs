@@ -1077,7 +1077,8 @@ impl Hub {
                 let gap = began.elapsed();
                 began = Instant::now();
                 larp_gpu::note_input_poll(gap);
-                hub.poll();
+                let (lock_wait, callbacks) = hub.poll();
+                larp_gpu::note_input_poll_took(began.elapsed(), lock_wait, callbacks);
             }
         });
         std::thread::spawn(move || {
@@ -1114,12 +1115,16 @@ impl Hub {
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
-    fn poll(&self) {
+    /// Returns the time it waited for the hub's locks and the time the
+    /// title's callbacks took.
+    fn poll(&self) -> (Duration, Duration) {
         stats::poll_begins();
+        let mut lock_wait = Duration::ZERO;
         let (pads, ps_slots, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
+            lock_wait += wait;
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let ps_slots: [bool; PADS] = std::array::from_fn(|slot| source.pad_is_playstation(slot));
             let typed = Instant::now();
@@ -1165,9 +1170,15 @@ impl Hub {
             host_pad = with_keys(host_pad, &ps);
         }
         let (pad, keys) = menu_input(host_pad, perf_key(keys));
-        let events = self.state().poll(&self.devices, pad, keys);
+        let asked = Instant::now();
+        let mut state = self.state();
+        lock_wait += asked.elapsed();
+        let events = state.poll(&self.devices, pad, keys);
+        drop(state);
         stats::polled();
+        let delivering = Instant::now();
         self.deliver(events);
+        (lock_wait, delivering.elapsed())
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One

@@ -1887,6 +1887,12 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("views_clamped", crate::descriptor::host::views_clamped()),
         ("input_polls_late", INPUT_POLLS[1].load(Ordering::Relaxed)),
         ("input_poll_gap_most_ms", INPUT_POLLS[2].load(Ordering::Relaxed).saturating_add(500) / 1000),
+        ("input_poll_most_ms", INPUT_POLLS[3].load(Ordering::Relaxed).saturating_add(500) / 1000),
+        ("input_poll_lock_wait_most_ms", INPUT_POLLS[4].load(Ordering::Relaxed).saturating_add(500) / 1000),
+        ("input_callbacks_most_ms", INPUT_POLLS[5].load(Ordering::Relaxed).saturating_add(500) / 1000),
+        ("latency_avg_ms", crate::reflex::latency()[0].saturating_add(500) / 1000),
+        ("latency_p99_ms", crate::reflex::latency()[1].saturating_add(500) / 1000),
+        ("latency_most_ms", crate::reflex::latency()[2].saturating_add(500) / 1000),
         ("hitches_unaccounted", HITCH_UNACCOUNTED[0].load(Ordering::Relaxed)),
         ("unaccounted_ms_most", HITCH_UNACCOUNTED[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("private_mb_most", crate::memline::private_most() >> 20),
@@ -1898,9 +1904,11 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
 }
 
 /// The input poll thread's polls (`larp-hle`'s `gameinput`): all of them,
-/// those that began more than [`INPUT_POLL_LATE`] after the one before, and
-/// the longest time between two (microseconds).
-static INPUT_POLLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// those that began more than [`INPUT_POLL_LATE`] after the one before, the
+/// longest time between two begins, the longest poll, the longest wait for
+/// the hub's locks in one and the longest time in the title's callbacks in
+/// one (microseconds).
+static INPUT_POLLS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Twice the poll thread's longest sleep: a poll later than this was held up
 /// past its timer (the thread not scheduled, or a poll that took long).
@@ -1912,7 +1920,18 @@ pub fn note_input_poll(gap: std::time::Duration) {
     note_input_poll_in(&INPUT_POLLS, gap);
 }
 
-fn note_input_poll_in(polls: &[AtomicU64; 3], gap: std::time::Duration) {
+/// A poll took `took`, of it `lock_wait` waiting for the hub's locks and
+/// `callbacks` in the title's callbacks (`input_poll_most_ms`,
+/// `input_poll_lock_wait_most_ms`, `input_callbacks_most_ms`): a gap
+/// between two begins holds the poll's own time.
+pub fn note_input_poll_took(took: std::time::Duration, lock_wait: std::time::Duration, callbacks: std::time::Duration) {
+    let us = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    INPUT_POLLS[3].fetch_max(us(took), Ordering::Relaxed);
+    INPUT_POLLS[4].fetch_max(us(lock_wait), Ordering::Relaxed);
+    INPUT_POLLS[5].fetch_max(us(callbacks), Ordering::Relaxed);
+}
+
+fn note_input_poll_in(polls: &[AtomicU64; 6], gap: std::time::Duration) {
     let us = u64::try_from(gap.as_micros()).unwrap_or(u64::MAX);
     polls[0].fetch_add(1, Ordering::Relaxed);
     if gap > INPUT_POLL_LATE {
@@ -18467,8 +18486,11 @@ mod mips_retire_batch_tests {
         use super::note_input_poll_in;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::Duration;
-        let polls: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-        let read = || polls.each_ref().map(|p| p.load(Ordering::Relaxed));
+        let polls: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+        let read = || {
+            let all = polls.each_ref().map(|p| p.load(Ordering::Relaxed));
+            [all[0], all[1], all[2]]
+        };
         // Timed polls and woken ones: none late.
         for ms in [8, 2, 3, 8, 16] {
             note_input_poll_in(&polls, Duration::from_millis(ms));
@@ -18554,6 +18576,12 @@ mod mips_retire_batch_tests {
                 "views_clamped",
                 "input_polls_late",
                 "input_poll_gap_most_ms",
+                "input_poll_most_ms",
+                "input_poll_lock_wait_most_ms",
+                "input_callbacks_most_ms",
+                "latency_avg_ms",
+                "latency_p99_ms",
+                "latency_most_ms",
                 "hitches_unaccounted",
                 "unaccounted_ms_most",
                 "private_mb_most",
