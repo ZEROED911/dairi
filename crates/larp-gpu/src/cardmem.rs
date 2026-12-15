@@ -158,6 +158,7 @@ const RESERVE_MOST: u64 = 1536 << 20;
 
 /// PCI vendor ids of the vendor-scoped budgets below. Nothing here reads or
 /// changes a shader or pipeline cache key.
+pub(crate) const VENDOR_NVIDIA: u32 = 0x10de;
 pub(crate) const VENDOR_AMD: u32 = 0x1002;
 pub(crate) const VENDOR_INTEL: u32 = 0x8086;
 

@@ -57,6 +57,15 @@ pub(crate) fn cpu_private(private: u64, card_used: u64) -> u64 {
     private.saturating_sub(card_used)
 }
 
+/// The card memory in use that the process's private bytes hold, on an
+/// adapter of `vendor`: all of it on NVIDIA (a probe on its driver: every
+/// buffer, heap and texture on the card raised the private bytes by its
+/// size); none assumed elsewhere, where no probe has shown it, so the
+/// private bytes are judged whole as in 2.2.0.
+pub(crate) fn card_in_private(vendor: u32, card_used: u64) -> u64 {
+    if vendor == crate::cardmem::VENDOR_NVIDIA { card_used } else { 0 }
+}
+
 /// A giver: called with `true` at each line under pressure and once with
 /// `false` when it ends; returns the bytes it gave back.
 pub type Giver = fn(bool) -> u64;
@@ -91,7 +100,7 @@ fn give(pressed: bool, givers: &[Giver], arena: impl FnOnce(bool) -> u64) -> u64
 /// A memory line's figures: judges pressure and gives back under it.
 pub(crate) fn line(private: u64, commit_free: u64) {
     let card_used = crate::cardmem::figures().map_or(0, |f| f.used);
-    let cpu = cpu_private(private, card_used);
+    let cpu = cpu_private(private, card_in_private(crate::cardmem::vendor(), card_used));
     CPU_PRIVATE_MOST.fetch_max(cpu, Relaxed);
     let ceiling = crate::pipeline::commit_ceiling();
     let was = PRESSED.load(Relaxed);
@@ -128,6 +137,17 @@ mod tests {
     use super::*;
 
     const GB: u64 = 1 << 30;
+
+    #[test]
+    fn only_nvidia_card_memory_is_taken_out_of_the_private_bytes() {
+        let gib = 1u64 << 30;
+        // The 32 GB session: 24 GB private of which 12 GB the card's.
+        assert_eq!(cpu_private(24 * gib, card_in_private(0x10de, 12 * gib)), 12 * gib);
+        // AMD, Intel, not known yet: judged whole, as in 2.2.0.
+        for vendor in [0x1002, 0x8086, 0] {
+            assert_eq!(cpu_private(24 * gib, card_in_private(vendor, 12 * gib)), 24 * gib);
+        }
+    }
 
     #[test]
     fn pressure_begins_low_on_commit_or_over_the_ceiling_and_ends_only_well_clear() {
