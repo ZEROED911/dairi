@@ -1728,7 +1728,7 @@ pub fn wait_until_all_made() {
             said = Instant::now();
             said_any = true;
             let done = f.saturating_sub(finished_at_start);
-            println!("{}", progress_line(done, w, began.elapsed()));
+            say_progress(&progress_line(done, w, began.elapsed()));
         }
         if LISTED_QUEUED.load(Ordering::Acquire)
             && watchdog_stalled(w, f, &mut last_finished, &mut last_progress, Instant::now(), timeout)
@@ -1750,7 +1750,7 @@ pub fn wait_until_all_made() {
     }
     if said_any {
         let done = FINISHED.load(Ordering::Relaxed).saturating_sub(finished_at_start);
-        println!("{}", progress_line(done, 0, began.elapsed()));
+        say_progress(&progress_line(done, 0, began.elapsed()));
     }
     AT_PHASES.store(false, Ordering::Release);
     wake_all();
@@ -1779,6 +1779,16 @@ fn progress_line(done: u64, waiting: u64, elapsed: Duration) -> String {
         Some(eta) => format!("PROGRESS {done}/{total} pipelines eta_s={eta}"),
         None => format!("PROGRESS {done}/{total} pipelines"),
     }
+}
+
+/// Writes a progress line to the standard output, whatever it is: a
+/// launcher that closed its end, or no console at all, is not an error of
+/// the title's (`println!` would panic on the first).
+fn say_progress(line: &str) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -2953,6 +2963,8 @@ mod tests {
         assert_eq!(progress_line(25_234, 55_349, secs(600)), "PROGRESS 25234/80583 pipelines eta_s=1317");
         // Done: nothing left.
         assert_eq!(progress_line(80_583, 0, secs(1_913)), "PROGRESS 80583/80583 pipelines eta_s=0");
+        // Said to a standard output whose reader is gone: no panic.
+        say_progress("PROGRESS 1/2 pipelines");
     }
 
     #[test]
