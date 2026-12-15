@@ -1685,8 +1685,9 @@ pub(crate) fn locks_state() -> (bool, bool, String) {
     match SPANS.try_lock() {
         Ok(s) => {
             text += &format!(
-                "reads in place {} (first {:x?}), changes of mapping {:x?}, threads waiting {}",
+                "reads in place {} with the lock, {} without (first {:x?}), changes of mapping {:x?}, threads waiting {}",
                 s.reads.len(),
+                FAST_READS.iter().filter(|r| r[1].load(std::sync::atomic::Ordering::Relaxed) != 0).count(),
                 s.reads.iter().take(6).collect::<Vec<_>>(),
                 s.changes.iter().take(6).collect::<Vec<_>>(),
                 s.waiting
@@ -2633,6 +2634,9 @@ impl Drop for Span {
         let mut s = spans();
         if self.1 {
             s.changes.retain(|c| c.0 != self.0);
+            // Under the lock, after the change left the list: a read that
+            // then finds no change pending finds none in the list either.
+            CHANGES_PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
             s.reads.swap_remove(i);
         }
@@ -2640,6 +2644,107 @@ impl Drop for Span {
             SPANS_LEFT.notify_all();
         }
     }
+}
+
+/// Changes of mapping asked for and not ended ([`title_memory_remapping`]):
+/// while 0, a read in place takes no lock ([`FastRead`]).
+static CHANGES_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Threads that may read in place with no lock at once: past them, reads
+/// take the spans' lock as before.
+const FAST_SLOTS: usize = 256;
+
+/// Each such thread's read in place under way, `[start, end)`; `end` 0
+/// while none is.
+static FAST_READS: [[std::sync::atomic::AtomicUsize; 2]; FAST_SLOTS] =
+    [const { [const { std::sync::atomic::AtomicUsize::new(0) }; 2] }; FAST_SLOTS];
+/// Slots handed out so far (the highest a change looks at).
+static FAST_HANDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Slots of threads that ended, to hand out again.
+static FAST_FREE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// A thread's slot in [`FAST_READS`], given back when the thread ends.
+struct FastSlot(Option<usize>);
+
+impl Drop for FastSlot {
+    fn drop(&mut self) {
+        // A read still in the slot (held by another of the thread's ending
+        // values) keeps it from the next thread: kept out for good.
+        if let Some(i) = self.0
+            && FAST_READS[i][1].load(std::sync::atomic::Ordering::SeqCst) == 0
+        {
+            FAST_FREE.lock().unwrap_or_else(|e| e.into_inner()).push(i);
+        }
+    }
+}
+
+thread_local! {
+    static FAST_SLOT: FastSlot = FastSlot({
+        let free = FAST_FREE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        free.or_else(|| {
+            let i = FAST_HANDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (i < FAST_SLOTS).then_some(i)
+        })
+    });
+}
+
+/// A read in place held in this thread's slot, with no lock: taken only
+/// while no change of mapping is pending, which it checks again after it
+/// shows in its slot. A change counts itself pending before it looks at
+/// the slots (both in one order of every thread's sequentially consistent
+/// operations), so either the read sees the change and gives its slot up,
+/// or the change sees the read and waits for it to end. Its end wakes a
+/// waiting change through the spans' lock and condition.
+struct FastRead(usize);
+
+impl FastRead {
+    /// The read of `[at, end)` in this thread's slot; `None` to take the
+    /// spans' lock (a change pending, no slot, or the slot in use).
+    fn begin(at: usize, end: usize) -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if at >= end || CHANGES_PENDING.load(SeqCst) != 0 {
+            return None;
+        }
+        let i = FAST_SLOT.try_with(|s| s.0).ok().flatten()?;
+        let slot = &FAST_READS[i];
+        if slot[1].load(SeqCst) != 0 {
+            return None;
+        }
+        slot[0].store(at, SeqCst);
+        slot[1].store(end, SeqCst);
+        if CHANGES_PENDING.load(SeqCst) != 0 {
+            drop(FastRead(i));
+            return None;
+        }
+        Some(FastRead(i))
+    }
+}
+
+impl Drop for FastRead {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        FAST_READS[self.0][1].store(0, SeqCst);
+        if CHANGES_PENDING.load(SeqCst) != 0 {
+            // A change may wait for this read: wake it under the lock, so
+            // the wake cannot fall between its look and its wait.
+            let s = spans();
+            if s.waiting > 0 {
+                SPANS_LEFT.notify_all();
+            }
+        }
+    }
+}
+
+/// Whether a read in place held with no lock meets `[at, end)`.
+fn fast_reads_meet(at: usize, end: usize) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let handed = FAST_HANDED.load(SeqCst).min(FAST_SLOTS);
+    FAST_READS[..handed].iter().any(|r| {
+        // The end first: a start loaded after it is that read's or a later
+        // one's, and a later one began after this read ended.
+        let e = r[1].load(SeqCst);
+        e != 0 && meet(r[0].load(SeqCst), e, at, end)
+    })
 }
 
 /// Since the last frame-rate line: changes of title memory's mapping, the
@@ -2810,10 +2915,14 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     let held = {
         let end = at.saturating_add(len);
         let mut s = spans();
+        // Pending before the reads held with no lock are looked at
+        // ([`FastRead`]); given back with the change's place.
+        CHANGES_PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
         while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
+            || fast_reads_meet(at, end)
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
         {
             s = spans_wait(s, crate::stall::Doing::ChangeWait, at);
@@ -2831,8 +2940,15 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     }
 }
 
-/// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] Span);
+/// What a read of title memory in place holds ([`title_memory_reading`]):
+/// its slot while no change was pending, else its place in the spans.
+pub struct Reading(#[allow(dead_code)] Held);
+
+#[allow(dead_code)]
+enum Held {
+    Fast(FastRead),
+    Locked(Span),
+}
 
 /// For reading title memory `[at, at + len)` in place: until what it
 /// returns is dropped, the runtime changes no mapping of those bytes, so
@@ -2840,11 +2956,14 @@ pub struct Reading(#[allow(dead_code)] Span);
 /// nor held across anything that maps title memory.
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
     let end = at.saturating_add(len);
+    if let Some(fast) = FastRead::begin(at, end) {
+        return Reading(Held::Fast(fast));
+    }
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
     }
-    Reading(s.read(at, end))
+    Reading(Held::Locked(s.read(at, end)))
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
@@ -2852,11 +2971,19 @@ pub fn title_memory_reading(at: usize, len: usize) -> Reading {
 /// that has another way to read and would rather not wait.
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
     let end = at.saturating_add(len);
+    if let Some(fast) = FastRead::begin(at, end) {
+        return Some(Reading(Held::Fast(fast)));
+    }
+    title_memory_reading_now_locked(at, end)
+}
+
+/// [`title_memory_reading_now`] through the spans' lock.
+fn title_memory_reading_now_locked(at: usize, end: usize) -> Option<Reading> {
     let mut s = spans();
     if s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         return None;
     }
-    Some(Reading(s.read(at, end)))
+    Some(Reading(Held::Locked(s.read(at, end))))
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -3314,6 +3441,89 @@ pub(crate) mod calls {
 #[cfg(test)]
 mod watch_tests {
     use super::*;
+
+    /// Readers with and without the lock and a change of mapping over the
+    /// same bytes, at once: no read is under way while the change is.
+    #[test]
+    fn reads_in_place_and_changes_of_mapping_never_overlap() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        // Far from any memory of the test process: nothing is touched.
+        const BASE: usize = 0x6000_0000_0000;
+        static CHANGING_NOW: AtomicBool = AtomicBool::new(false);
+        static READS: AtomicU64 = AtomicU64::new(0);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..6)
+            .map(|t| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut n = 0u64;
+                    while !stop.load(SeqCst) {
+                        n += 1;
+                        let at = BASE + ((n as usize * 7 + t) % 32) * 4096;
+                        let held = if n % 3 == 0 {
+                            Some(title_memory_reading(at, 4096))
+                        } else {
+                            title_memory_reading_now(at, 4096)
+                        };
+                        if held.is_some() {
+                            assert!(!CHANGING_NOW.load(SeqCst), "a read under way while its bytes change");
+                            std::hint::spin_loop();
+                            assert!(!CHANGING_NOW.load(SeqCst), "a change began under a read");
+                            READS.fetch_add(1, SeqCst);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..2000 {
+            let change = title_memory_remapping(BASE, 32 * 4096);
+            CHANGING_NOW.store(true, SeqCst);
+            for _ in 0..50 {
+                std::hint::spin_loop();
+            }
+            CHANGING_NOW.store(false, SeqCst);
+            drop(change);
+            std::thread::yield_now();
+        }
+        stop.store(true, SeqCst);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert!(READS.load(SeqCst) > 0);
+    }
+
+    /// `cargo test --release -p larp-gpu --lib timing_of_reads_in_place -- --ignored --nocapture`:
+    /// nanoseconds a read's hold and release, on 8 threads at once, through
+    /// the spans' lock against the slots.
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn timing_of_reads_in_place() {
+        const BASE: usize = 0x6100_0000_0000;
+        let run = |locked: bool| {
+            let started = std::time::Instant::now();
+            let threads: Vec<_> = (0..8usize)
+                .map(|t| {
+                    std::thread::spawn(move || {
+                        for n in 0..200_000usize {
+                            let at = BASE + ((n + t) % 64) * 4096;
+                            let held = if locked {
+                                title_memory_reading_now_locked(at, at + 256)
+                            } else {
+                                title_memory_reading_now(at, 256)
+                            };
+                            std::hint::black_box(held);
+                        }
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            started.elapsed().as_nanos() as f64 / 1_600_000.0
+        };
+        let (before, now) = (run(true), run(false));
+        println!("a read in place, 8 threads: the spans' lock {before:.1} ns, the slots {now:.1} ns");
+    }
     use std::sync::{Arc, Barrier, Mutex};
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
@@ -3372,6 +3582,8 @@ mod watch_tests {
 
     #[test]
     fn journal_striping_records_and_reads_across_64mib_boundary() {
+        // Its pages share region-epoch buckets with the other journal tests'.
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base_page = 0x20_0000usize;
         let boundary = ((base_page >> JOURNAL_PAGE_STRIPE_SHIFT) + 1) << JOURNAL_PAGE_STRIPE_SHIFT;
         let first = boundary - 2;
@@ -3390,6 +3602,8 @@ mod watch_tests {
 
     #[test]
     fn subpages_accumulate_and_conservatively_promote_on_whole_page_write() {
+        // Its pages share region-epoch buckets with the other journal tests'.
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let first = 0x30_0000usize;
         let last = first + 2;
         journal_clear_range(first, last);
