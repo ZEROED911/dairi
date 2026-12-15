@@ -35,6 +35,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod freeruns;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
