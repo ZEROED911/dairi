@@ -309,7 +309,7 @@ fn stacks(why: &str) {
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.
-fn name_of(thread: u32) -> String {
+pub(crate) fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
     // SAFETY: a handle opened and closed here; the description is the
@@ -332,6 +332,20 @@ fn name_of(thread: u32) -> String {
         }
         CloseHandle(handle);
         name
+    }
+}
+
+/// Every wait our threads have noted now, idle ones aside: the thread,
+/// what it waits for, and for how many milliseconds (`crate::hitchwatch`).
+pub(crate) fn waits_now(out: &mut Vec<(u32, Doing, u64)>) {
+    let now = coarse();
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    for s in &SLOT[..taken] {
+        let what = Doing::from(s.what.load(Relaxed));
+        if matches!(what, Doing::Nothing | Doing::Idle) {
+            continue;
+        }
+        out.push((s.thread.load(Relaxed), what, now.saturating_sub(s.since.load(Relaxed))));
     }
 }
 

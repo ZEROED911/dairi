@@ -36,6 +36,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod freeruns;
+mod hitchwatch;
 mod pressure;
 mod poolheap;
 mod ownedslab;

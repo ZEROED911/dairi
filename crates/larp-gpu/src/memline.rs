@@ -112,8 +112,15 @@ fn hard_faults_in(list: &[u8], pid: usize) -> Option<u64> {
 /// This process's hard faults since it began (pages read from disk): one
 /// call into the system's process list. `None` where it answers nothing.
 pub(crate) fn hard_faults() -> Option<u64> {
-    // One buffer for every call (a megabyte or more, every five seconds and
-    // at long hitches): not made and zeroed again each time.
+    with_process_list(|list| hard_faults_in(list, std::process::id() as usize)).flatten()
+}
+
+/// `f` of the system's process list (`SystemProcessInformation`, one call);
+/// `None` where the system answers nothing.
+pub(crate) fn with_process_list<R>(f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    // One buffer for every call (a megabyte or more, every five seconds, at
+    // long hitches and during long frames, `crate::hitchwatch`): not made
+    // and zeroed again each time.
     static BUFFER: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
     let mut guard = BUFFER.lock().unwrap_or_else(|e| e.into_inner());
     let buffer: &mut Vec<u8> = &mut guard;
@@ -134,7 +141,7 @@ pub(crate) fn hard_faults() -> Option<u64> {
         if status < 0 {
             return None;
         }
-        return hard_faults_in(buffer, std::process::id() as usize);
+        return Some(f(buffer));
     }
     None
 }

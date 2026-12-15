@@ -1912,6 +1912,13 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("frame_generation_slow_pauses", crate::dlssfg::slow_pauses()),
         ("dlss_feature_make_most_ms", crate::dlss::feature_make_most_ms()),
         ("hitches_unaccounted", HITCH_UNACCOUNTED[0].load(Ordering::Relaxed)),
+        ("hitches_unattributed", HITCH_UNATTRIBUTED.load(Ordering::Relaxed)),
+        ("hitches_watched", crate::hitchwatch::counts()[0]),
+        ("hitch_our_wait", crate::hitchwatch::counts()[1]),
+        ("hitch_paging", crate::hitchwatch::counts()[2]),
+        ("hitch_starved", crate::hitchwatch::counts()[3]),
+        ("hitch_presenter_busy", crate::hitchwatch::counts()[4]),
+        ("hitch_presenter_waits", crate::hitchwatch::counts()[5]),
         ("unaccounted_ms_most", HITCH_UNACCOUNTED[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("private_mb_most", crate::memline::private_most() >> 20),
         ("commit_free_least_mb", crate::memline::commit_free_least().min(1 << 60) >> 20),
@@ -2153,6 +2160,11 @@ const UNEXPLAINED_SHARE_PCT: u128 = 40;
 /// severe hitch (microseconds): the session summary's
 /// `hitches_unaccounted` and `unaccounted_ms_most`.
 static HITCH_UNACCOUNTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Severe hitches after start-up that no measured step explains and that
+/// were not looked at while they ran (`crate::hitchwatch`): the session
+/// summary's `hitches_unattributed`.
+static HITCH_UNATTRIBUTED: AtomicU64 = AtomicU64::new(0);
 
 /// A severe hitch's sample, counted into `into` ([`HITCH_UNACCOUNTED`]).
 fn note_unaccounted_in(into: &[AtomicU64; 2], sample: &HitchSample) {
@@ -15106,6 +15118,9 @@ impl Meter {
         // Page faults during this frame (one cheap call a frame), for a
         // long hitch's line.
         let frame_faults = crate::memline::note_frame();
+        // What the threads did during this frame, if it ran long enough to
+        // be looked at (`crate::hitchwatch`).
+        let judged = crate::hitchwatch::presented(self.presented.map_or(0, |before| (now - before).as_micros() as u64));
         self.waits_us[0] = self.waits_us[0].saturating_add(h_us[HITCH_THIN_WAIT]);
         self.waits_us[1] = self.waits_us[1].saturating_add(h_us[HITCH_HEAPFEED]);
         if let Some(before) = self.presented.replace(now) {
@@ -15138,6 +15153,13 @@ impl Meter {
                 };
                 if sample.dt_us >= SEVERE_HITCH_US {
                     note_unaccounted_in(&HITCH_UNACCOUNTED, &sample);
+                    match &judged {
+                        Some(j) => crate::hitchwatch::count(j),
+                        None if sample.unexplained() => {
+                            HITCH_UNATTRIBUTED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        None => {}
+                    }
                 }
                 let (immediate, summary) = self.hitches.record(now, sample, log_all);
                 if immediate {
@@ -15160,6 +15182,13 @@ impl Meter {
                         making = sample.making,
                         "hitch: frame interval exceeded threshold"
                     );
+                    if let Some(j) = &judged {
+                        tracing::warn!(
+                            dt_ms = format_args!("{:.1}", sample.dt_us as f64 / 1e3),
+                            "hitch: who held it: {}",
+                            crate::hitchwatch::line(j, crate::stall::name_of)
+                        );
+                    }
                     if sample.dt_us >= LONG_HITCH_US {
                         // Paging, or the whole process held: the page
                         // faults of the frame, and the hard ones (pages read
@@ -18618,6 +18647,13 @@ mod mips_retire_batch_tests {
                 "frame_generation_slow_pauses",
                 "dlss_feature_make_most_ms",
                 "hitches_unaccounted",
+                "hitches_unattributed",
+                "hitches_watched",
+                "hitch_our_wait",
+                "hitch_paging",
+                "hitch_starved",
+                "hitch_presenter_busy",
+                "hitch_presenter_waits",
                 "unaccounted_ms_most",
                 "private_mb_most",
                 "commit_free_least_mb",
