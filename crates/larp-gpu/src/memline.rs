@@ -179,8 +179,14 @@ pub(crate) struct Walked {
 }
 
 /// Walks the address space once: every committed private region, given
-/// to the owner `owner` names for its reservation's base and length.
-pub(crate) fn walk(owner: impl Fn(usize, usize) -> Owner) -> Walked {
+/// to the owner `owner` names for its reservation's base and length; a
+/// region of a reservation that is the host's goes to the layer's
+/// allocator when `heap` holds at the region's own base. An allocator's
+/// reservation begins with its bookkeeping, not with memory it gave out
+/// (mimalloc v3: its page map has no page there), so the reservation's
+/// base alone never says it is the allocator's: asked that way, the heap's
+/// share of the last playtest read 0 MB and its bytes were the host's.
+pub(crate) fn walk(owner: impl Fn(usize, usize) -> Owner, heap: impl Fn(usize) -> bool) -> Walked {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut walked = Walked::default();
     let mut at = 0usize;
@@ -205,6 +211,7 @@ pub(crate) fn walk(owner: impl Fn(usize, usize) -> Owner) -> Walked {
                     who
                 }
             };
+            let who = if who == Owner::Host && heap(base) { Owner::Heap } else { who };
             walked.by[who as usize] += len as u64;
             walked.total += len as u64;
         } else if info.State == MEM_COMMIT && charged_view(info.Type, info.Protect) {
@@ -238,18 +245,22 @@ fn charged_view(kind: u32, protect: u32) -> bool {
         || (kind == MEM_IMAGE && (base == PAGE_READWRITE || base == PAGE_EXECUTE_READWRITE))
 }
 
-/// The owner of a private region of the running title: the title's
-/// reservations, the arena, else the host.
+/// The owner of a private reservation of the running title: the title's
+/// reservations, the arena, else the host ([`walk`] then finds the
+/// allocator's regions among the host's, with [`heap_now`]).
 fn owner_now(base: usize, len: usize) -> Owner {
     if crate::pager::in_arena(base, len.min(1 << 16).max(1)) {
         Owner::Arena
     } else if crate::regions::in_title_reservation(base) {
         Owner::Title
-    } else if HEAP_TEST.get().is_some_and(|test| test(base)) {
-        Owner::Heap
     } else {
         Owner::Host
     }
+}
+
+/// Whether a region's base is in the layer's allocator's memory.
+fn heap_now(at: usize) -> bool {
+    HEAP_TEST.get().is_some_and(|test| test(at))
 }
 
 /// What the shares hold by their own counts, in bytes: of the host's, the
@@ -380,7 +391,7 @@ fn run() {
         let hard_now = hard_faults();
         let hard = hard_now.zip(hard_before).map(|(n, b)| n.saturating_sub(b));
         lines += 1;
-        let walked = (lines % WALK_EVERY == 0).then(|| (walk(owner_now), Named::now()));
+        let walked = (lines % WALK_EVERY == 0).then(|| (walk(owner_now, heap_now), Named::now()));
         let text = line(&now, &before, then.elapsed().as_secs_f64(), hard, walked.as_ref().map(|(w, n)| (w, n)));
         tracing::info!("{text}");
         *LAST_HARD.lock().unwrap_or_else(|e| e.into_inner()) = hard_now.map(|h| (h, Instant::now()));
@@ -425,7 +436,7 @@ mod tests {
         let mine = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(mine, 0);
         let owner = |base: usize, _len: usize| if base == mine { Owner::Title } else { Owner::Host };
-        let walked = walk(owner);
+        let walked = walk(owner, |_| false);
         let private = sample().expect("the process's memory").private;
         // SAFETY: the reservation made above, released once.
         unsafe { VirtualFree(mine as *mut _, 0, MEM_RELEASE) };
@@ -436,6 +447,35 @@ mod tests {
         // The parts add up to the system's private bytes within 10%.
         let (a, b) = (walked.total as f64, private as f64);
         assert!((a - b).abs() <= b * 0.10, "walked {a} against private {b}");
+    }
+
+    #[test]
+    fn the_allocator_s_regions_are_found_past_its_reservation_s_first_one() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        const PAGE: usize = 4096;
+        // A reservation laid out as an allocator's: a first region of its
+        // own bookkeeping, then the memory it gives out (another region:
+        // another protection).
+        // SAFETY: a fresh allocation of the system's choice.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut old = 0;
+        // SAFETY: the first page of the reservation made above.
+        assert_ne!(unsafe { VirtualProtect(base as *const _, PAGE, PAGE_READONLY, &mut old) }, 0);
+        let given = base + PAGE;
+        // The allocator's own test: an address of memory it gave out.
+        let its = |at: usize| (given..base + 4 * PAGE).contains(&at);
+        // Asked at the reservation's base, as before: none of it was found.
+        let at_base = walk(|res, _| if its(res) { Owner::Heap } else { Owner::Host }, |_| false);
+        // Asked at each region's base: the three pages it gave out.
+        let by_region = walk(|_, _| Owner::Host, its);
+        // SAFETY: the reservation made above, released once.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(at_base.by[Owner::Heap as usize], 0);
+        assert_eq!(by_region.by[Owner::Heap as usize], 3 * PAGE as u64);
+        assert_eq!(by_region.by.iter().sum::<u64>(), by_region.total);
     }
 
     #[test]
