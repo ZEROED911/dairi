@@ -3893,7 +3893,7 @@ fn constant_bytes(size: u32) -> u32 {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
-    let (kept, shift, _) = make_inner(view, at)?;
+    let (kept, shift, _) = make_inner(view, at, crate::residency::Slot::InPlace)?;
     Some((kept, shift))
 }
 
@@ -3905,7 +3905,7 @@ pub(super) fn make_resolved(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     range: Option<(u64, u64)>,
 ) -> Option<(Kept, u32, Option<super::stage::Resolved>)> {
-    let (kept, shift, found) = make_inner(view, at)?;
+    let (kept, shift, found) = make_inner(view, at, crate::residency::Slot::Staged)?;
     let resolved = match (range, found) {
         (Some((start, end)), Some((shadow, base, width))) => buffer_range(view).and_then(|(address, len)| {
             if len == 0 {
@@ -3928,6 +3928,7 @@ pub(super) fn make_resolved(
 fn make_inner(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    slot: crate::residency::Slot,
 ) -> Option<(Kept, u32, Option<(crate::shadow::Found, u64, u64)>)> {
     let host = host()?;
     let device = &host.device;
@@ -3990,9 +3991,10 @@ fn make_inner(
                 {
                     return None;
                 }
-                // A list already sent may read the slot: the texture must be
-                // resident before its view is there (`crate::residency`).
-                crate::residency::settle(texture);
+                // Written in place, a list already sent may read the slot:
+                // the texture must be resident before its view is there
+                // (`crate::residency`).
+                crate::residency::settle_for(slot, texture);
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -4062,7 +4064,7 @@ fn make_inner(
             {
                 return None;
             }
-            crate::residency::settle(texture);
+            crate::residency::settle_for(slot, texture);
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
                 device.CreateUnorderedAccessView(
@@ -4097,7 +4099,7 @@ fn make_inner(
                 return make_event(view, at).map(|(kept, _)| (kept, 0, None));
             }
             if let Some(view) = placed_texture_with(view, true) {
-                let made = make_inner(&view, at);
+                let made = make_inner(&view, at, slot);
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
                     && let View::Shader(r, _) = view

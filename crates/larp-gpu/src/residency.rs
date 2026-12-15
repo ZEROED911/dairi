@@ -60,8 +60,10 @@ static HIGHEST: AtomicU64 = AtomicU64::new(0);
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
 
 /// Textures made resident asynchronously, enqueues refused, CPU waits in
-/// [`settle`], queue waits put by [`gate`], microseconds of those CPU waits.
-static ASYNC_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// [`settle`], queue waits put by [`gate`], microseconds of those CPU waits,
+/// the longest of them, staged views of pending textures that went by
+/// ([`settle_for`]).
+static ASYNC_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
@@ -250,10 +252,60 @@ fn gate(queue: &ID3D12CommandQueue) {
     }
 }
 
+/// Where a view of a texture is written, which decides whether its writer
+/// must wait for the texture's residency ([`settle_for`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Slot {
+    /// A slot of the title's own heap, rewritten in place: a list already
+    /// sent may read it.
+    InPlace,
+    /// A staging slot (`crate::descriptor::stage`): handed out only once no
+    /// list that may name it is live, that is, once every submission that
+    /// could read it has run. Only lists submitted from now on can name the
+    /// view, and each waits on its queue for every texture pending
+    /// ([`gate`]), so no list reads it before it is resident.
+    Staged,
+}
+
+/// Whether a view written at `slot` waits on the CPU for its texture's
+/// residency: `LARP_STAGED_VIEWS_WAIT=1` brings back the v2.2.0 rule (every
+/// view of a pending texture waits).
+fn waits_on_cpu(slot: Slot, staged_wait: bool) -> bool {
+    slot == Slot::InPlace || staged_wait
+}
+
+fn staged_views_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::env_var("LARP_STAGED_VIEWS_WAIT").is_ok_and(|value| {
+            let value = crate::env_value_unquoted(&value);
+            value == "1" || value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true")
+        })
+    })
+}
+
+/// [`settle`] where a view written at `slot` needs it. A staged view of a
+/// texture still pending is counted (`residency_waits_spared`): the waits
+/// the v2.2.0 rule took there, at most.
+pub(crate) fn settle_for(slot: Slot, resource: &ID3D12Resource) {
+    if waits_on_cpu(slot, staged_views_wait()) {
+        settle(resource);
+        return;
+    }
+    if PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if let Some(fence) = FENCE_FOR_WAITS.get()
+        && !resident_without_lock(fence)
+    {
+        ASYNC_COUNTS[6].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Before a view of `resource` is written where a list already sent may
 /// read it: waits (on this thread) until the resource is resident, if its
 /// residency is still pending.
-pub(crate) fn settle(resource: &ID3D12Resource) {
+fn settle(resource: &ID3D12Resource) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -303,14 +355,28 @@ pub(crate) fn async_counts() -> [u64; 4] {
 /// Queue waits put by [`gate`], CPU waits in [`settle`], the microseconds
 /// they took and the longest of them, since the start (the session
 /// summary's `residency_waits`, `residency_cpu_waits`,
-/// `residency_cpu_wait_ms`, `residency_cpu_wait_most_ms`).
-pub(crate) fn waits() -> [u64; 4] {
-    [3, 2, 4, 5].map(|i| ASYNC_COUNTS[i].load(Ordering::Relaxed))
+/// `residency_cpu_wait_ms`, `residency_cpu_wait_most_ms`), and staged views
+/// of pending textures that did not wait (`residency_waits_spared`).
+pub(crate) fn waits() -> [u64; 5] {
+    [3, 2, 4, 5, 6].map(|i| ASYNC_COUNTS[i].load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{take_completed, wait_needed};
+    use super::{Slot, take_completed, wait_needed, waits_on_cpu};
+
+    #[test]
+    fn only_a_view_written_in_place_waits_on_the_cpu_for_its_texture() {
+        // The title's heap, rewritten in place: a list already sent may read
+        // the slot, so the writer waits.
+        assert!(waits_on_cpu(Slot::InPlace, false));
+        // A staging slot comes back only after every list that may name it
+        // has run; the lists that name it from now on wait on their queues.
+        assert!(!waits_on_cpu(Slot::Staged, false));
+        // The v2.2.0 rule, on request.
+        assert!(waits_on_cpu(Slot::Staged, true));
+        assert!(waits_on_cpu(Slot::InPlace, true));
+    }
 
     #[test]
     fn a_queue_waits_once_for_the_highest_value_however_many_textures_pend() {
