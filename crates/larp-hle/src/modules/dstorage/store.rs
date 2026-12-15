@@ -966,6 +966,64 @@ mod tests {
         assert_eq!(w_large.get_from(&reloaded).expect("reloaded large").bytes(), large.as_slice());
     }
 
+    /// The entries the killed writer stores: offset and a payload of its own.
+    fn kill_payload(i: u64) -> Vec<u8> {
+        let len = if i % 4 == 0 { WRITE_MERGE_MAX + 4096 } else { 3000 + i as usize };
+        (0..len).map(|b| ((b as u64 * 7 + i * 13) & 0xff) as u8).collect()
+    }
+
+    const KILL_ENTRIES: u64 = 40;
+    const KILL_CHILD: &str = "LARP_TEST_STORE_KILLED_WRITER";
+
+    #[test]
+    fn entries_written_before_the_process_is_terminated_survive_it() {
+        let file = fake_file("G:\\data\\streamed.bin");
+        if let Ok(dir) = std::env::var(KILL_CHILD) {
+            // The child: stores the entries, says so, and waits to be killed
+            // with its files open and nothing closed or flushed by it.
+            let dir = PathBuf::from(dir);
+            let store = Store::new(&dir, 64 << 20);
+            let mut files = load(&store, &dir).expect("load new store");
+            let mut buf = Vec::new();
+            for i in 0..KILL_ENTRIES {
+                let entry = make_entry(&file, i << 20, kill_payload(i));
+                assert!(matches!(append_entry(&store, &mut files, &entry, &mut buf), Ok(WriteOutcome::Stored)));
+            }
+            std::fs::write(dir.join("written"), b"").expect("marker");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        let dir = TempDir::new("killed");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "modules::dstorage::store::tests::entries_written_before_the_process_is_terminated_survive_it"])
+            .args(["--nocapture", "--test-threads=1"])
+            .env(KILL_CHILD, &dir.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the writer");
+        let waited = std::time::Instant::now();
+        while !dir.0.join("written").exists() {
+            assert!(waited.elapsed().as_secs() < 60, "the writer never finished");
+            assert!(child.try_wait().expect("child state").is_none(), "the writer exited before it was killed");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // `kill` is TerminateProcess: no destructor, flush or close runs.
+        child.kill().expect("terminate the writer");
+        child.wait().expect("reap the writer");
+        let store = Store::new(&dir.0, 64 << 20);
+        let files = load(&store, &dir.0).expect("reload after the kill");
+        assert_eq!(store.index.read().unwrap().len() as u64, KILL_ENTRIES);
+        for i in 0..KILL_ENTRIES {
+            let payload = kill_payload(i);
+            let wanted = Wanted { key: fake_key(&file, i << 20, payload.len() as u32), file: &file };
+            assert_eq!(wanted.get_from(&store).expect("stored before the kill").bytes(), payload.as_slice(), "entry {i}");
+        }
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+    }
+
     #[test]
     fn reader_scratch_buffer_reused_and_outlier_not_retained() {
         let dir = TempDir::new("scratch");
