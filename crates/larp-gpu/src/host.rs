@@ -1882,6 +1882,7 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("input_poll_gap_most_ms", INPUT_POLLS[2].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("hitches_unaccounted", HITCH_UNACCOUNTED[0].load(Ordering::Relaxed)),
         ("unaccounted_ms_most", HITCH_UNACCOUNTED[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
+        ("private_mb_most", crate::memline::private_most() >> 20),
     ]
 }
 
@@ -2065,6 +2066,9 @@ impl HitchSample {
         u128::from(self.largest_step_us()) * 100 < u128::from(self.dt_us) * UNEXPLAINED_SHARE_PCT
     }
 }
+
+/// A hitch this long has its page faults said ([`crate::memline`]).
+const LONG_HITCH_US: u64 = 500_000;
 
 /// The share of a hitch below which its largest measured step does not
 /// explain it ([`HitchSample::unexplained`]).
@@ -2379,6 +2383,7 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host device: D3D12 device made");
+        crate::memline::start();
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
         Ok(Host {
@@ -15024,6 +15029,9 @@ impl Meter {
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
+        // Page faults during this frame (one cheap call a frame), for a
+        // long hitch's line.
+        let frame_faults = crate::memline::note_frame();
         self.waits_us[0] = self.waits_us[0].saturating_add(h_us[HITCH_THIN_WAIT]);
         self.waits_us[1] = self.waits_us[1].saturating_add(h_us[HITCH_HEAPFEED]);
         if let Some(before) = self.presented.replace(now) {
@@ -15078,6 +15086,19 @@ impl Meter {
                         making = sample.making,
                         "hitch: frame interval exceeded threshold"
                     );
+                    if sample.dt_us >= LONG_HITCH_US {
+                        // Paging, or the whole process held: the page
+                        // faults of the frame, and the hard ones (pages read
+                        // from disk) since the last memory line.
+                        let hard = crate::memline::hitch_hard_faults();
+                        tracing::warn!(
+                            dt_ms = format_args!("{:.1}", sample.dt_us as f64 / 1e3),
+                            faults = frame_faults,
+                            hard_faults_since_line = hard.map_or_else(|| "unknown".to_owned(), |(n, _)| n.to_string()),
+                            line_secs_ago = format_args!("{:.1}", hard.map_or(0.0, |(_, s)| s)),
+                            "hitch: page faults during a hitch of over half a second"
+                        );
+                    }
                 }
                 if let Some(s) = summary {
                     tracing::warn!(
@@ -18478,7 +18499,8 @@ mod mips_retire_batch_tests {
                 "input_polls_late",
                 "input_poll_gap_most_ms",
                 "hitches_unaccounted",
-                "unaccounted_ms_most"
+                "unaccounted_ms_most",
+                "private_mb_most"
             ]
         );
         let s = super::SessionStats::new();

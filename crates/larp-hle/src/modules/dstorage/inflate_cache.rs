@@ -10,6 +10,14 @@ const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
 
+/// Decoded bytes held across every shard, for the memory line.
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Decoded bytes the cache holds now.
+pub(crate) fn held() -> u64 {
+    HELD.load(Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
     File {
@@ -59,10 +67,12 @@ impl Shard {
             }
             if let Some((old, _)) = self.data.remove(&old) {
                 self.used -= old.capacity();
+                HELD.fetch_sub(old.capacity() as u64, Relaxed);
             }
         }
         self.order.push_back(key);
         self.used += cost;
+        HELD.fetch_add(cost as u64, Relaxed);
         self.data.insert(key, (value, false));
     }
 }

@@ -688,6 +688,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         }
         let slots = decode_slots(started, overridden);
         let _ = DECODE.set(Slots::new(slots));
+        // What the memory line names as DirectStorage's: decoded data kept
+        // for re-reads and data waiting for the store's writer.
+        larp_gpu::on_dstorage_bytes(|| inflate_cache::held() + store::pending_bytes());
         if overridden.is_some() {
             tracing::info!(workers = started, decode_slots = slots, "dstorage: decode slots set by DAIRI_EXP_DSTORAGE_SLOTS");
         } else {

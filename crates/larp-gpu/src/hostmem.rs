@@ -325,6 +325,11 @@ impl Account {
         pools.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
         pools
     }
+
+    /// The pools' bytes at `place`, without the heaps' free space.
+    pub(crate) fn placed(&self, place: Place) -> u64 {
+        self.pools.iter().map(|p| p[place as usize]).sum()
+    }
 }
 
 /// Reads the account: atomics, and D3D12 Memory Allocator's own counts

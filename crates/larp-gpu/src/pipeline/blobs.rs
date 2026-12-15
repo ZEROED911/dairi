@@ -215,6 +215,22 @@ pub(crate) fn prepare_host() {
 
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of the cached blobs of every pipeline made or loaded, and
+/// their count: what one host pipeline holds of the driver's code, as
+/// measured ([`bytes_each`]).
+static BLOB_SIZES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn note_blob_size(bytes: usize) {
+    BLOB_SIZES[0].fetch_add(bytes as u64, Relaxed);
+    BLOB_SIZES[1].fetch_add(1, Relaxed);
+}
+
+/// The mean bytes of a pipeline's cached blob so far; 0 before any.
+pub(crate) fn bytes_each() -> u64 {
+    let [bytes, count] = BLOB_SIZES.each_ref().map(|n| n.load(Relaxed));
+    bytes.checked_div(count).unwrap_or(0)
+}
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
@@ -655,6 +671,7 @@ pub(crate) fn pipeline(
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                    note_blob_size(blob.len());
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
@@ -726,7 +743,10 @@ pub(crate) fn pipeline(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            note_blob_size(blob.len());
+            queue(name, blob, replace)
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }

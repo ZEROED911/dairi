@@ -750,6 +750,11 @@ static KEPT_PRELOADED: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
+/// Host pipelines kept now: for draws, preloaded and compute.
+pub(crate) fn kept_now() -> u64 {
+    [&KEPT_FOR_DRAWS, &KEPT_PRELOADED, &KEPT_COMPUTE].iter().map(|n| n.load(Ordering::Relaxed)).sum()
+}
+
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 /// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
