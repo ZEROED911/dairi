@@ -211,7 +211,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         // One of the option's own values, by its text.
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::FrameGenerationMinBaseFps => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
@@ -282,6 +284,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
+        Target::FrameGenerationMinBaseFps => larp_gpu::dlssfg::ask_min_base_fps(
+            value.map_or(larp_gpu::dlssfg::DEFAULT_MIN_BASE_FPS, |v| v as u32),
+        ),
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
@@ -324,7 +329,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
-        Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::FrameGenerator | Target::FrameGenerationMinBaseFps => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr => larp_gpu::hdr::status(),
@@ -672,6 +677,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenerationMinBaseFps
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -709,6 +715,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenerationMinBaseFps
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov

@@ -507,6 +507,7 @@ export const upscalingTabFields: string[] = [
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
+  'frame_generation_min_base_fps',
   'useMfgUnlocker',
   'reflex',
 ]
@@ -550,6 +551,7 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',
   frame_generation: 'Adds extra frames for smoother motion.',
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
+  frame_generation_min_base_fps: 'Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.',
   reflex: 'Reduces the delay between input and what you see.',
   frame_warp: 'Experimental: warps each 3D frame to your latest aim just before display. The HUD stays unwarped. Needs nvngx_latewarp.dll.',
   texture_detail: 'Lower this if you run out of video memory.',
@@ -617,6 +619,13 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '2x', label: '2×' },
     { value: '3x', label: '3×' },
     { value: '4x', label: '4×' },
+  ],
+  frame_generation_min_base_fps: [
+    { value: 'default', label: '40', matches: ['default', '40'] },
+    { value: 'off', label: 'Off' },
+    { value: '30', label: '30' },
+    { value: '50', label: '50' },
+    { value: '60', label: '60' },
   ],
   frame_generator: [
     { value: 'default', label: 'Auto' },

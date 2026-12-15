@@ -1524,7 +1524,8 @@ pub(crate) fn present(
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
     }
-    let plain = steps_aside(plain, menu_changes(crate::overlay::menu_shown()));
+    let slow = base_too_slow();
+    let plain = steps_aside(plain, menu_changes(crate::overlay::menu_shown()) || slow);
     let target = wanted();
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
@@ -1799,6 +1800,95 @@ fn hitch_resets_history(before: Option<Instant>, now: Instant) -> bool {
 /// the menu resets history ([`history_reset`]).
 pub(crate) fn steps_aside(read_now: bool, menu_shown: bool) -> bool {
     read_now || menu_shown
+}
+
+/// The title's frame rate under which frame generation pauses
+/// (`frame_generation_min_base_fps`; 0: never). 40 by default: under it each
+/// frame held back for the pictures between adds 25 ms or more to what the
+/// pad does reaching the screen, and the pictures made from frames that far
+/// apart smear in motion.
+pub const DEFAULT_MIN_BASE_FPS: u32 = 40;
+static MIN_BASE_FPS: AtomicU32 = AtomicU32::new(DEFAULT_MIN_BASE_FPS);
+
+/// Sets the base frame rate under which frame generation pauses (0: never).
+pub fn ask_min_base_fps(fps: u32) {
+    MIN_BASE_FPS.store(fps, Relaxed);
+}
+
+/// The base frame rate frame generation pauses under (0: never).
+pub fn min_base_fps() -> u32 {
+    MIN_BASE_FPS.load(Relaxed)
+}
+
+/// The title's frames' pace as frame generation sees it: the average of
+/// their intervals (a moving one, each frame a tenth; an interval counts at
+/// most a tenth of a second, so one hitch does not stand for a slow scene),
+/// whether generation is paused for it, and the frames in a row that point
+/// the other way.
+#[derive(Debug, Clone, Copy, Default)]
+struct BasePace {
+    average_us: f64,
+    paused: bool,
+    streak: u32,
+}
+
+/// Frames in a row under the floor before generation pauses, and over it
+/// (by [`RESUME_ABOVE_PCT`]) before it resumes.
+const PAUSE_FRAMES: u32 = 30;
+const RESUME_FRAMES: u32 = 60;
+/// Generation resumes only this far above the floor (percent of it).
+const RESUME_ABOVE_PCT: f64 = 115.0;
+
+impl BasePace {
+    /// One title frame `interval_us` after the one before; `min_fps` the
+    /// floor (0: never pauses). Returns whether generation is paused.
+    fn step(&mut self, interval_us: u64, min_fps: u32) -> bool {
+        let interval = (interval_us as f64).min(100_000.0);
+        self.average_us = if self.average_us == 0.0 { interval } else { self.average_us * 0.9 + interval * 0.1 };
+        if min_fps == 0 {
+            (self.paused, self.streak) = (false, 0);
+            return false;
+        }
+        let fps = 1e6 / self.average_us.max(1.0);
+        let floor = f64::from(min_fps);
+        let other_way = if self.paused { fps >= floor * RESUME_ABOVE_PCT / 100.0 } else { fps < floor };
+        self.streak = if other_way { self.streak + 1 } else { 0 };
+        if self.streak >= if self.paused { RESUME_FRAMES } else { PAUSE_FRAMES } {
+            (self.paused, self.streak) = (!self.paused, 0);
+        }
+        self.paused
+    }
+}
+
+static BASE_PACE: Mutex<(BasePace, Option<Instant>)> = Mutex::new((BasePace { average_us: 0.0, paused: false, streak: 0 }, None));
+/// Pauses for a slow base frame rate since the start (the session
+/// summary's `frame_generation_slow_pauses`).
+static SLOW_PAUSES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn slow_pauses() -> u64 {
+    SLOW_PAUSES.load(Relaxed)
+}
+
+/// A title frame is presented: whether frame generation pauses for the
+/// base frame rate ([`BasePace`]), saying when that starts or stops.
+fn base_too_slow() -> bool {
+    let now = Instant::now();
+    let mut held = BASE_PACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (pace, before) = &mut *held;
+    let Some(last) = before.replace(now) else { return false };
+    let was = pace.paused;
+    let interval = u64::try_from(now.saturating_duration_since(last).as_micros()).unwrap_or(u64::MAX);
+    let paused = pace.step(interval, min_base_fps());
+    if paused != was && generated_each() != 0 {
+        let fps = 1e6 / pace.average_us.max(1.0);
+        if paused {
+            SLOW_PAUSES.fetch_add(1, Relaxed);
+            tracing::info!(base_fps = format_args!("{fps:.1}"), floor = min_base_fps(), "frame generation: paused under the base frame rate floor");
+        } else {
+            tracing::info!(base_fps = format_args!("{fps:.1}"), floor = min_base_fps(), "frame generation: resumes over the base frame rate floor (history reset)");
+        }
+    }
+    paused
 }
 
 /// Whether a frame given to DLSS-G resets its history: the title says so, or
@@ -2664,6 +2754,32 @@ mod tests {
             UiPrepMode::CompositeClearSdr
         );
         assert_eq!(select_ui_prep_mode(&[(3840, 2160, 28, true)], [1920, 1080], true, true, None), UiPrepMode::CompositeHdrPq);
+    }
+
+    #[test]
+    fn frame_generation_pauses_under_the_base_floor_and_resumes_well_over_it() {
+        use super::BasePace;
+        let mut pace = BasePace::default();
+        let run = |pace: &mut BasePace, frames: u32, us: u64, floor: u32| {
+            (0..frames).map(|_| pace.step(us, floor)).last().unwrap_or(false)
+        };
+        // 60 fps over a 40 floor: generating.
+        assert!(!run(&mut pace, 200, 16_667, 40));
+        // A single 2.5 s hitch (Machine B, launcher1.log:3588) does not
+        // pause it: it counts as 100 ms, and one frame is not a streak.
+        assert!(!pace.step(2_565_700, 40));
+        assert!(!run(&mut pace, 100, 16_667, 40));
+        // 33 fps: paused once its average is under 40 fps for 30 frames
+        // (about 10 frames to get there), not before.
+        assert!(!run(&mut pace, 35, 30_000, 40));
+        assert!(run(&mut pace, 10, 30_000, 40));
+        // 42 fps is over the floor but not 15% over it: still paused.
+        assert!(run(&mut pace, 300, 23_800, 40));
+        // 50 fps: resumes after its longer streak.
+        assert!(run(&mut pace, 40, 20_000, 40));
+        assert!(!run(&mut pace, 200, 20_000, 40));
+        // A floor of 0 never pauses.
+        assert!(!run(&mut pace, 300, 50_000, 0));
     }
 
     #[test]

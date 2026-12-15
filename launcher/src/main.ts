@@ -1374,6 +1374,17 @@ function renderQuickGraphicsInner(): string {
               renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
           )}
           ${row(
+            t('Frame generation floor'),
+            t('Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.'),
+            renderSegmentedHtml(
+              'setting',
+              'frame_generation_min_base_fps',
+              settingValue('frame_generation_min_base_fps'),
+              segmentedTitleControls.frame_generation_min_base_fps,
+              fgOff,
+            ),
+          )}
+          ${row(
             t('FPS cap'),
             t('Highest frame rate the game runs at.'),
             renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),

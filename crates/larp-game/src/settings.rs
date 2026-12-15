@@ -52,6 +52,9 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// The title's frame rate under which frame generation pauses
+    /// (`larp_gpu::dlssfg::ask_min_base_fps`): 0 never.
+    FrameGenerationMinBaseFps,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -96,6 +99,7 @@ impl Target {
             Target::FrameWarp => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenerationMinBaseFps => Some("40"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("default"),
@@ -120,6 +124,7 @@ impl Target {
             | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenerationMinBaseFps
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -523,6 +528,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FRAME_GENERATOR"),
     },
     Setting {
+        key: "frame_generation_min_base_fps",
+        page: Page::Picture,
+        label: "Frame generation floor",
+        about: "Frame generation pauses while the title's own frame rate stays under this, and resumes once it is 15% over it. Under about 40 each frame held back for the pictures between adds 25 ms or more before the pad shows on screen. 40 by default.",
+        target: Target::FrameGenerationMinBaseFps,
+        choices: &[c("off", 0.0), c("30", 30.0), c("40", 40.0), c("50", 50.0), c("60", 60.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_GENERATION_MIN_BASE_FPS"),
+    },
+    Setting {
         key: "reflex",
         page: Page::Picture,
         label: "NVIDIA Reflex",
@@ -852,7 +867,7 @@ mod tests {
         }
         assert!(super::retired("neural_rendering"));
         assert!(super::retired(" Neural_Rendering "));
-        assert!(!super::retired("frame_generation"));
+        assert!(!super::retired("frame_generation_min_base_fps"));
     }
     use super::*;
 
