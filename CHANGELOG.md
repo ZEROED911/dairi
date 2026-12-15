@@ -1,5 +1,127 @@
 # Changelog
 
+## 2.1.0
+
+A last pass on freezes, late textures and controller lag, from two
+v2.0.0 playtests: Machine A (launcher.log) and Machine B (launcher1.log),
+both with 16 logical processors and 32 GB of RAM. Several of their
+problems had no cause the logs could name. This release fixes the ones
+the logs explain and measures the rest, so the next playtest can tell.
+
+**Unit-tested only:** every change below. None has been checked in a
+playtest yet. "Needs a playtest" marks what a unit test cannot show.
+
+### Freezes and memory
+- **Near the commit ceiling, no pipeline is kept ahead of its first
+  ask.** Private bytes reached 24,997 MB against a ceiling of 19,581 MB
+  on B and 31,110 MB against 19,617 MB on A. Preloaded, mesh-stage and
+  extra retention now stop at 80% of the ceiling and resume under 70%.
+  Tested at 16 and 32 GB. *Needs a playtest:* how far private bytes then
+  stay under the ceiling. A kept pipeline is still never evicted: draws
+  and lists in flight hold it.
+- **A fallen card budget sheds at once.** B's budget fell from 11,345 MB
+  to 8,145 MB, and later to 8,217 MB with 8,256 MB in use, while the
+  rescue and emergency passes waited 12 to 30 frames. A fall of 5% or
+  more with use at 80% of the new budget now sheds in the same frame.
+  Every pass sheds in one order: idle shadow copies and their uploads,
+  upload scratch, idle spare heaps, then far mips, last and only at the
+  tier's mip share. *Needs a playtest:* `vram_emergency_passes` and the
+  driver's video-memory warnings.
+
+### Late textures (road and cars)
+- **Reads the title waits on go first, the rest newest first.** On both
+  machines every late read was an urgent one, so urgency by class ordered
+  nothing. B's reads waited up to 5,780 ms for a worker. Reads ahead of a
+  status entry the title waits on now go before every other queue's. Each
+  queue otherwise offers its newest read, unless its oldest has waited
+  100 ms. One worker in six starts only blocked reads. Decode slots stay
+  one per worker, and workers stay BELOW_NORMAL unless a read blocks the
+  title. *Needs a playtest:* `dstorage_queue_most_ms` and
+  `dstorage_blocked_reads_late`.
+- **Store entries survive a killed process.** This was already the case;
+  a test now kills a writer child with TerminateProcess and reads back
+  all 40 of its entries.
+- **A texture whose bytes landed is made where they land.** Textures
+  were made in the order their reads were enqueued, so one that had
+  landed waited behind reads that were seconds late. The reading thread
+  now makes it if the makers have not. A texture made ahead counts
+  against the limit of 1,024 for two seconds only, so late drains stop
+  holding the others back. `take()` stays unpaced and the limit stays
+  1,024. *Needs a playtest:* `mips_inline_queued` (A 6,788, B 3,243) and
+  `held_back` (A 21,308, B 13,080).
+
+### Controller lag and frame generation
+- **Frame generation pauses under a base frame rate floor.** A new
+  option, `frame_generation_min_base_fps`, takes off, 30, 40, 50 or 60
+  and **defaults to 40**. Under 40 fps, each base frame held back for the
+  generated pictures adds 25 ms or more before a press shows on screen.
+  Streamline reset its frame timer for frames over 100 ms 204 times on B
+  and 128 times on A. Generation pauses after 30 frames under the floor
+  (a moving average with each interval counted at most 100 ms, so one
+  hitch does not count as a slow scene). It resumes after 60 frames at
+  15% over the floor. The option is in the F10 menu and the launcher's
+  upscaling tab. *Needs a playtest:* whether 40 suits both machines.
+
+### Startup
+- **The held title compiles on all logical processors but two.** B's
+  first start held the title for 1,913,178 ms while 80,583 pipelines
+  were made on 8 workers of 16 logical processors. It now uses 14 at
+  32 GB, capped at 4 at 16 GB, 8 up to 24 GB, 24 up to 64 GB and 30
+  above. The commit-ceiling throttle still applies. *Needs a playtest:*
+  the cold-start time on B.
+- **The list of creations is saved every 2 s while the title is held**
+  (it was 20 s), so a start that is closed or killed keeps nearly all of
+  them. A test kills a writer child and finds every append it made.
+- **The launcher shows the held title's progress and time left.** It
+  reads "Building pipelines N% · mm:ss left" from a PROGRESS line the
+  game prints each second. The time left is the rate so far, once 5 s
+  have passed.
+
+### Settings
+- **One list of retired keys.** `neural_rendering` warned as unknown on
+  every start on B. The layer and the launcher now share one list
+  (language, exposure, nvapi_cvv, neural_rendering). The layer passes
+  over these keys quietly, and the launcher drops them when it rewrites
+  settings.ini.
+
+### Diagnostics
+New in the session summary: `hitches_unaccounted`,
+`unaccounted_ms_most`, `private_mb_most`, `pipelines_unkept_at_ceiling`,
+`dstorage_reads`, `dstorage_urgent_reads`, `dstorage_blocked_reads`,
+`dstorage_blocked_reads_late`, `residency_cpu_wait_most_ms`,
+`vram_emergency_passes`, `vram_rescue_passes`, `vram_budget_drops`,
+`mips_made_at_landing`, `mips_early_undrained_most`,
+`input_poll_most_ms`, `input_poll_lock_wait_most_ms`,
+`input_callbacks_most_ms`, `latency_avg_ms`, `latency_p99_ms`,
+`latency_most_ms`, `frame_generation_slow_pauses` and
+`dlss_feature_make_most_ms`.
+- The hitch line gains `unaccounted_ms`. Of the severe hitches, 18 of 37
+  on B and 10 of 39 on A had no measured step of at least 40% of the
+  frame.
+- A 5-second memory line gives private bytes, working set, available
+  commit and physical memory, and page and hard faults. Every 30 s it
+  splits private bytes by owner. A hitch of 500 ms or more logs its
+  faults.
+- The DLSS feature's line says how long the driver took to make it. On
+  B, each change of upscaler mode came with a hitch of 1.2-1.6 s.
+- `scripts\profile-city.ps1` records a 60-s CPU and GPU trace with WPR.
+  `scripts\analyze-profile.ps1` summarizes it with xperf.
+
+### Not changed, with the reason
+- **Residency CPU waits** (B averaged 4.6 ms) are not moved to the GPU.
+  `residency_cpu_wait_most_ms` will say whether a few long waits or many
+  short ones make that average.
+- **No lock is taken out of the input poll.** The new poll figures will
+  say whether a lock ever delays it. SDL already wakes the poll on every
+  pad change.
+- **Streamline warnings.** "Invalid backbuffer resource extent" (2 on B,
+  3 on A) and "cloneResource ... unsupported alignment" (2 on B, 3 on A)
+  each come once as frame generation arms. Streamline then uses the full
+  backbuffer and the default 64 KiB alignment, which are what the layer
+  gives. "Couldn't lock the mutex on sync present" came once on B, as
+  frame generation came back after focus returned, and skipped one
+  present. None is changed here.
+
 ## 2.0.0
 
 A latency and evidence release, from the v1.9.0 playtest's dense-city
