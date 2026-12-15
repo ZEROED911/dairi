@@ -864,13 +864,36 @@ fn split_drain<T>(
 /// `mips_inline`): each is a texture creation inside the frame's
 /// preparation.
 static INLINE_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Of [`INLINE_TOTAL`]: textures still given to the makers ahead (queued or
+/// being made) when the drain needed them.
+static INLINE_QUEUED: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn note_inline() {
+/// The drain made a host texture itself; `queued`: it was given to the
+/// makers ahead and they had not made it yet.
+pub(crate) fn note_inline(queued: bool) {
     INLINE_TOTAL.fetch_add(1, Relaxed);
+    if queued {
+        INLINE_QUEUED.fetch_add(1, Relaxed);
+    }
 }
 
 pub(crate) fn inline_total() -> u64 {
     INLINE_TOTAL.load(Relaxed)
+}
+
+/// Of [`inline_total`], those still with the makers ahead (the session
+/// summary's `mips_inline_queued`).
+pub(crate) fn inline_queued() -> u64 {
+    INLINE_QUEUED.load(Relaxed)
+}
+
+/// Textures not made ahead since the start, in every build: held back by
+/// [`EARLY_MOST`] made and not drained, or with the makers' queue full (the
+/// session summary's `mips_early_held_back`, `mips_early_full`).
+static EARLY_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn early_refused() -> [u64; 2] {
+    EARLY_REFUSED.each_ref().map(|n| n.load(Relaxed))
 }
 
 /// Ops left for a later frame by the upload budget since the start, in
@@ -1611,6 +1634,9 @@ fn made_ahead(hosted: &Arc<Hosted>) {
     });
     let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
     if given != Given::Queued {
+        if given == Given::Full {
+            EARLY_REFUSED[1].fetch_add(1, Relaxed);
+        }
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
         hosted.not_given_early();
     }
@@ -1624,6 +1650,7 @@ fn make_early(hosted: Arc<Hosted>) {
         return;
     }
     if crate::texevents::early_undrained().0 >= EARLY_MOST {
+        EARLY_REFUSED[0].fetch_add(1, Relaxed);
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
         return;
@@ -1879,11 +1906,19 @@ fn detile(
     let mut cpu_parts = Vec::new();
     for (level, slice, sub, f, rows, row_bytes, n) in parts {
         let source = (|| {
-            if !gpu || cpu || hashes { return None; }
+            if !gpu {
+                crate::detile_gpu::count(crate::detile_gpu::CPU_LOADED);
+                return None;
+            }
+            if cpu || hashes {
+                crate::detile_gpu::count(crate::detile_gpu::CPU_READ);
+                return None;
+            }
             let m = &layout.mips[(level - shift) as usize];
             if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes)
                 || f.Footprint.Depth != 1
             {
+                crate::detile_gpu::count(crate::detile_gpu::CPU_FOOTPRINT);
                 return None;
             }
             let (start, end) = place(layout, level - shift, slice);

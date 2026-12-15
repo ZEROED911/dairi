@@ -99,7 +99,18 @@ const DECLINED_OFF: usize = 2;
 const DECLINED_LAYOUT: usize = 3;
 const DECLINED_SCRATCH: usize = 4;
 const DECLINED_UPLOAD: usize = 5;
-static DETILES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Pieces the CPU detiled without compute being asked (the session
+/// summary's `cpu_detiles_*`, [`cpu_reasons`]): a loaded texture's (its
+/// detile keeps the upload memory for the title's level reads), a piece the
+/// title also reads on the CPU, and of those asked, ones too small, in a mip
+/// tail, of a format the pass has not, or whose footprint is not the mip's.
+pub(crate) const CPU_LOADED: usize = 6;
+pub(crate) const CPU_READ: usize = 7;
+const CPU_SMALL: usize = 8;
+const CPU_TAIL: usize = 9;
+const CPU_FORMAT: usize = 10;
+pub(crate) const CPU_FOOTPRINT: usize = 11;
+static DETILES: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// A streamed piece went to compute ([`GPU`]) or the CPU ([`CPU`]).
 pub(crate) fn count(which: usize) {
@@ -110,6 +121,14 @@ pub(crate) fn count(which: usize) {
 /// `prepare` declines for want of scratch (the session summary).
 pub(crate) fn totals() -> [u64; 3] {
     [GPU, CPU, DECLINED_SCRATCH].map(|i| DETILES[i].load(Ordering::Relaxed))
+}
+
+/// Of the CPU's pieces since the start, why each went there: loaded, read
+/// by the title on the CPU, small, in a tail, format, footprint, and
+/// another layout (linear, pipe or bank XOR, thick, multisampled).
+pub(crate) fn cpu_reasons() -> [u64; 7] {
+    [CPU_LOADED, CPU_READ, CPU_SMALL, CPU_TAIL, CPU_FORMAT, CPU_FOOTPRINT, DECLINED_LAYOUT]
+        .map(|i| DETILES[i].load(Ordering::Relaxed))
 }
 
 struct ScratchPool<T> {
@@ -257,7 +276,10 @@ pub(crate) fn prepare(
     if !enabled() || pass().is_none() {
         return declined(DECLINED_OFF);
     }
-    if !supports(layout, mip) || source.len() > u32::MAX as usize {
+    if let Some(why) = unsupported(layout, mip) {
+        return declined(why);
+    }
+    if source.len() > u32::MAX as usize {
         return declined(DECLINED_LAYOUT);
     }
     let host = crate::host::host()?;
@@ -409,22 +431,33 @@ fn unique_by<'a, T>(items: &[&'a T], key: impl Fn(&T) -> usize) -> Vec<&'a T> {
 /// Only layouts whose addresses the format library can calculate are eligible.
 /// The caller retains the CPU detile path for every other layout.
 pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
+    unsupported(layout, mip).is_none()
+}
+
+/// Why compute does not detile mip `mip` of `layout` (a [`DETILES`] index),
+/// none when it does ([`supports`]).
+fn unsupported(layout: &Layout, mip: u32) -> Option<usize> {
     let d = &layout.desc;
     let Some(m) = layout.mips.get(mip as usize) else {
-        return false;
+        return Some(DECLINED_LAYOUT);
     };
-    d.dimension == Dimension::Tex2d
-        && d.depth == 1
-        && !layout.thick
-        && d.samples == 1
-        && d.block == 4
-        && matches!(d.element_bytes, 8 | 16)
-        && d.swizzle != Swizzle::LINEAR
-        && !d.swizzle.xor()
-        && layout.addressable()
-        && m.tail.is_none()
-        && u64::from(m.width) * u64::from(m.height) * u64::from(d.element_bytes) >= 64 * 1024
-        && u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes) >= 64 * 1024
+    if d.dimension != Dimension::Tex2d || d.depth != 1 || layout.thick || d.samples != 1 {
+        return Some(DECLINED_LAYOUT);
+    }
+    if d.block != 4 || !matches!(d.element_bytes, 8 | 16) {
+        return Some(CPU_FORMAT);
+    }
+    if d.swizzle == Swizzle::LINEAR || d.swizzle.xor() || !layout.addressable() {
+        return Some(DECLINED_LAYOUT);
+    }
+    if m.tail.is_some() {
+        return Some(CPU_TAIL);
+    }
+    let bytes = |w: u32, h: u32| u64::from(w) * u64::from(h) * u64::from(d.element_bytes);
+    if bytes(m.width, m.height) < 64 * 1024 || bytes(m.pitch, m.rows) < 64 * 1024 {
+        return Some(CPU_SMALL);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -522,6 +555,59 @@ mod tests {
             swizzle,
         })
         .expect("valid test layout")
+    }
+
+    #[test]
+    fn each_cpu_piece_names_one_reason_and_supported_ones_none() {
+        use Dimension::{Tex2d, Tex3d};
+        // A 2048 BC1 chain in 64 KiB blocks: the big levels are compute's;
+        // below 64 KiB a level is small until the tail takes the rest.
+        let bc1 = layout_with(Swizzle::SW_64KB_S, Tex2d, 2048, 2048, 1, 8, 12);
+        let reasons: Vec<Option<usize>> = (0..12).map(|mip| unsupported(&bc1, mip)).collect();
+        let first_tail = bc1.mips.iter().position(|m| m.tail.is_some()).expect("a tail");
+        for (mip, why) in reasons.iter().enumerate() {
+            let m = &bc1.mips[mip];
+            let expected = if m.tail.is_some() {
+                Some(CPU_TAIL)
+            } else if u64::from(m.width) * u64::from(m.height) * 8 < 64 * 1024 {
+                Some(CPU_SMALL)
+            } else {
+                None
+            };
+            assert_eq!(*why, expected, "mip {mip}");
+            assert_eq!(supports(&bc1, mip as u32), why.is_none());
+        }
+        assert!(reasons[0].is_none() && reasons[first_tail] == Some(CPU_TAIL));
+        // A mip past the chain is no mip of compute's.
+        assert_eq!(unsupported(&bc1, 12), Some(DECLINED_LAYOUT));
+        assert_eq!(unsupported(&bc1, u32::MAX), Some(DECLINED_LAYOUT));
+        // Uncompressed: the pass reads 8- or 16-byte blocks only.
+        let rgba8 = Layout::new(&Desc {
+            dimension: Tex2d,
+            width: 1024,
+            height: 1024,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .expect("valid layout");
+        assert_eq!(unsupported(&rgba8, 0), Some(CPU_FORMAT));
+        // Pipe or bank XOR, linear, a volume: another layout.
+        for (swizzle, dimension, depth) in
+            [(Swizzle::SW_64KB_S_X, Tex2d, 1), (Swizzle::LINEAR, Tex2d, 1), (Swizzle::SW_64KB_S, Tex3d, 8)]
+        {
+            let l = layout_with(swizzle, dimension, 1024, 1024, depth, 16, 1);
+            assert_eq!(unsupported(&l, 0), Some(DECLINED_LAYOUT), "{swizzle:?} {dimension:?}");
+        }
+        // The reasons are distinct counters, none of them compute's or the total.
+        let all = [CPU_LOADED, CPU_READ, CPU_SMALL, CPU_TAIL, CPU_FORMAT, CPU_FOOTPRINT, DECLINED_LAYOUT];
+        for (i, a) in all.iter().enumerate() {
+            assert!(*a != GPU && *a != CPU && *a < DETILES.len());
+            assert!(all[i + 1..].iter().all(|b| b != a));
+        }
     }
 
     #[test]

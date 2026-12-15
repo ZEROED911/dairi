@@ -1851,12 +1851,22 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
     vec![
         ("mips_paced", crate::mips::paced_total()),
         ("mips_inline", crate::mips::inline_total()),
+        ("mips_inline_queued", crate::mips::inline_queued()),
+        ("mips_early_held_back", crate::mips::early_refused()[0]),
+        ("mips_early_full", crate::mips::early_refused()[1]),
         ("tex_inline", crate::texevents::drain_reads()),
         ("dstorage_waits", DSTORAGE_WAITS[0].load(Ordering::Relaxed)),
         ("dstorage_wait_ms", DSTORAGE_WAITS[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("gpu_detiles", crate::detile_gpu::totals()[0]),
         ("cpu_detiles", crate::detile_gpu::totals()[1]),
         ("detile_no_scratch", crate::detile_gpu::totals()[2]),
+        ("cpu_detiles_loaded", crate::detile_gpu::cpu_reasons()[0]),
+        ("cpu_detiles_cpu_read", crate::detile_gpu::cpu_reasons()[1]),
+        ("cpu_detiles_small", crate::detile_gpu::cpu_reasons()[2]),
+        ("cpu_detiles_tail", crate::detile_gpu::cpu_reasons()[3]),
+        ("cpu_detiles_format", crate::detile_gpu::cpu_reasons()[4]),
+        ("cpu_detiles_footprint", crate::detile_gpu::cpu_reasons()[5]),
+        ("cpu_detiles_layout", crate::detile_gpu::cpu_reasons()[6]),
         ("residency_waits", crate::residency::waits()[0]),
         ("residency_cpu_waits", crate::residency::waits()[1]),
         ("residency_cpu_wait_ms", crate::residency::waits()[2].saturating_add(500) / 1000),
@@ -8430,7 +8440,7 @@ impl Host {
                 return Some(i);
             }
             if hosted.made().is_none() && !hosted.unmade() {
-                crate::mips::note_inline();
+                crate::mips::note_inline(hosted.early_given());
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
@@ -18323,12 +18333,22 @@ mod mips_retire_batch_tests {
             [
                 "mips_paced",
                 "mips_inline",
+                "mips_inline_queued",
+                "mips_early_held_back",
+                "mips_early_full",
                 "tex_inline",
                 "dstorage_waits",
                 "dstorage_wait_ms",
                 "gpu_detiles",
                 "cpu_detiles",
                 "detile_no_scratch",
+                "cpu_detiles_loaded",
+                "cpu_detiles_cpu_read",
+                "cpu_detiles_small",
+                "cpu_detiles_tail",
+                "cpu_detiles_format",
+                "cpu_detiles_footprint",
+                "cpu_detiles_layout",
                 "residency_waits",
                 "residency_cpu_waits",
                 "residency_cpu_wait_ms",

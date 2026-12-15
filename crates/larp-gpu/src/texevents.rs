@@ -666,6 +666,10 @@ impl EarlyTrack {
         }
     }
 
+    pub(crate) fn given(&self) -> bool {
+        self.0.load(Relaxed) == EARLY_GIVEN
+    }
+
     pub(crate) fn dealt_with(&self) {
         let _ = self.0.compare_exchange(EARLY_GIVEN, EARLY_DONE, Relaxed, Relaxed);
     }
@@ -865,6 +869,11 @@ impl Hosted {
 
     pub(crate) fn give_early(&self) -> bool {
         self.early_state.give()
+    }
+
+    /// Given to be made ahead, and not made yet (queued, or being made).
+    pub(crate) fn early_given(&self) -> bool {
+        self.early_state.given()
     }
 
     pub(crate) fn not_given_early(&self) {
