@@ -385,43 +385,73 @@ pub fn __message(text: &str) {
     }
 }
 
-/// Names this thread in the profiler (and, as Tracy does on Windows, in its
-/// description). For threads the layer starts.
+/// Names this thread: in the system (`SetThreadDescription`, which a
+/// recorded trace and a debugger show, with or without the profiler) and
+/// in the profiler when it is built in. For threads the layer starts.
 #[inline(always)]
 pub fn thread_name(name: &str) {
+    describe(name);
     #[cfg(feature = "tracy")]
     if let Some(client) = tracy_client::Client::running() {
         client.set_thread_name(name);
     }
-    #[cfg(not(feature = "tracy"))]
-    let _ = name;
 }
 
-/// Names this thread in the profiler as [`thread_name`] does, but only the
-/// first time it is asked on the thread and only if the thread has no
-/// description yet: for the title's threads, which the layer's calls run
-/// on, so a name the title gave its thread stays.
+/// Names this thread as [`thread_name`] does, but only the first time it
+/// is asked on the thread and only if the thread has no description yet:
+/// for the title's threads, which the layer's calls run on, so a name the
+/// title gave its thread stays.
 #[inline(always)]
 pub fn title_thread_name(name: &str) {
-    #[cfg(feature = "tracy")]
-    {
-        use std::cell::Cell;
-        thread_local! {
-            static ASKED: Cell<bool> = const { Cell::new(false) };
-        }
-        if ASKED.with(|a| a.replace(true)) {
-            return;
-        }
-        if !described() {
-            thread_name(name);
-        }
+    use std::cell::Cell;
+    thread_local! {
+        static ASKED: Cell<bool> = const { Cell::new(false) };
     }
-    #[cfg(not(feature = "tracy"))]
-    let _ = name;
+    if ASKED.with(|a| a.replace(true)) {
+        return;
+    }
+    if !described() {
+        thread_name(name);
+    }
+}
+
+/// Gives the calling thread the description `name` (the system keeps 32 767
+/// characters; longer names are cut). Nothing is done for an empty name.
+fn describe(name: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
+    if name.is_empty() {
+        return;
+    }
+    let wide: Vec<u16> = name.encode_utf16().take(256).chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that lives past the
+    // call; the handle is the calling thread's pseudo handle.
+    unsafe {
+        SetThreadDescription(GetCurrentThread(), wide.as_ptr());
+    }
+}
+
+/// The description the calling thread has, empty if none.
+#[cfg(test)]
+fn description() -> String {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadDescription};
+    let mut text = std::ptr::null_mut();
+    // SAFETY: this thread; the system allocates the text, freed below.
+    unsafe {
+        if GetThreadDescription(GetCurrentThread(), &mut text) < 0 || text.is_null() {
+            return String::new();
+        }
+        let mut n = 0;
+        while *text.add(n) != 0 {
+            n += 1;
+        }
+        let name = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+        LocalFree(text.cast());
+        name
+    }
 }
 
 /// Whether this thread has a description (a name) already.
-#[cfg(feature = "tracy")]
 fn described() -> bool {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadDescription};
@@ -434,6 +464,56 @@ fn described() -> bool {
         let named = *text != 0;
         LocalFree(text.cast());
         named
+    }
+}
+
+#[cfg(test)]
+mod thread_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_the_layer_starts_gets_its_name_without_the_profiler() {
+        std::thread::spawn(|| {
+            assert!(!described());
+            thread_name("xasync: worker");
+            assert_eq!(description(), "xasync: worker");
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_name_the_title_gave_stays() {
+        std::thread::spawn(|| {
+            thread_name("title's own");
+            title_thread_name("layer's name");
+            assert_eq!(description(), "title's own");
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn an_unnamed_title_thread_is_named_once() {
+        std::thread::spawn(|| {
+            title_thread_name("first");
+            title_thread_name("second");
+            assert_eq!(description(), "first");
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn an_empty_or_very_long_name_does_no_harm() {
+        std::thread::spawn(|| {
+            thread_name("");
+            assert!(!described());
+            thread_name(&"x".repeat(5000));
+            assert_eq!(description().chars().count(), 256);
+        })
+        .join()
+        .unwrap();
     }
 }
 

@@ -491,6 +491,7 @@ impl Queue {
             let queue = self.clone();
             let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
             std::thread::spawn(move || {
+                larp_tracy::thread_name("xasync: delayed delivery");
                 // (It delivers: the title's monitor callbacks, and an immediate port's task.)
                 super::placement::title_thread();
                 if queue.accounting.wait_delay(deadline) {
