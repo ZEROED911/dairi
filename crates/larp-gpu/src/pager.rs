@@ -480,10 +480,138 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
-    /// Pages kept committed after being given back (`LARP_ARENA_KEEP`, default 256 MB):
-    /// one bit per arena page, plus the total kept page count.
-    kept_bits: Vec<u64>,
-    kept: u32,
+    /// Free pages kept committed after being given back ([`Kept`]).
+    kept: Kept,
+    /// Pages handed out that were kept (warm) and that were committed fresh.
+    warm: u64,
+    fresh: u64,
+}
+
+/// Free pages of the arena that stay committed after being given back, so
+/// that a hand-out over them commits nothing new and its first writes take
+/// no demand-zero faults (the system zeroing a fresh page on first touch).
+/// At most `limit` pages ([`keep_pages`]).
+///
+/// Which pages: the lowest ones. The buddy hands out the lowest free block
+/// that fits, so the lowest free pages are the next to be handed out. Until
+/// v2.2.0 a page given back was kept only while the count was under the
+/// limit; the pages kept were whichever came back first, and once those
+/// sat higher than the hand-outs reached, every page given back was
+/// decommitted and every hand-out committed fresh pages (a fault per 4 KiB
+/// on the storage worker that writes them). Now a page given back is kept
+/// and, past the limit, the highest kept pages are decommitted instead.
+/// Where blocks are handed out does not change; only which free pages stay
+/// committed. `LARP_ARENA_KEEP_LOWEST=0` keeps the v2.2.0 rule.
+struct Kept {
+    bits: Vec<u64>,
+    count: u32,
+    limit: u32,
+    lowest: bool,
+}
+
+impl Kept {
+    fn new(pages: u32, limit: u32, lowest: bool) -> Kept {
+        Kept { bits: vec![0; (pages as usize).div_ceil(64)], count: 0, limit, lowest }
+    }
+
+    fn has(&self, p: u32) -> bool {
+        self.bits.get((p / 64) as usize).is_some_and(|w| w & (1 << (p % 64)) != 0)
+    }
+
+    /// Every page of `[page, page + pages)` is kept.
+    fn all(&self, page: u32, pages: u32) -> bool {
+        self.count >= pages && (page..page + pages).all(|p| self.has(p))
+    }
+
+    /// The kept pages of `[page, page + pages)` are handed out: no longer
+    /// kept. How many there were.
+    fn take(&mut self, page: u32, pages: u32) -> u32 {
+        if self.count == 0 {
+            return 0;
+        }
+        let mut taken = 0u32;
+        for p in page..page + pages {
+            if let Some(word) = self.bits.get_mut((p / 64) as usize)
+                && *word & (1 << (p % 64)) != 0
+            {
+                *word &= !(1 << (p % 64));
+                taken += 1;
+            }
+        }
+        self.count -= taken;
+        taken
+    }
+
+    fn mark(&mut self, page: u32, pages: u32) {
+        for p in page..page + pages {
+            if let Some(word) = self.bits.get_mut((p / 64) as usize)
+                && *word & (1 << (p % 64)) == 0
+            {
+                *word |= 1 << (p % 64);
+                self.count += 1;
+            }
+        }
+    }
+
+    /// `[page, page + pages)`, committed, are free again. The runs of pages
+    /// to decommit (first page, pages), highest first.
+    fn let_go(&mut self, page: u32, pages: u32) -> Vec<(u32, u32)> {
+        if self.limit == 0 || pages == 0 {
+            return if pages == 0 { Vec::new() } else { vec![(page, pages)] };
+        }
+        if !self.lowest {
+            if self.count + pages <= self.limit {
+                self.mark(page, pages);
+                return Vec::new();
+            }
+            return vec![(page, pages)];
+        }
+        self.mark(page, pages);
+        self.shrink_to(self.limit)
+    }
+
+    /// Decommits the highest kept pages until at most `most` are kept: the
+    /// runs (first page, pages), highest first.
+    fn shrink_to(&mut self, most: u32) -> Vec<(u32, u32)> {
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let mut w = self.bits.len();
+        while self.count > most && w > 0 {
+            w -= 1;
+            while self.bits[w] != 0 && self.count > most {
+                let b = 63 - self.bits[w].leading_zeros();
+                self.bits[w] &= !(1u64 << b);
+                self.count -= 1;
+                let p = w as u32 * 64 + b;
+                match runs.last_mut() {
+                    Some((first, n)) if *first == p + 1 => {
+                        *first = p;
+                        *n += 1;
+                    }
+                    _ => runs.push((p, 1)),
+                }
+            }
+        }
+        runs
+    }
+}
+
+/// Whether the arena keeps its lowest free pages committed ([`Kept`]):
+/// `LARP_ARENA_KEEP_LOWEST=0` keeps the v2.2.0 rule (the first that come
+/// back, until the limit).
+fn keep_lowest() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_ARENA_KEEP_LOWEST"))
+}
+
+/// Pages handed out since the start that were kept committed (warm: no
+/// fault at their first writes) and that were committed fresh: the session
+/// summary's `arena_warm_mb` and `arena_fresh_mb`.
+static WARM_PAGES: AtomicU64 = AtomicU64::new(0);
+static FRESH_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// [`WARM_PAGES`] and [`FRESH_PAGES`] in bytes.
+pub(crate) fn warm_and_fresh() -> (u64, u64) {
+    (WARM_PAGES.load(Relaxed) * PAGE as u64, FRESH_PAGES.load(Relaxed) * PAGE as u64)
 }
 
 /// The megabytes of returned arena pages kept committed: `LARP_ARENA_KEEP`
@@ -555,63 +683,18 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
-            kept_bits: vec![0; (pages as usize).div_ceil(64)],
-            kept: 0,
+            kept: Kept::new(pages, keep_pages(), keep_lowest()),
+            warm: 0,
+            fresh: 0,
         }
     }
 
-    fn let_go_at(
-        base: usize,
-        kept_bits: &mut [u64],
-        kept: &mut u32,
-        page: u32,
-        pages: u32,
-    ) {
-        let limit = keep_pages();
-        if limit > 0 && *kept + pages <= limit {
-            for p in page..page + pages {
-                let (w, b) = ((p / 64) as usize, p % 64);
-                if let Some(word) = kept_bits.get_mut(w)
-                    && *word & (1 << b) == 0
-                {
-                    *word |= 1 << b;
-                    *kept += 1;
-                }
-            }
-            return;
+    /// `[page, page + pages)`, committed, are free again: kept, or
+    /// decommitted, by [`Kept`].
+    fn let_go_at(base: usize, kept: &mut Kept, page: u32, pages: u32) {
+        for (first, n) in kept.let_go(page, pages) {
+            Self::decommit_at(base, first, n);
         }
-        Self::decommit_at(base, page, pages);
-    }
-
-    fn all_kept(&self, page: u32, pages: u32) -> bool {
-        if self.kept < pages {
-            return false;
-        }
-        for p in page..page + pages {
-            let (w, b) = ((p / 64) as usize, p % 64);
-            if self.kept_bits.get(w).is_none_or(|word| *word & (1 << b) == 0) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn unkeep(&mut self, page: u32, pages: u32) -> u32 {
-        if self.kept == 0 {
-            return 0;
-        }
-        let mut taken = 0u32;
-        for p in page..page + pages {
-            let (w, b) = ((p / 64) as usize, p % 64);
-            if let Some(word) = self.kept_bits.get_mut(w)
-                && *word & (1 << b) != 0
-            {
-                *word &= !(1 << b);
-                self.kept -= 1;
-                taken += 1;
-            }
-        }
-        taken
     }
 
     fn address(&self, page: u32) -> usize {
@@ -649,7 +732,7 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            Self::let_go_at(self.base, &mut self.kept_bits, &mut self.kept, page, committed);
+            Self::let_go_at(self.base, &mut self.kept, page, committed);
             self.buddy.give(page, order);
         }
     }
@@ -657,13 +740,12 @@ impl State {
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy, kept_bits, kept) =
-            (&mut self.resting, &mut self.buddy, &mut self.kept_bits, &mut self.kept);
+        let (resting, buddy, kept) = (&mut self.resting, &mut self.buddy, &mut self.kept);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::let_go_at(base, kept_bits, kept, page, committed);
+                Self::let_go_at(base, kept, page, committed);
                 buddy.give(page, order);
             },
         );
@@ -672,8 +754,10 @@ impl State {
     /// Commits `pages` pages from `page`, which a hand-out takes from the
     /// free ones (none of them committed); false if the host refused.
     fn commit(&mut self, page: u32, pages: u32) -> bool {
-        if self.all_kept(page, pages) {
-            self.unkeep(page, pages);
+        if self.kept.all(page, pages) {
+            self.kept.take(page, pages);
+            self.warm += u64::from(pages);
+            WARM_PAGES.fetch_add(u64::from(pages), Relaxed);
             return true;
         }
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
@@ -693,7 +777,11 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
-        let kept_taken = self.unkeep(page, pages);
+        let kept_taken = self.kept.take(page, pages);
+        self.warm += u64::from(kept_taken);
+        self.fresh += u64::from(pages - kept_taken);
+        WARM_PAGES.fetch_add(u64::from(kept_taken), Relaxed);
+        FRESH_PAGES.fetch_add(u64::from(pages - kept_taken), Relaxed);
         COMMITTED.fetch_add(len as u64 - u64::from(kept_taken) * PAGE as u64, Relaxed);
         true
     }
@@ -1591,6 +1679,91 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A streaming workload over the buddy, with [`Kept`] beside it as
+    /// [`State`] uses it (commit takes the kept pages of a hand-out; a give
+    /// back lets go of its committed pages): the pages handed out that were
+    /// committed fresh, of all handed out.
+    fn fresh_share(lowest: bool, seed: u64) -> (u64, u64) {
+        let pages = 32 * 1024; // a 2 GiB arena
+        let limit = 2048; // 128 MB kept, a 16 GB PC's
+        let mut buddy = Buddy::new(pages);
+        let mut kept = Kept::new(pages, limit, lowest);
+        let mut live: std::collections::VecDeque<(u32, usize, u32)> = std::collections::VecDeque::new();
+        let mut state = seed;
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let (mut fresh, mut handed) = (0u64, 0u64);
+        for step in 0..200_000u32 {
+            // About 1.5 GB live, mostly chunks of 64 KiB to 1 MiB; the
+            // oldest released first, with some released out of order.
+            let r = next();
+            let used: u32 = live.iter().map(|&(_, _, c)| c).sum();
+            if used > 24 * 1024 || (!live.is_empty() && r % 100 < 48) {
+                let at = if r % 8 == 0 { (r as usize >> 8) % live.len() } else { 0 };
+                let Some((page, order, committed)) = live.remove(at) else { continue };
+                kept.let_go(page, committed);
+                buddy.give(page, order);
+                continue;
+            }
+            let committed = 1 + (next() % 16) as u32;
+            let order = (committed.next_power_of_two().trailing_zeros()) as usize;
+            let Some(page) = buddy.take(order) else { continue };
+            let taken = kept.take(page, committed);
+            if step > 20_000 {
+                handed += u64::from(committed);
+                fresh += u64::from(committed - taken);
+            }
+            live.push_back((page, order, committed));
+        }
+        (fresh, handed)
+    }
+
+    /// Keeping the lowest free pages (v2.3.0) commits far fewer fresh pages
+    /// than keeping whichever came back first until the limit (v2.2.0), on
+    /// the same hand-outs at the same places.
+    #[test]
+    fn keeping_the_lowest_free_pages_cuts_the_fresh_commits_by_two_fifths_at_least() {
+        for seed in [3u64, 99, 0xC0FFEE] {
+            let (old_fresh, handed) = fresh_share(false, seed);
+            let (new_fresh, handed_again) = fresh_share(true, seed);
+            assert_eq!(handed, handed_again, "the same hand-outs");
+            println!(
+                "seed {seed}: fresh pages of those handed out: v2.2.0 rule {:.1}%, lowest kept {:.1}%",
+                old_fresh as f64 * 100.0 / handed as f64,
+                new_fresh as f64 * 100.0 / handed as f64
+            );
+            assert!(new_fresh * 10 <= old_fresh * 6, "seed {seed}: {new_fresh} of {handed} against {old_fresh}");
+        }
+    }
+
+    #[test]
+    fn kept_pages_stay_under_the_limit_and_leave_the_highest_first() {
+        let mut kept = Kept::new(256, 8, true);
+        assert!(kept.let_go(100, 4).is_empty());
+        assert!(kept.let_go(10, 4).is_empty());
+        // Past the limit the highest go, in one run per stretch.
+        assert_eq!(kept.let_go(0, 4), vec![(100, 4)]);
+        assert_eq!(kept.count, 8);
+        assert!(kept.all(0, 4) && kept.all(10, 4) && !kept.has(100));
+        // A hand-out over kept pages takes them; a part of one too.
+        assert_eq!(kept.take(2, 4), 2);
+        assert_eq!(kept.count, 6);
+        // The memory pressure's trim: down to 2, highest first.
+        assert_eq!(kept.shrink_to(2), vec![(10, 4)]);
+        assert!(kept.all(0, 2) && kept.count == 2);
+        // No limit: everything is decommitted at once.
+        let mut none = Kept::new(64, 0, true);
+        assert_eq!(none.let_go(5, 3), vec![(5, 3)]);
+        // The v2.2.0 rule: kept while under the limit, else decommitted.
+        let mut old = Kept::new(256, 8, false);
+        assert!(old.let_go(100, 6).is_empty());
+        assert_eq!(old.let_go(0, 4), vec![(0, 4)]);
+    }
 
     #[test]
     fn the_arena_keep_scales_down_on_sixteen_gb_pcs() {

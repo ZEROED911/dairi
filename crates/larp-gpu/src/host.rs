@@ -1924,6 +1924,8 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("vram_emergency_passes", crate::cardmem::passes()[0]),
         ("vram_rescue_passes", crate::cardmem::passes()[1]),
         ("vram_budget_drops", crate::cardmem::passes()[2]),
+        ("arena_warm_mb", crate::pager::warm_and_fresh().0 >> 20),
+        ("arena_fresh_mb", crate::pager::warm_and_fresh().1 >> 20),
     ]
 }
 
@@ -18623,7 +18625,9 @@ mod mips_retire_batch_tests {
                 "pipelines_unkept_at_ceiling",
                 "vram_emergency_passes",
                 "vram_rescue_passes",
-                "vram_budget_drops"
+                "vram_budget_drops",
+                "arena_warm_mb",
+                "arena_fresh_mb"
             ]
         );
         let s = super::SessionStats::new();
