@@ -2277,8 +2277,26 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 /// Startup menu-hold burst worker count: up to 100% of logical processors
 /// (capped at 24 and by RAM) while the title waits at its menu; extra workers
 /// past `steady` exit once the hold ends (`larpcity/larp`).
+/// Workers while the title is held: all logical processors but two (the
+/// title's waiting thread and the system's), capped by [`held_memory_cap`],
+/// and never fewer than the steady count.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    logical.saturating_sub(2).max(2).min(held_memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+}
+
+/// The most workers while the title is held. Nothing of the title runs
+/// then, so more of the PC's memory is the compilers' than in play
+/// ([`memory_cap`]); the commit ceiling still throttles them
+/// (`wait_for_commit_headroom`). A 16 GB PC keeps its 4.
+fn held_memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 8,
+        Some(gb) if gb <= 32 => 14,
+        Some(gb) if gb <= 64 => 24,
+        Some(_) => 30,
+        None => 8,
+    }
 }
 
 /// How many workers make pipelines: returns `(steady, while_held)`.
@@ -2901,15 +2919,23 @@ mod tests {
         // 16 GB PCs cap at 4 workers even on high-core CPUs.
         assert_eq!(default_workers_for(16, Some(15)), 4);
         assert_eq!(hold_workers_for(16, Some(15)), 4);
-        // 32 GB, 12-thread PC: capped at 8 workers (both steady and hold) to avoid RAM exhaustion (#239).
+        // 32 GB, 12-thread PC: 8 steady (#239); held, all but two: 10.
         assert_eq!(default_workers_for(12, Some(31)), 8);
-        assert_eq!(hold_workers_for(12, Some(31)), 8);
-        // 64 GB, 16-thread PC: 12 steady, 16 during startup menu hold.
+        assert_eq!(hold_workers_for(12, Some(31)), 10);
+        // Both playtest machines, 32 GB and 16 threads: held with 8 workers,
+        // Machine B's first start took 1,913,178 ms for 80,583 pipelines
+        // with no commit throttling (launcher1.log 64 and 1874); now 14.
+        assert_eq!(default_workers_for(16, Some(31)), 8);
+        assert_eq!(hold_workers_for(16, Some(31)), 14);
+        // An 8-thread 32 GB PC: 6 held; a 4-thread one keeps its steady 3.
+        assert_eq!(hold_workers_for(8, Some(31)), 6);
+        assert_eq!(hold_workers_for(4, Some(31)), default_workers_for(4, Some(31)).max(2));
+        // 64 GB, 16-thread PC: 12 steady, 14 held.
         assert_eq!(default_workers_for(16, Some(63)), 12);
-        assert_eq!(hold_workers_for(16, Some(63)), 16);
-        // 128 GB, 32-thread PC: 24 steady and 24 hold.
+        assert_eq!(hold_workers_for(16, Some(63)), 14);
+        // 128 GB, 32-thread PC: 24 steady and 30 held.
         assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(hold_workers_for(32, Some(127)), 24);
+        assert_eq!(hold_workers_for(32, Some(127)), 30);
         // Burst workers only exit once menu hold ends.
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));
