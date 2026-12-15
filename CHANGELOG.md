@@ -1,5 +1,110 @@
 # Changelog
 
+## 2.2.0
+
+A release of tools and a measurement, and one default put back. The
+v2.1.0 changes have still not been played: neither machine has sent a
+v2.1.0 log, so nothing in 2.1.0 is confirmed, and this release changes
+none of it except the frame generation default below.
+
+### What a CPU trace of v2.1.0 says (measured, one machine, one trace)
+A 73 s recording of the city and the highway on the user's game PC, with
+a build that carries line tables (so every name below is the layer's own).
+- The PC's 16 logical processors were 95.2% busy. The title was 69.9% of
+  that and averaged 11.5 cores; other programs took about 10% (a
+  vendor's lighting service 2.6, a chat client 2.5, a web view 2.3, a
+  browser host 1.3, the desktop manager 1.3, a task manager 0.75).
+- Inside the title's process, as shares of the whole PC: the title's own
+  code 32.3%, the layer 17.65%, the kernel 10.0% (mostly the profiler's
+  own stack walking), the graphics driver 3.9%, memory copies 2.55%.
+- The layer's 17.65%: graphics layer 8.3%, audio decode 3.9%, other 1.8%,
+  reading title memory in place 1.4%, DirectStorage decompression 1.2%,
+  allocator 1.0%. No function is above 1.4%: the cost is spread, so no
+  single fix moves the frame rate.
+- The title's main thread is busy 80% of the time and is not starved of
+  CPU (it is preempted 68 times a second for 41 microseconds each). It
+  waits 19% of the time, in about 900 waits of 1.7 ms. A second look at
+  the part from 30 s to 34 s names who woke it from those waits: two of
+  the title's own threads (369 and 109 of 495 wake-ups), not a thread of
+  the layer. What they wake it for, and so whether the layer can shorten
+  it, is **not known**: that trace recorded no stacks at the moments of
+  waiting. The new recording profile does (see below).
+- Earlier suspects from a trace with public symbols only (a free-size
+  getter at 5.7%, `AddRef` at 4.2%, number formatting at 1.5%) were
+  mis-named by the missing symbols and are gone with real ones. They
+  were not changed.
+
+### Tools (run on a real trace; no effect on the title)
+- **`scripts/profile-city.ps1` records 30 s, not 60 s, with a narrow
+  profile** (`scripts/dairi-city.wprp`: CPU samples and context switches,
+  both with stacks; no disk, network or GPU providers). It also writes
+  `<trace>.threads.csv`, the id and name of every thread of the title at
+  the end of the recording, because the trace holds no thread names. A
+  stale recording no longer stops the script with a `NativeCommandError`.
+- **`scripts/analyze-profile.ps1` was rewritten.** The old one failed on
+  the first report (`xperf -o` raised "Parameter out of range" and wrote
+  0 bytes). It now reads the event dump as it is produced (nothing is
+  written to disk), groups threads by name, and prints, per group, the
+  leaf functions, the hottest stacks and the samples inside lock waits;
+  and, for the busiest thread, what it waited for, for how long, and who
+  woke it. Symbols are read from a local folder by default; the Microsoft
+  symbol server is used only with `-Download`, and for at most
+  `-DownloadMinutes` (the old script hung 48 minutes on it). It compares
+  `dairi.pdb` with the debug id of the recording and says when they
+  differ. A PC without the Windows Performance Toolkit is told to copy
+  the trace elsewhere. On the 4.4 GB trace above, a 4 s slice took about
+  half an hour: use a short recording and `-FromSecond`/`-ToSecond`.
+- **`scripts/report-log.ps1`** turns `launcher.log` into one page:
+  sessions, build, summary values, hitches by their longest step, and
+  warnings by kind with counts. It hides user names and folders.
+  On both v2.0.0 logs it finds the sessions, the 46 / 6 / 44 severe
+  hitches and the 257 kinds of warning without a reading by hand.
+- **Every thread of the layer now has its name in the system**
+  (`SetThreadDescription`); only a profiler build did before, so a trace
+  could not tell the layer's threads apart.
+
+### What limits a session, said in one line (unit-tested)
+- **The session summary says `limit=`**: `cpu`, `cpu_shared` (the CPU,
+  on a PC whose processors other programs take a good part of), `gpu`,
+  `vram`, `memory`, `streaming` or `unclear`, from the waits the meter
+  already counts, the card's emergency passes and the PC's free commit.
+  The F9 panel shows the same word, live, in a `Limit` row.
+- **Other programs' processor use is sampled every 10 s** (one read of
+  the system's process list, on the memory line's thread). When the PC is
+  at least 90% busy and the programs other than the title take 10% or
+  more, the F9 panel names the three biggest, on screen only. The log
+  holds shares and never names: `cpu_readings`, `cpu_busy_avg_pct`,
+  `cpu_busy_most_pct`, `cpu_others_avg_pct`, `cpu_others_most_pct`,
+  `cpu_saturated_pct`, and `commit_free_least_mb`.
+- **The diagnostic bundle carries the last eight session summaries of the
+  whole log**, not only those in the last 48 KB of it. Names and folders
+  are removed as before.
+
+### One default put back
+- **`frame_generation_min_base_fps` defaults to off again** (2.1.0: 40).
+  Both machines play the city at about 20 fps, so a floor of 40 turns
+  generation off where they play and shows them half the frames, on a
+  guess no playtest has checked, and there is no latency figure in any
+  log to support it (`latency_*` first appears in the v2.1.0 summary).
+  Generation now runs at any frame rate, as in 2.0.0. The floor is still
+  a choice (30, 40, 50, 60) in the F10 menu and the launcher. *Needs a
+  playtest:* compare `latency_avg_ms` and `latency_p99_ms` with the floor
+  off and at 40, and read `frame_generation_slow_pauses`.
+
+### Looked at and left alone
+- **Layer threads at a lower priority, or fewer of them.** The main
+  thread is not starved (see above); lowering them cannot free the CPU
+  that the work itself needs.
+- **`BTreeMap<u32,u32>` in the buffer piece allocator** (14% of one
+  thread, about 0.25% of the PC): a scan of free runs, cheap to leave.
+- **Audio decode** (3.9% of the PC, spread over several functions): no
+  change to audio output was made.
+- **The null buffer view** (`launcher.log:1513`) occurs once, in a
+  session of an earlier build (2026-12-14); all six v2.0.0 summaries read `byteview_null=0`.
+- **Residency CPU waits, upscaler-mode change hitches, the three
+  Streamline warnings:** no new data; still only measured. The Streamline
+  SDK header is not in this tree.
+
 ## 2.1.0
 
 A last pass on freezes, late textures and controller lag, from two
