@@ -47,9 +47,21 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 /// [`FENCE`]'s fence, for [`gate`] and [`settle`] without the enqueue lock.
 static FENCE_FOR_WAITS: OnceLock<ID3D12Fence> = OnceLock::new();
 
+/// The last value handed to the paging queue: stored before the texture it
+/// pages is published, so a thread that has the texture reads this value or
+/// a later one.
+static HIGHEST: AtomicU64 = AtomicU64::new(0);
+
+/// The highest value [`FENCE`] was seen to have reached. While it is at or
+/// past [`HIGHEST`], every texture handed out so far is resident: [`gate`]
+/// and [`settle`] go by without the paging lock, the fence query and the
+/// scan of the pending table they took at every submission and every view
+/// written while any entry was left in the table.
+static COMPLETED: AtomicU64 = AtomicU64::new(0);
+
 /// Textures made resident asynchronously, enqueues refused, CPU waits in
-/// [`settle`], queue waits put by [`gate`].
-static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// [`settle`], queue waits put by [`gate`], microseconds of those CPU waits.
+static ASYNC_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
@@ -71,6 +83,38 @@ fn wait_needed(waited: &mut Vec<(usize, u64)>, queue: usize, highest: Option<u64
             Some(highest)
         }
     }
+}
+
+/// Whether every texture handed to the paging queue up to `highest` is
+/// resident by a fence value of `completed`: then nothing pending can be one
+/// a list or a view waits for.
+fn all_resident(completed: u64, highest: u64) -> bool {
+    completed >= highest
+}
+
+/// [`all_resident`] by what was seen of the fence, then by asking it:
+/// `true` when no wait and no look at the table are needed. The table's
+/// entries are let go when its lock is free.
+fn resident_without_lock(fence: &ID3D12Fence) -> bool {
+    let highest = HIGHEST.load(Ordering::Acquire);
+    let mut completed = COMPLETED.load(Ordering::Acquire);
+    if !all_resident(completed, highest) {
+        // SAFETY: a plain query (`u64::MAX` once the device is removed).
+        completed = unsafe { fence.GetCompletedValue() };
+        COMPLETED.fetch_max(completed, Ordering::AcqRel);
+        if !all_resident(completed, highest) {
+            return false;
+        }
+    }
+    // The pending entries hold their textures until pruned: pruned here
+    // when no one else holds the table, else by the next that takes it.
+    if let Ok(mut p) = PAGING.try_lock() {
+        let mut retired = Vec::new();
+        prune(&mut p, &mut retired);
+        drop(p);
+        drop(retired);
+    }
+    true
 }
 
 /// Takes from `pending` (in value order) the entries `completed` covers.
@@ -141,6 +185,9 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         return false;
     }
     f.1 = value;
+    // Before the texture is published (the caller has it yet): a thread
+    // that writes a view of it reads this value or a later one.
+    HIGHEST.fetch_max(value, Ordering::AcqRel);
     let mut p = paging();
     p.pending.push(Pending { resource: resource.clone(), value });
     PENDING.store(p.pending.len() as u64, Ordering::Release);
@@ -155,6 +202,7 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
     let Some(fence) = FENCE_FOR_WAITS.get() else { return };
     // SAFETY: a plain query (`u64::MAX` once the device is removed).
     let completed = unsafe { fence.GetCompletedValue() };
+    COMPLETED.fetch_max(completed, Ordering::AcqRel);
     retired.extend(take_completed(&mut p.pending, |e| e.value, completed).into_iter().map(|e| e.resource));
     PENDING.store(p.pending.len() as u64, Ordering::Release);
 }
@@ -175,6 +223,9 @@ fn gate(queue: &ID3D12CommandQueue) {
         return;
     }
     let Some(fence) = FENCE_FOR_WAITS.get() else { return };
+    if resident_without_lock(fence) {
+        return;
+    }
     let mut retired = Vec::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
     let mut p = paging();
@@ -207,6 +258,9 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
         return;
     }
     let Some(fence) = FENCE_FOR_WAITS.get() else { return };
+    if resident_without_lock(fence) {
+        return;
+    }
     let mut retired = Vec::new();
     let key = resource.as_raw() as usize;
     let wait = {
@@ -217,7 +271,10 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
     if let Some(value) = wait {
         ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
         let _zone = larp_tracy::zone!("residency: a view waits for its texture");
+        let began = std::time::Instant::now();
         wait_for(fence, value);
+        let waited = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        ASYNC_COUNTS[4].fetch_add(waited, Ordering::Relaxed);
     }
 }
 
@@ -239,13 +296,14 @@ fn wait_for(fence: &ID3D12Fence, value: u64) {
 /// For the line of `crate::made`: textures made resident asynchronously,
 /// enqueues refused, views that waited, queue waits.
 pub(crate) fn async_counts() -> [u64; 4] {
-    ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+    std::array::from_fn(|i| ASYNC_COUNTS[i].load(Ordering::Relaxed))
 }
 
-/// Queue waits put by [`gate`] and CPU waits in [`settle`] since the start
-/// (the session summary's `residency_waits` and `residency_cpu_waits`).
-pub(crate) fn waits() -> [u64; 2] {
-    [ASYNC_COUNTS[3].load(Ordering::Relaxed), ASYNC_COUNTS[2].load(Ordering::Relaxed)]
+/// Queue waits put by [`gate`], CPU waits in [`settle`] and the
+/// microseconds they took, since the start (the session summary's
+/// `residency_waits`, `residency_cpu_waits`, `residency_cpu_wait_ms`).
+pub(crate) fn waits() -> [u64; 3] {
+    [3, 2, 4].map(|i| ASYNC_COUNTS[i].load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -268,6 +326,22 @@ mod tests {
         // Nothing pending: no wait.
         assert_eq!(wait_needed(&mut waited, 3, None), None);
         assert_eq!(waited.len(), 2);
+    }
+
+    #[test]
+    fn nothing_waits_once_the_fence_is_at_or_past_the_last_value_handed_out() {
+        use super::all_resident;
+        // Nothing handed out yet.
+        assert!(all_resident(0, 0));
+        // Values 1..=300 handed out: one short of the last still pages.
+        assert!(!all_resident(0, 300));
+        assert!(!all_resident(299, 300));
+        assert!(all_resident(300, 300));
+        // A removed device reports u64::MAX: nothing waits on it.
+        assert!(all_resident(u64::MAX, 300));
+        assert!(all_resident(u64::MAX, u64::MAX));
+        // A value handed out after the fence was seen: a wait again.
+        assert!(!all_resident(300, 301));
     }
 
     #[test]

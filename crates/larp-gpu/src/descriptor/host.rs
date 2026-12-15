@@ -4184,7 +4184,10 @@ fn make_event_found(
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
-    crate::residency::settle(texture);
+    // (No residency to settle: a placed texture is a piece of a heap of
+    // `crate::texheap`, made resident with its heap, never handed to the
+    // paging queue (`crate::resource::host_texture`), so `settle` only
+    // looked through the pending table for it in vain.)
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
