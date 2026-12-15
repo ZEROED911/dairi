@@ -613,22 +613,73 @@ pub(crate) enum MadeEarly {
 }
 
 /// Things made early and not drained yet: now, and the most since the
-/// start.
+/// start; and by the second they were made in, the last [`RECENT_SECS`]
+/// seconds' ([`Undrained::recent`]).
 #[derive(Default)]
 pub(crate) struct Undrained {
     now: AtomicU64,
     most: AtomicU64,
+    /// Per second (its number mod [`BUCKETS`]): those made in it not yet
+    /// drained, and the second the bucket counts (one more than it, 0 for
+    /// none). Approximate under races: it only paces making early.
+    made_in: [AtomicU64; BUCKETS],
+    second: [AtomicU64; BUCKETS],
 }
+
+const BUCKETS: usize = 8;
+
+/// Seconds a thing made early counts against making more early: one whose
+/// drain has not come by then (its read landed late) no longer holds the
+/// others back.
+pub(crate) const RECENT_SECS: u64 = 2;
 
 impl Undrained {
     pub(crate) const fn new() -> Self {
-        Undrained { now: AtomicU64::new(0), most: AtomicU64::new(0) }
+        Undrained {
+            now: AtomicU64::new(0),
+            most: AtomicU64::new(0),
+            made_in: [const { AtomicU64::new(0) }; BUCKETS],
+            second: [const { AtomicU64::new(0) }; BUCKETS],
+        }
     }
 
     /// Now, and the most since the start.
     pub(crate) fn get(&self) -> (u64, u64) {
         (self.now.load(Relaxed), self.most.load(Relaxed))
     }
+
+    fn made_at(&self, second: u64) {
+        let at = (second as usize) % BUCKETS;
+        if self.second[at].swap(second + 1, Relaxed) != second + 1 {
+            self.made_in[at].store(0, Relaxed);
+        }
+        self.made_in[at].fetch_add(1, Relaxed);
+    }
+
+    fn drained_from(&self, second: u64) {
+        let at = (second as usize) % BUCKETS;
+        if self.second[at].load(Relaxed) == second + 1 {
+            let _ = self.made_in[at].fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+        }
+    }
+
+    /// Those made in the last [`RECENT_SECS`] seconds up to `second` and
+    /// not drained.
+    pub(crate) fn recent(&self, second: u64) -> u64 {
+        (0..BUCKETS)
+            .filter(|&at| {
+                let s = self.second[at].load(Relaxed);
+                s != 0 && s - 1 <= second && second - (s - 1) < RECENT_SECS
+            })
+            .map(|at| self.made_in[at].load(Relaxed))
+            .sum()
+    }
+}
+
+/// Seconds since the first look, for [`Undrained`]'s buckets.
+fn second_now() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs()
 }
 
 /// Textures made early and not drained yet (`crate::mips` holds making
@@ -640,11 +691,16 @@ pub(crate) fn early_undrained() -> (u64, u64) {
     UNDRAINED.get()
 }
 
+/// Of [`UNDRAINED`], those made in the last [`RECENT_SECS`] seconds.
+pub(crate) fn early_undrained_recent() -> u64 {
+    UNDRAINED.recent(second_now())
+}
+
 /// Where making one thing early stands, for an [`Undrained`]: not given
 /// (0), given to be made early, made early and not drained yet, and dealt
 /// with.
 #[derive(Default)]
-pub(crate) struct EarlyTrack(std::sync::atomic::AtomicU8);
+pub(crate) struct EarlyTrack(std::sync::atomic::AtomicU8, AtomicU64);
 
 const EARLY_GIVEN: u8 = 1;
 const EARLY_UNDRAINED: u8 = 2;
@@ -660,9 +716,15 @@ impl EarlyTrack {
     }
 
     pub(crate) fn made(&self, undrained: &Undrained) {
+        self.made_at(undrained, second_now());
+    }
+
+    fn made_at(&self, undrained: &Undrained, second: u64) {
         if self.0.compare_exchange(EARLY_GIVEN, EARLY_UNDRAINED, Relaxed, Relaxed).is_ok() {
             let now = undrained.now.fetch_add(1, Relaxed) + 1;
             undrained.most.fetch_max(now, Relaxed);
+            self.1.store(second, Relaxed);
+            undrained.made_at(second);
         }
     }
 
@@ -677,6 +739,7 @@ impl EarlyTrack {
     pub(crate) fn drained(&self, undrained: &Undrained) {
         if self.0.compare_exchange(EARLY_UNDRAINED, EARLY_DONE, Relaxed, Relaxed).is_ok() {
             undrained.now.fetch_sub(1, Relaxed);
+            undrained.drained_from(self.1.load(Relaxed));
         }
     }
 }
@@ -1340,6 +1403,40 @@ fn the_drain_helps_from_the_newest_end_and_waits_for_busy_reads_last() {
     assert_eq!(help_unread(&unread, busy, read), 3);
     assert_eq!(*order.borrow(), vec![4, 2, 1], "newest first, never a busy one first");
     assert!(states.borrow().iter().all(|s| *s == S::Read));
+}
+
+#[test]
+fn a_texture_made_early_whose_drain_is_late_stops_holding_the_others_back() {
+    let undrained = Undrained::new();
+    let tracks: Vec<EarlyTrack> = (0..1100).map(|_| EarlyTrack::default()).collect();
+    // Machine A held back 21,308 textures with 1,024 made and undrained:
+    // 1,100 made in second 10, none drained (their reads landed late).
+    for t in &tracks {
+        assert!(t.give());
+        t.made_at(&undrained, 10);
+    }
+    assert_eq!(undrained.get(), (1100, 1100));
+    assert_eq!(undrained.recent(10), 1100);
+    assert_eq!(undrained.recent(11), 1100);
+    // Two seconds on they hold nothing back, though still undrained.
+    assert_eq!(undrained.recent(12), 0);
+    assert_eq!(undrained.get().0, 1100);
+    // A drain within the window takes its texture off the recent count.
+    let late = EarlyTrack::default();
+    assert!(late.give());
+    late.made_at(&undrained, 20);
+    assert_eq!(undrained.recent(20), 1);
+    late.drained(&undrained);
+    assert_eq!(undrained.recent(20), 0);
+    // A drain after its bucket was reused for a later second leaves that
+    // second's count alone.
+    tracks[0].drained(&undrained);
+    let reuse = EarlyTrack::default();
+    assert!(reuse.give());
+    reuse.made_at(&undrained, 18);
+    tracks[1].drained(&undrained);
+    assert_eq!(undrained.recent(18), 1);
+    assert_eq!(undrained.get().0, 1100 - 2 + 1 - 1 + 1);
 }
 
 #[test]

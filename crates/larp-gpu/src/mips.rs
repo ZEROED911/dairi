@@ -1494,7 +1494,7 @@ pub fn landed(into: Destination, ok: bool) {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
             if d.upload.is_some() || !d.gpu.is_empty() {
-                made_ahead(&hosted);
+                made_at_landing(&hosted);
             }
             (id, d, shape, new, origin)
         }
@@ -1642,6 +1642,44 @@ fn made_ahead(hosted: &Arc<Hosted>) {
     }
 }
 
+/// The bytes of `hosted`'s levels have landed and its upload is queued: the
+/// drain needs its texture next. If the makers ahead have not made it (it
+/// waits in their queue behind textures whose reads land later, or it was
+/// held back), it is made here, on the reading thread, not inline in the
+/// frame's preparation. Counted as made ahead.
+fn made_at_landing(hosted: &Arc<Hosted>) {
+    use crate::texevents::MadeEarly;
+    if hosted.made().is_some() || hosted.unmade() {
+        return;
+    }
+    if !hosted.early_given() && !hosted.give_early() {
+        return;
+    }
+    let made = hosted.make_early();
+    if made == MadeEarly::Made {
+        LANDING_MADE.fetch_add(1, Relaxed);
+    }
+    add(
+        match made {
+            MadeEarly::Made => EARLY_MADE,
+            MadeEarly::NotMade => EARLY_NOT_MADE,
+            MadeEarly::Already => EARLY_ALREADY,
+        },
+        1,
+    );
+    if made == MadeEarly::NotMade {
+        hosted.not_given_early();
+    }
+}
+
+/// Textures made where their bytes landed ([`made_at_landing`]), since the
+/// start (the session summary's `mips_made_at_landing`).
+static LANDING_MADE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn made_at_landing_total() -> u64 {
+    LANDING_MADE.load(Relaxed)
+}
+
 fn make_early(hosted: Arc<Hosted>) {
     use crate::texevents::MadeEarly;
     if Arc::strong_count(&hosted) <= 1 {
@@ -1649,7 +1687,7 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
-    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+    if crate::texevents::early_undrained_recent() >= EARLY_MOST {
         EARLY_REFUSED[0].fetch_add(1, Relaxed);
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
