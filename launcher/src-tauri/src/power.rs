@@ -272,6 +272,53 @@ fn extract_metric_f64(line: &str, key: &str) -> Option<f64> {
     token.parse::<f64>().ok()
 }
 
+/// A count `key=` of a `SESSION SUMMARY:` line (keys are matched whole).
+fn summary_count(line: &str, key: &str) -> Option<u64> {
+    let at = line.find(&format!(" {key}="))?;
+    let rest = &line[at + key.len() + 2..];
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// What the runtime's session summary (2.3.0 and later) says of memory and
+/// of other programs: why the long frames it looked at were held
+/// (`hitches_watched`, `hitch_paging`, `hitch_starved`, `hitch_our_wait`)
+/// and the memory pressure it met (`pressure_lines`, `pressure_given_mb`,
+/// `commit_free_least_mb`). A cause is said when it held at least three in
+/// ten of at least five long frames looked at.
+fn summary_hints(line: &str) -> Vec<String> {
+    let n = |key: &str| summary_count(line, key).unwrap_or(0);
+    let mut hints = Vec::new();
+    let watched = n("hitches_watched");
+    if watched >= 5 {
+        let share = |k: u64| k * 10 >= watched * 3;
+        let (paging, starved, ours) = (n("hitch_paging"), n("hitch_starved"), n("hitch_our_wait"));
+        if share(paging) {
+            hints.push(format!(
+                "{paging} of {watched} long frames waited for memory (pages read in or made). Close programs that hold a lot of memory before playing; on 16 GB or less, lower Stream budget."
+            ));
+        }
+        if share(starved) {
+            hints.push(format!(
+                "{starved} of {watched} long frames had threads ready with no CPU free. Close programs that use the CPU while playing (browsers, recorders, updaters)."
+            ));
+        }
+        if share(ours) {
+            hints.push(format!(
+                "{ours} of {watched} long frames were held by the runtime's own waits. Please attach a diagnostics bundle to a bug report."
+            ));
+        }
+    }
+    let pressure = n("pressure_lines");
+    if pressure > 0 {
+        hints.push(format!(
+            "Memory ran low {pressure} time(s) (free commit fell to {} MB); the runtime gave back {} MB of its caches. A larger page file or closing other programs avoids it.",
+            n("commit_free_least_mb"),
+            n("pressure_given_mb")
+        ));
+    }
+    hints
+}
+
 /// Parses `launcher.log` telemetry into structured session metrics and actionable hints.
 pub fn analyze_session_log(
     raw: &str,
@@ -290,6 +337,8 @@ pub fn analyze_session_log(
     let mut fps_samples = Vec::new();
     let mut prep_samples = Vec::new();
     let mut submit_ahead_active = submit_ahead_setting == "on";
+    // The last session's summary line.
+    let mut summary: Option<&str> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -299,6 +348,9 @@ pub fn analyze_session_log(
         }
         if lower.contains(" error ") || trimmed.contains("ERROR ") {
             out.error_count += 1;
+        }
+        if trimmed.contains("SESSION SUMMARY:") {
+            summary = Some(trimmed);
         }
         if trimmed.contains("[HLE-WATCHDOG]") {
             out.watchdog_alerts += 1;
@@ -372,6 +424,9 @@ pub fn analyze_session_log(
             "[HLE-WATCHDOG] logged {} mission stall warning(s); press Ctrl+Shift+F10 in-game to pulse 30 FPS Mission Unstick.",
             out.watchdog_alerts
         ));
+    }
+    if let Some(line) = summary {
+        out.hints.extend(summary_hints(line));
     }
     if out.hints.is_empty() && out.warn_count == 0 && out.error_count == 0 {
         out.hints.push("Clean session telemetry with zero critical warnings.".into());
@@ -1513,6 +1568,19 @@ mod tests {
         assert_eq!(analysis.peak_vram_mb, 10062);
         assert_eq!(analysis.watchdog_alerts, 1);
         assert!(analysis.hints.iter().any(|h| h.contains("Submit-Ahead")));
+
+        // The session summary's long-frame causes and memory pressure.
+        let log = "INFO SESSION SUMMARY: severe_hitches=40 hitches_watched=20 hitch_our_wait=1 hitch_paging=9 hitch_starved=2 \
+                   hitch_presenter_busy=5 hitch_presenter_waits=3 commit_free_least_mb=612 pressure_lines=3 pressure_given_mb=1840\n";
+        let analysis = analyze_session_log(log, &mk_hw("NVIDIA GeForce RTX 5060 Ti", 0x10DE, 0x2C05, 16, 32, 16, 8, true), "auto", 0, None);
+        assert!(analysis.hints.iter().any(|h| h.starts_with("9 of 20 long frames waited for memory")), "{:?}", analysis.hints);
+        assert!(!analysis.hints.iter().any(|h| h.contains("no CPU free")), "{:?}", analysis.hints);
+        assert!(!analysis.hints.iter().any(|h| h.contains("runtime's own waits")), "{:?}", analysis.hints);
+        assert!(analysis.hints.iter().any(|h| h.contains("Memory ran low 3 time(s) (free commit fell to 612 MB); the runtime gave back 1840 MB")), "{:?}", analysis.hints);
+        // Too few long frames looked at: no cause said; whole keys only.
+        assert!(summary_hints(" hitches_watched=4 hitch_paging=4").is_empty());
+        assert_eq!(summary_count(" xhitch_paging=7 hitch_paging=2", "hitch_paging"), Some(2));
+        assert_eq!(summary_count(" hitch_paging=", "hitch_paging"), None);
 
         // Proxy quarantine renames dinput8.dll safely and blocks traversal.
         let temp = tempfile::tempdir().unwrap();
