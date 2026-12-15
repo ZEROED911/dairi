@@ -1863,7 +1863,33 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("byteview_null", crate::byteviews::refused_totals()[1]),
         ("uav_on_grid", crate::descriptor::host::uavs_on_grid()),
         ("views_clamped", crate::descriptor::host::views_clamped()),
+        ("input_polls_late", INPUT_POLLS[1].load(Ordering::Relaxed)),
+        ("input_poll_gap_most_ms", INPUT_POLLS[2].load(Ordering::Relaxed).saturating_add(500) / 1000),
     ]
+}
+
+/// The input poll thread's polls (`larp-hle`'s `gameinput`): all of them,
+/// those that began more than [`INPUT_POLL_LATE`] after the one before, and
+/// the longest time between two (microseconds).
+static INPUT_POLLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Twice the poll thread's longest sleep: a poll later than this was held up
+/// past its timer (the thread not scheduled, or a poll that took long).
+const INPUT_POLL_LATE: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// The input poll thread began a poll `gap` after its last one: counted for
+/// the session summary (`input_polls_late`, `input_poll_gap_most_ms`).
+pub fn note_input_poll(gap: std::time::Duration) {
+    note_input_poll_in(&INPUT_POLLS, gap);
+}
+
+fn note_input_poll_in(polls: &[AtomicU64; 3], gap: std::time::Duration) {
+    let us = u64::try_from(gap.as_micros()).unwrap_or(u64::MAX);
+    polls[0].fetch_add(1, Ordering::Relaxed);
+    if gap > INPUT_POLL_LATE {
+        polls[1].fetch_add(1, Ordering::Relaxed);
+    }
+    polls[2].fetch_max(us, Ordering::Relaxed);
 }
 
 static DSTORAGE_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -18241,6 +18267,28 @@ mod mips_retire_batch_tests {
     }
 
     #[test]
+    fn input_poll_gaps_count_late_polls_and_keep_the_longest() {
+        use super::note_input_poll_in;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+        let polls: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        let read = || polls.each_ref().map(|p| p.load(Ordering::Relaxed));
+        // Timed polls and woken ones: none late.
+        for ms in [8, 2, 3, 8, 16] {
+            note_input_poll_in(&polls, Duration::from_millis(ms));
+        }
+        assert_eq!(read(), [5, 0, 16_000]);
+        // Held up past twice the timer: late, and the longest kept.
+        note_input_poll_in(&polls, Duration::from_micros(16_001));
+        note_input_poll_in(&polls, Duration::from_millis(250));
+        note_input_poll_in(&polls, Duration::from_millis(40));
+        assert_eq!(read(), [8, 3, 250_000]);
+        // A gap past u64 microseconds saturates, never wraps.
+        note_input_poll_in(&polls, Duration::MAX);
+        assert_eq!(read(), [9, 4, u64::MAX]);
+    }
+
+    #[test]
     fn the_lows_come_from_frame_times_not_from_seconds() {
         use super::{FRAME_BUCKET_US, FRAME_BUCKETS, low_fps};
         let at = |ms: f64| (ms * 1000.0 / FRAME_BUCKET_US as f64) as usize;
@@ -18285,7 +18333,9 @@ mod mips_retire_batch_tests {
                 "byteview_by_element",
                 "byteview_null",
                 "uav_on_grid",
-                "views_clamped"
+                "views_clamped",
+                "input_polls_late",
+                "input_poll_gap_most_ms"
             ]
         );
         let s = super::SessionStats::new();

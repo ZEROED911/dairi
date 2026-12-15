@@ -86,7 +86,79 @@ const DEVICES: usize = 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
+/// The longest the poll thread sleeps: the keyboard's state, and pads
+/// whose reader does not wake it, are read at least this often.
 const POLL: Duration = Duration::from_millis(8);
+/// The shortest time from one poll's start to the next: a pad whose reader
+/// wakes the poll thread at every report (SDL's 1 ms thread, a 1 kHz
+/// DualSense on USB) is read at most 500 times a second.
+const POLL_LEAST: Duration = Duration::from_millis(2);
+
+/// Wakes the poll thread when a host pad's reader has a state the last poll
+/// did not read ([`wake_poll`]): a press reaches the title's readings within
+/// [`POLL_LEAST`] instead of up to a whole [`POLL`] later. A wake before
+/// the thread waits is kept, not lost.
+struct PollWake {
+    changed: Mutex<bool>,
+    woke: Condvar,
+}
+
+impl PollWake {
+    const fn new() -> Self {
+        PollWake {
+            changed: Mutex::new(false),
+            woke: Condvar::new(),
+        }
+    }
+
+    fn wake(&self) {
+        let mut changed = lock(&self.changed);
+        if !*changed {
+            *changed = true;
+            self.woke.notify_one();
+        }
+    }
+
+    /// Waits for a wake for at most `most`: whether there was one (and it is
+    /// taken).
+    fn wait(&self, most: Duration) -> bool {
+        let changed = lock(&self.changed);
+        let (mut changed, _) = self
+            .woke
+            .wait_timeout_while(changed, most, |changed| !*changed)
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *changed)
+    }
+}
+
+static POLL_WAKE: PollWake = PollWake::new();
+
+/// A host pad's reader has a new state: the poll thread reads it now (or
+/// [`POLL_LEAST`] after its last poll began).
+pub(super) fn wake_poll() {
+    POLL_WAKE.wake();
+}
+
+/// How long the poll thread waits, `since` its last poll began, before it
+/// polls again after a wake.
+fn poll_spacing(since: Duration) -> Duration {
+    POLL_LEAST.saturating_sub(since)
+}
+
+/// Runs the calling thread (an input reader, or the poll thread) above the
+/// title's and the layer's busy threads: each wake is microseconds of work,
+/// and at normal priority on a loaded CPU a wake could wait out other
+/// threads' time slices before it ran.
+pub(super) fn input_thread_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    // SAFETY: the pseudo handle of the calling thread and a valid priority.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } == 0 {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!("input: an input thread's priority could not be raised; it stays at normal (said once)");
+        }
+    }
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -993,8 +1065,18 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            input_thread_priority();
+            let mut began = Instant::now();
             loop {
-                std::thread::sleep(POLL);
+                if POLL_WAKE.wait(POLL) {
+                    let spacing = poll_spacing(began.elapsed());
+                    if !spacing.is_zero() {
+                        std::thread::sleep(spacing);
+                    }
+                }
+                let gap = began.elapsed();
+                began = Instant::now();
+                larp_gpu::note_input_poll(gap);
                 hub.poll();
             }
         });
@@ -2184,5 +2266,61 @@ mod extended_scan_tests {
         assert_eq!(classify_f10_hotkey(&[key(0x79)]), F10Hotkey::MenuToggle);
         assert_eq!(classify_f10_hotkey(&[key(0xA2), key(0xA0), key(0x79)]), F10Hotkey::MissionUnstickToggle);
         assert_eq!(classify_f10_hotkey(&[key(0x11), key(0x10), key(0x79)]), F10Hotkey::MissionUnstickToggle);
+    }
+}
+
+#[cfg(test)]
+mod poll_wake_tests {
+    use super::{POLL, POLL_LEAST, PollWake, poll_spacing};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_wake_before_the_wait_is_kept_and_taken_once() {
+        let wake = PollWake::new();
+        wake.wake();
+        // Several wakes before one wait are one poll, not several.
+        wake.wake();
+        let at = Instant::now();
+        assert!(wake.wait(Duration::from_secs(5)));
+        assert!(at.elapsed() < Duration::from_secs(1));
+        // Taken: the next wait runs out.
+        assert!(!wake.wait(Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn no_wake_waits_the_whole_timer() {
+        let wake = PollWake::new();
+        let at = Instant::now();
+        assert!(!wake.wait(Duration::from_millis(20)));
+        assert!(at.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn a_reader_on_another_thread_wakes_a_waiting_poll() {
+        let wake = Arc::new(PollWake::new());
+        let reader = wake.clone();
+        let at = Instant::now();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            reader.wake();
+        });
+        // Far past the poll timer: the wake, not the time, ends the wait.
+        assert!(wake.wait(Duration::from_secs(10)));
+        let waited = at.elapsed();
+        thread.join().unwrap();
+        assert!(waited >= Duration::from_millis(25) && waited < Duration::from_secs(5), "{waited:?}");
+    }
+
+    #[test]
+    fn woken_polls_keep_their_spacing() {
+        // Right after a poll began: wait out the rest of the least spacing.
+        assert_eq!(poll_spacing(Duration::ZERO), POLL_LEAST);
+        assert_eq!(poll_spacing(Duration::from_micros(500)), POLL_LEAST - Duration::from_micros(500));
+        // Past it (a pad that changed after a quiet spell): at once.
+        assert_eq!(poll_spacing(POLL_LEAST), Duration::ZERO);
+        assert_eq!(poll_spacing(POLL), Duration::ZERO);
+        assert_eq!(poll_spacing(Duration::MAX), Duration::ZERO);
+        assert!(POLL_LEAST < POLL);
     }
 }

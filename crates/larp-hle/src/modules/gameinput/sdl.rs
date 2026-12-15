@@ -36,12 +36,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock, wake_poll,
 };
 
-/// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
-/// a snapshot is at most this much older than SDL's state when a poll
-/// reads it.
+/// The thread's period. A pad state that changed wakes the hub's poll
+/// thread (`super::wake_poll`), which reads it within `super::POLL_LEAST`;
+/// a snapshot is at most this much older than SDL's state when read.
 const TICK: Duration = Duration::from_millis(1);
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
@@ -325,6 +325,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let theirs = shared.clone();
     std::thread::spawn(move || {
         larp_tracy::thread_name("gameinput: sdl");
+        super::input_thread_priority();
         run(ready, &theirs);
     });
     match started.recv_timeout(START_WAIT) {
@@ -587,12 +588,16 @@ impl Thread<'_> {
             }
         }
         if changed.iter().any(Option::is_some) {
-            let mut snapshot = lock(&self.shared.pads);
-            for (slot, pad) in changed.into_iter().enumerate() {
-                if pad.is_some() {
-                    snapshot[slot] = pad;
+            {
+                let mut snapshot = lock(&self.shared.pads);
+                for (slot, pad) in changed.into_iter().enumerate() {
+                    if pad.is_some() {
+                        snapshot[slot] = pad;
+                    }
                 }
             }
+            // The hub reads it now, not at its next timed poll.
+            wake_poll();
         }
     }
 

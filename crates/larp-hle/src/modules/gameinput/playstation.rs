@@ -1680,7 +1680,10 @@ mod host {
             }
             if let Err(error) = std::thread::Builder::new()
                 .name("PlayStation pad reader".into())
-                .spawn(move || read(raw as HANDLE, id, link, reports))
+                .spawn(move || {
+                    super::super::input_thread_priority();
+                    read(raw as HANDLE, id, link, reports)
+                })
             {
                 on_pad_disconnected(id);
                 // SAFETY: just opened, and no reader has it.
@@ -1719,13 +1722,20 @@ mod host {
         // Sets the state (and optional touchpad pulse update), returning the
         // motor speeds the title wants.
         let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>| {
-            lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
+            let mut changed = false;
+            let rumble = lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
+                changed = pad.state != state;
                 pad.state = state;
                 if let Some(pulse) = pulse {
                     pad.touch_pulse = pulse;
                 }
                 pad.rumble
-            })
+            });
+            // The hub reads a new state now, not at its next timed poll.
+            if changed {
+                super::super::wake_poll();
+            }
+            rumble
         };
         let touchpad_mode = super::super::touchpad::mode();
         let mut touchpad = super::super::touchpad::TouchpadTracker::new();
