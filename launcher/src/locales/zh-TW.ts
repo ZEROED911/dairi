@@ -1342,5 +1342,9 @@ export default {
   "Last write unfinished (trimmed at next start)": "上次寫入未完成（下次啟動時截斷）",
   "Needs attention": "需要注意",
   "{0} files ({1} not DAIRI's)": "{0} 個檔案（{1} 個不屬於 DAIRI）",
-  "Copied sanitized diagnostic bundle to clipboard.": "已將去識別化的診斷套件複製到剪貼簿。"
+  "Copied sanitized diagnostic bundle to clipboard.": "已將去識別化的診斷套件複製到剪貼簿。",
+  "{0} left": "剩餘 {0}",
+  "Building pipelines {0}%": "正在建立管線 {0}%",
+  "Frame generation floor": "畫格生成下限",
+  "Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.": "遊戲畫格率低於此值時暫停畫格生成；高出 15% 後恢復。"
 } satisfies Record<string, string>

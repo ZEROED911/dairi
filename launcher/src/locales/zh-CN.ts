@@ -1298,5 +1298,9 @@ export default {
   "Last write unfinished (trimmed at next start)": "上次写入未完成（下次启动时截断）",
   "Needs attention": "需要注意",
   "{0} files ({1} not DAIRI's)": "{0} 个文件（{1} 个不属于 DAIRI）",
-  "Copied sanitized diagnostic bundle to clipboard.": "已将脱敏诊断包复制到剪贴板。"
+  "Copied sanitized diagnostic bundle to clipboard.": "已将脱敏诊断包复制到剪贴板。",
+  "{0} left": "剩余 {0}",
+  "Building pipelines {0}%": "正在构建管线 {0}%",
+  "Frame generation floor": "帧生成下限",
+  "Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.": "游戏帧率低于此值时暂停帧生成；高出 15% 后恢复。"
 } satisfies Record<string, string>

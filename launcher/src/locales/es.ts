@@ -1045,5 +1045,9 @@ export default {
   "Last write unfinished (trimmed at next start)": "Última escritura incompleta (se recorta en el próximo inicio)",
   "Needs attention": "Requiere atención",
   "{0} files ({1} not DAIRI's)": "{0} archivos ({1} no son de DAIRI)",
-  "Copied sanitized diagnostic bundle to clipboard.": "Paquete de diagnóstico depurado copiado al portapapeles."
+  "Copied sanitized diagnostic bundle to clipboard.": "Paquete de diagnóstico depurado copiado al portapapeles.",
+  "{0} left": "quedan {0}",
+  "Building pipelines {0}%": "Creando pipelines {0}%",
+  "Frame generation floor": "Mínimo para la generación de fotogramas",
+  "Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.": "Pausa la generación de fotogramas mientras el juego va por debajo de esta tasa de fotogramas; se reanuda un 15% por encima."
 } satisfies Record<string, string>

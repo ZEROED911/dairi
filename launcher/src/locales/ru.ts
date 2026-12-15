@@ -1358,5 +1358,9 @@ export default {
   "Last write unfinished (trimmed at next start)": "Последняя запись не завершена (будет обрезана при следующем запуске)",
   "Needs attention": "Требует внимания",
   "{0} files ({1} not DAIRI's)": "Файлов: {0} (не от DAIRI: {1})",
-  "Copied sanitized diagnostic bundle to clipboard.": "Очищенный диагностический пакет скопирован в буфер обмена."
+  "Copied sanitized diagnostic bundle to clipboard.": "Очищенный диагностический пакет скопирован в буфер обмена.",
+  "{0} left": "осталось {0}",
+  "Building pipelines {0}%": "Создание конвейеров {0}%",
+  "Frame generation floor": "Порог генерации кадров",
+  "Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.": "Приостанавливает генерацию кадров, пока игра работает ниже этой частоты кадров; она возобновляется на 15% выше."
 } satisfies Record<string, string>

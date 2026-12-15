@@ -1045,5 +1045,9 @@ export default {
   "Last write unfinished (trimmed at next start)": "Son yazma tamamlanmadı (sonraki başlangıçta kırpılır)",
   "Needs attention": "Dikkat gerekiyor",
   "{0} files ({1} not DAIRI's)": "{0} dosya ({1} tanesi DAIRI'nin değil)",
-  "Copied sanitized diagnostic bundle to clipboard.": "Temizlenmiş tanılama paketi panoya kopyalandı."
+  "Copied sanitized diagnostic bundle to clipboard.": "Temizlenmiş tanılama paketi panoya kopyalandı.",
+  "{0} left": "{0} kaldı",
+  "Building pipelines {0}%": "İşlem hatları oluşturuluyor {0}%",
+  "Frame generation floor": "Kare oluşturma alt sınırı",
+  "Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.": "Oyun bu kare hızının altında çalıştığı sürece kare oluşturmayı duraklatır; %15 üstünde yeniden başlar."
 } satisfies Record<string, string>

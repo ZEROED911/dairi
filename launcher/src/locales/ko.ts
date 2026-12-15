@@ -1312,5 +1312,9 @@ export default {
   "Last write unfinished (trimmed at next start)": "마지막 쓰기 미완료 (다음 시작 시 정리됨)",
   "Needs attention": "확인 필요",
   "{0} files ({1} not DAIRI's)": "파일 {0}개 (DAIRI 파일이 아닌 것 {1}개)",
-  "Copied sanitized diagnostic bundle to clipboard.": "정리된 진단 번들을 클립보드에 복사했습니다."
+  "Copied sanitized diagnostic bundle to clipboard.": "정리된 진단 번들을 클립보드에 복사했습니다.",
+  "{0} left": "{0} 남음",
+  "Building pipelines {0}%": "파이프라인 생성 중 {0}%",
+  "Frame generation floor": "프레임 생성 하한",
+  "Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.": "게임이 이 프레임 레이트보다 낮게 실행되는 동안 프레임 생성을 일시 중지하고, 15% 높아지면 다시 시작합니다."
 } satisfies Record<string, string>

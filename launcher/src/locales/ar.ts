@@ -1045,5 +1045,9 @@ export default {
   "Last write unfinished (trimmed at next start)": "آخر كتابة لم تكتمل (تُقتطع عند البدء التالي)",
   "Needs attention": "يحتاج إلى انتباه",
   "{0} files ({1} not DAIRI's)": "{0} ملفات ({1} ليست من DAIRI)",
-  "Copied sanitized diagnostic bundle to clipboard.": "تم نسخ حزمة التشخيص المنقّاة إلى الحافظة."
+  "Copied sanitized diagnostic bundle to clipboard.": "تم نسخ حزمة التشخيص المنقّاة إلى الحافظة.",
+  "{0} left": "{0} متبقية",
+  "Building pipelines {0}%": "بناء خطوط المعالجة {0}%",
+  "Frame generation floor": "الحد الأدنى لتوليد الإطارات",
+  "Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.": "يوقف توليد الإطارات مؤقتًا ما دامت اللعبة تعمل بأقل من معدل الإطارات هذا، ويستأنفه عند تجاوزه بنسبة 15%."
 } satisfies Record<string, string>

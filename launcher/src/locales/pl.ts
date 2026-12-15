@@ -1045,5 +1045,9 @@ export default {
   "Last write unfinished (trimmed at next start)": "Ostatni zapis niedokończony (przycięty przy następnym uruchomieniu)",
   "Needs attention": "Wymaga uwagi",
   "{0} files ({1} not DAIRI's)": "Pliki: {0} (spoza DAIRI: {1})",
-  "Copied sanitized diagnostic bundle to clipboard.": "Skopiowano oczyszczony pakiet diagnostyczny do schowka."
+  "Copied sanitized diagnostic bundle to clipboard.": "Skopiowano oczyszczony pakiet diagnostyczny do schowka.",
+  "{0} left": "pozostało {0}",
+  "Building pipelines {0}%": "Tworzenie potoków {0}%",
+  "Frame generation floor": "Próg generowania klatek",
+  "Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.": "Wstrzymuje generowanie klatek, gdy gra działa poniżej tej liczby klatek; wznawia je 15% powyżej."
 } satisfies Record<string, string>
