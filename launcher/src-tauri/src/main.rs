@@ -530,6 +530,9 @@ async fn diagnostic_bundle(state: State<'_, Launcher>, config: Config) -> Reply<
             .map(|dir| process::read_tail(&dir.join("7952987A").join("crashes.log"), 16 * 1024))
             .find(|text| !text.is_empty())
             .unwrap_or_default();
+        // Every session ends with its summary: those are read from far more
+        // of the log than the tail the bundle carries.
+        let summaries = power::session_summaries(&process::read_tail(&base.join("logs").join("launcher.log"), 16 * 1024 * 1024), 8);
         let logs = [
             ("launcher.log", process::read_tail(&base.join("logs").join("launcher.log"), 48 * 1024)),
             ("crashes.log", crashes),
@@ -539,6 +542,7 @@ async fn diagnostic_bundle(state: State<'_, Launcher>, config: Config) -> Reply<
             &hardware,
             &health,
             &checks,
+            &summaries,
             &logs,
             std::env::var("USERNAME").ok().as_deref(),
             std::env::var("USERPROFILE").ok().as_deref(),

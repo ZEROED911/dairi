@@ -1115,14 +1115,31 @@ pub fn scrub_for_sharing(raw: &str, username: Option<&str>, profile: Option<&str
     sanitize_bug_report(&text, username)
 }
 
+/// The `SESSION SUMMARY` lines of a log, the last `keep` of them, each as
+/// its `key=value` text without the line's time and level: every play
+/// session ends with one, and the end of a long log (the part the bundle
+/// carries) can hold none of them.
+pub fn session_summaries(raw: &str, keep: usize) -> Vec<String> {
+    let mut found: Vec<String> = raw
+        .lines()
+        .filter_map(|line| line.find("SESSION SUMMARY:").map(|at| line[at..].trim().to_owned()))
+        .collect();
+    let drop = found.len().saturating_sub(keep);
+    found.drain(..drop);
+    found
+}
+
 /// The text of the "Copy Sanitized Diagnostic Bundle" button: the launcher
-/// version, the PC, the health summary, the Setup checks and the end of the
-/// launcher and runtime logs, all of it scrubbed ([`scrub_for_sharing`]).
+/// version, the PC, the health summary, the Setup checks, the session
+/// summaries of the whole log and the end of the launcher and runtime logs,
+/// all of it scrubbed ([`scrub_for_sharing`]).
+#[allow(clippy::too_many_arguments)]
 pub fn diagnostic_bundle(
     version: &str,
     hardware: &str,
     health: &StreamingHealth,
     checks: &[(String, String, String)],
+    summaries: &[String],
     logs: &[(&str, String)],
     username: Option<&str>,
     profile: Option<&str>,
@@ -1153,6 +1170,10 @@ pub fn diagnostic_bundle(
     let _ = writeln!(out, "\n[setup checks]");
     for (title, status, detail) in checks {
         let _ = writeln!(out, "{status:<5} {title}: {detail}");
+    }
+    let _ = writeln!(out, "\n[session summaries (the last {}; limit= names what held the session back)]", summaries.len());
+    for line in summaries {
+        let _ = writeln!(out, "{line}");
     }
     for (name, tail) in logs {
         let _ = writeln!(out, "\n[{name} (last lines)]");
@@ -1237,11 +1258,21 @@ mod tests {
             ("launcher.log", "opened c:/users/janedoe/AppData/Local/larp\nuser JaneDoe started\n".to_owned()),
             ("larp.log", r"cache D:\Profiles\JaneDoe\cache and D:/Profiles/JaneDoe/x".to_owned()),
         ];
+        let raw = "[stderr] 2026-12-15T09:22:17Z  INFO larp_gpu::host: SESSION SUMMARY: secs=242 fps_avg=27.2 limit=cpu exp_flags=[]\n\
+                   [stderr] x WARN a: opened C:\\Users\\JaneDoe\\x\n\
+                   [stderr] 2026-12-15T10:00:00Z  INFO larp_gpu::host: SESSION SUMMARY: secs=9 fps_avg=60.0 limit=gpu exp_flags=[]\n";
+        let summaries = session_summaries(raw, 8);
+        assert_eq!(summaries.len(), 2);
+        assert!(summaries[0].starts_with("SESSION SUMMARY: secs=242") && summaries[1].contains("limit=gpu"));
+        assert_eq!(session_summaries(raw, 1).len(), 1);
+        assert!(session_summaries(raw, 0).is_empty());
+        assert!(session_summaries("", 8).is_empty());
         let bundle = diagnostic_bundle(
             "1.5.0",
             "gpu            Test GPU",
             &health,
             &checks,
+            &summaries,
             &logs,
             Some("JaneDoe"),
             Some(r"D:\Profiles\JaneDoe"),
@@ -1252,6 +1283,7 @@ mod tests {
         assert!(bundle.contains("dstorage store Missing"));
         assert!(bundle.contains("hags           On"));
         assert!(bundle.contains("[launcher.log (last lines)]"));
+        assert!(bundle.contains("limit=cpu") && bundle.contains("[session summaries (the last 2;"), "{bundle}");
     }
 
     #[test]

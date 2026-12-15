@@ -1803,11 +1803,16 @@ pub(crate) fn steps_aside(read_now: bool, menu_shown: bool) -> bool {
 }
 
 /// The title's frame rate under which frame generation pauses
-/// (`frame_generation_min_base_fps`; 0: never). 40 by default: under it each
-/// frame held back for the pictures between adds 25 ms or more to what the
-/// pad does reaching the screen, and the pictures made from frames that far
-/// apart smear in motion.
-pub const DEFAULT_MIN_BASE_FPS: u32 = 40;
+/// (`frame_generation_min_base_fps`; 0: never). Never by default: under 40
+/// each frame held back for the pictures between adds 25 ms or more to what
+/// the pad does reaching the screen, and the pictures made from frames that
+/// far apart smear in motion; but both playtesters run the city at about 20
+/// frames a second, so a floor of 40 turns generation off where they play
+/// and halves the frame rate they see, on a guess that no playtest has
+/// checked. A floor stays a choice (30 to 60), and the session summary says
+/// how often it paused (`frame_generation_slow_pauses`) beside the latency
+/// it left (`latency_avg_ms`, `latency_p99_ms`).
+pub const DEFAULT_MIN_BASE_FPS: u32 = 0;
 static MIN_BASE_FPS: AtomicU32 = AtomicU32::new(DEFAULT_MIN_BASE_FPS);
 
 /// Sets the base frame rate under which frame generation pauses (0: never).

@@ -264,6 +264,14 @@ pub(crate) fn private_most() -> u64 {
     PRIVATE_MOST.load(Relaxed)
 }
 
+/// The least commit the system had free at a line, bytes (`u64::MAX` before
+/// the first): a PC near the end of its commit pages and fails allocations.
+static COMMIT_FREE_LEAST: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(crate) fn commit_free_least() -> u64 {
+    COMMIT_FREE_LEAST.load(Relaxed)
+}
+
 /// The line's text from two samples `secs` apart, the hard faults in
 /// that time (if known), and the owners (on the lines with a walk).
 pub(crate) fn line(
@@ -325,6 +333,14 @@ fn run() {
         std::thread::sleep(EVERY);
         let Some(now) = sample() else { continue };
         PRIVATE_MOST.fetch_max(now.private, Relaxed);
+        if now.avail_commit > 0 {
+            COMMIT_FREE_LEAST.fetch_min(now.avail_commit, Relaxed);
+        }
+        // The programs other than the title take processors too: every
+        // other line (10 s) the system's process list is read (`crate::busy`).
+        if lines % (crate::busy::EVERY_SECS / EVERY.as_secs()) == 0 {
+            crate::busy::sample();
+        }
         let hard_now = hard_faults();
         let hard = hard_now.zip(hard_before).map(|(n, b)| n.saturating_sub(b));
         lines += 1;

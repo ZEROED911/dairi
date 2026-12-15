@@ -885,6 +885,7 @@ mod sampler {
                 if let Some((label, value, tone)) = waits_row(last_waits()) {
                     rows.push(line(label, value, tone));
                 }
+                rows.extend(limit_rows().into_iter().map(|(label, value, tone)| line(label, value, tone)));
                 return Panel { columns: COLUMNS, rows };
             }
             // Live 120-frame frametime sparkline in Crimson Carbon #e11d48
@@ -945,6 +946,7 @@ mod sampler {
             if let Some((label, value, tone)) = waits_row(last_waits()) {
                 rows.push(line(label, value, tone));
             }
+            rows.extend(limit_rows().into_iter().map(|(label, value, tone)| line(label, value, tone)));
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
             }
@@ -1104,6 +1106,25 @@ mod sampler {
         }
         let (_, tone) = bottleneck_tag(cpu_prep_ms, gpu_wait_ms);
         Some(("Prep/GWt", format!("{cpu_prep_ms:.1} / {gpu_wait_ms:.1} ms"), tone))
+    }
+
+    /// What limits the title this second (`crate::busy`), and, on a PC whose
+    /// processors are saturated, the programs other than the title that take
+    /// a worthwhile share of them: their names are shown here and written
+    /// nowhere.
+    fn limit_rows() -> Vec<(&'static str, String, Tone)> {
+        let Some(limit) = crate::busy::live() else { return Vec::new() };
+        let (word, others) = crate::busy::panel(limit);
+        let tone = match limit {
+            crate::busy::Limit::Cpu | crate::busy::Limit::CpuShared | crate::busy::Limit::Vram | crate::busy::Limit::Memory => Tone::Rgb(CRIMSON_RGB),
+            crate::busy::Limit::Gpu | crate::busy::Limit::Streaming => Tone::Value,
+            crate::busy::Limit::Unclear => Tone::Dim,
+        };
+        let mut rows = vec![("Limit", word.to_owned(), tone)];
+        if !others.is_empty() {
+            rows.push(("Others", others.chars().take(20).collect(), Tone::Fixed));
+        }
+        rows
     }
 
     /// The last second's per-frame thin-list and heap-feed waits.

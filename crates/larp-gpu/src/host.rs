@@ -1815,6 +1815,21 @@ impl SessionStats {
     /// `lows`: the frame rates of the slowest 1% and 0.1% of frames
     /// ([`frame_time_lows`]).
     fn line(&self, severe_hitches: u64, lows: [f64; 2], streaming: &[(&str, u64)], exp_flags: &[String]) -> String {
+        self.line_with(severe_hitches, lows, streaming, exp_flags, crate::busy::session_limit(self.fps_avg(), self.per_frame()).key())
+    }
+
+    /// The session's frame rate, averaged over its time.
+    fn fps_avg(&self) -> f64 {
+        if self.secs > 0.0 { self.frames as f64 / self.secs } else { 0.0 }
+    }
+
+    /// The per-frame averages `[prep, thin wait, heap feed, gpu wait, draws]`.
+    fn per_frame(&self) -> [f64; 5] {
+        self.totals.map(|t| if self.frames > 0 { t / self.frames as f64 } else { 0.0 })
+    }
+
+    /// [`SessionStats::line`] with the limit (`limit=`) given.
+    fn line_with(&self, severe_hitches: u64, lows: [f64; 2], streaming: &[(&str, u64)], exp_flags: &[String], limit: &str) -> String {
         let mut sorted = self.fps.clone();
         sorted.sort_by(f32::total_cmp);
         let at = |share: f64| {
@@ -1825,7 +1840,7 @@ impl SessionStats {
         format!(
             "SESSION SUMMARY: secs={:.0} frames={} fps_avg={fps_avg:.1} fps_med={:.1} fps_p10={:.1} fps_low1={:.1} \
              fps_low01={:.1} prep_ms={:.1} thin_wait_ms={:.1} heapfeed_ms={:.1} gpu_wait_ms={:.1} draws_avg={:.0} \
-             severe_hitches={severe_hitches} {}exp_flags=[{}]",
+             severe_hitches={severe_hitches} limit={limit} {}exp_flags=[{}]",
             self.secs,
             self.frames,
             at(0.5),
@@ -1898,6 +1913,13 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("hitches_unaccounted", HITCH_UNACCOUNTED[0].load(Ordering::Relaxed)),
         ("unaccounted_ms_most", HITCH_UNACCOUNTED[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("private_mb_most", crate::memline::private_most() >> 20),
+        ("commit_free_least_mb", crate::memline::commit_free_least().min(1 << 60) >> 20),
+        ("cpu_readings", crate::busy::summary()[0]),
+        ("cpu_busy_avg_pct", crate::busy::summary()[1]),
+        ("cpu_busy_most_pct", crate::busy::summary()[2]),
+        ("cpu_others_avg_pct", crate::busy::summary()[3]),
+        ("cpu_others_most_pct", crate::busy::summary()[4]),
+        ("cpu_saturated_pct", crate::busy::summary()[5]),
         ("pipelines_unkept_at_ceiling", crate::pipeline::unkept_at_ceiling()),
         ("vram_emergency_passes", crate::cardmem::passes()[0]),
         ("vram_rescue_passes", crate::cardmem::passes()[1]),
@@ -15299,6 +15321,7 @@ impl Meter {
         sendprep::second(cpu, gpu);
         let [thin_wait_ms, heapfeed_ms] = std::mem::take(&mut self.waits_us).map(|us| us as f64 / 1e3 / frames);
         crate::overlay::perf::waits_second(thin_wait_ms, heapfeed_ms);
+        crate::busy::live_second(elapsed.as_secs_f64() * 1e3 / frames, gpu, thin_wait_ms, heapfeed_ms);
         SESSION.lock().unwrap_or_else(|e| e.into_inner()).second(
             elapsed.as_secs_f64(),
             frames,
@@ -18405,9 +18428,9 @@ mod mips_retire_batch_tests {
         // Nothing counted: zeros, never a division by zero.
         let none: &[(&str, u64)] = &[("mips_paced", 0), ("dstorage_waits", 0), ("dstorage_wait_ms", 0)];
         assert_eq!(
-            s.line(0, [0.0; 2], none, &[]),
+            s.line_with(0, [0.0; 2], none, &[], "unclear"),
             "SESSION SUMMARY: secs=0 frames=0 fps_avg=0.0 fps_med=0.0 fps_p10=0.0 fps_low1=0.0 fps_low01=0.0 \
-             prep_ms=0.0 thin_wait_ms=0.0 heapfeed_ms=0.0 gpu_wait_ms=0.0 draws_avg=0 severe_hitches=0 mips_paced=0 \
+             prep_ms=0.0 thin_wait_ms=0.0 heapfeed_ms=0.0 gpu_wait_ms=0.0 draws_avg=0 severe_hitches=0 limit=unclear mips_paced=0 \
              dstorage_waits=0 dstorage_wait_ms=0 exp_flags=[]"
         );
         // Ten seconds: nine at 16 fps and one at 6 fps; per-frame figures
@@ -18420,22 +18443,23 @@ mod mips_retire_batch_tests {
         s.second(1.0, 0.0, [99.0; 5]);
         assert_eq!(s.frames, 150);
         let streaming: &[(&str, u64)] = &[("mips_paced", 412), ("dstorage_waits", 37), ("dstorage_wait_ms", 1235)];
-        let line = s.line(
+        let line = s.line_with(
             3,
             [11.94, 7.46],
             streaming,
             &["DAIRI_EXP_DSTORAGE_SLOTS=8".to_owned(), "DAIRI_EXP_SENDPREP_CPU_BOUND".to_owned()],
+            "cpu",
         );
         assert_eq!(
             line,
             "SESSION SUMMARY: secs=10 frames=150 fps_avg=15.0 fps_med=16.0 fps_p10=16.0 fps_low1=11.9 fps_low01=7.5 \
-             prep_ms=22.4 thin_wait_ms=36.8 heapfeed_ms=11.2 gpu_wait_ms=0.0 draws_avg=3000 severe_hitches=3 \
+             prep_ms=22.4 thin_wait_ms=36.8 heapfeed_ms=11.2 gpu_wait_ms=0.0 draws_avg=3000 severe_hitches=3 limit=cpu \
              mips_paced=412 dstorage_waits=37 dstorage_wait_ms=1235 \
              exp_flags=[DAIRI_EXP_DSTORAGE_SLOTS=8,DAIRI_EXP_SENDPREP_CPU_BOUND]"
         );
         // The 10th percentile reaches the slow second once it is a tenth or more.
         s.second(1.0, 6.0, [0.0; 5]);
-        assert!(s.line(0, [0.0; 2], none, &[]).contains("fps_p10=6.0"));
+        assert!(s.line_with(0, [0.0; 2], none, &[], "cpu").contains("fps_p10=6.0"));
     }
 
     #[test]
@@ -18589,6 +18613,13 @@ mod mips_retire_batch_tests {
                 "hitches_unaccounted",
                 "unaccounted_ms_most",
                 "private_mb_most",
+                "commit_free_least_mb",
+                "cpu_readings",
+                "cpu_busy_avg_pct",
+                "cpu_busy_most_pct",
+                "cpu_others_avg_pct",
+                "cpu_others_most_pct",
+                "cpu_saturated_pct",
                 "pipelines_unkept_at_ceiling",
                 "vram_emergency_passes",
                 "vram_rescue_passes",
