@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -38,6 +37,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod inflate_cache;
+mod scratch;
 mod stats;
 mod store;
 
@@ -1766,10 +1766,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
-                read_into(request, &mut data)?;
-                out.copy_from_slice(&data);
-                Ok(size)
+                scratch::with(scratch::Kind::Source, size, |data| {
+                    read_into(request, data)?;
+                    out.copy_from_slice(data);
+                    Ok(size)
+                })
             })
         })
         .map(|()| Served::Plain)
@@ -1794,9 +1795,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
+            let n = with_unpacked_source(request, bc, |source| unpack(request, bc, tables, source, &mut decoded)).ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
         let n = bytes.len().min(size);
@@ -1808,15 +1807,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
     let mut kept = None;
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
+    with_unpacked_source(request, bc, |source| {
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                let n = unpack(request, bc, tables, source, out)?;
+                if let Some(wanted) = &wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                }
+                Ok(n)
+            })
         })
     })?;
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
@@ -1844,17 +1844,23 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
-/// A compressed request's source as the last stage takes it: read, and
-/// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
-    if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
-    }
-    Ok(source)
+/// `f` of a compressed request's source as the last stage takes it: read
+/// (into this worker's kept buffer, [`scratch`]), and with zlib before
+/// BCPack (the console's order) inflated (into the other).
+fn with_unpacked_source<R>(
+    request: &Request,
+    bc: u8,
+    f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
+    with_source(request, |source| {
+        if bc != 0 && request.options & ZLIB != 0 {
+            return scratch::with(scratch::Kind::Packed, request.intermediate_size as usize, |packed| {
+                let n = inflate(source, packed).map_err(|hr| fail(request, hr, "zlib"))?;
+                f(&packed[..n])
+            });
+        }
+        f(source)
+    })
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1994,19 +2000,20 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// `f` of a compressed request's source: the title's memory, or read from
+/// the file into this worker's kept buffer ([`scratch`]).
+fn with_source<R>(request: &Request, f: impl FnOnce(&[u8]) -> Result<R, HRESULT>) -> Result<R, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return f(bytes);
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    scratch::with(scratch::Kind::Source, size, |bytes| {
+        read_into(request, bytes).map_err(|hr| fail(request, hr, "reading the source"))?;
+        f(bytes)
+    })
 }
 
 /// Fills `out` (the source size) from the request's file or memory.

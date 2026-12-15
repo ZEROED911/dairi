@@ -258,10 +258,10 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
-        let compressed = super::unpacked_source(request, 0)?;
         let mut data = vec![0; size as usize];
-        let n = super::inflate(&compressed, &mut data)
-            .map_err(|hr| super::fail(request, hr, "zlib"))?;
+        let n = super::with_unpacked_source(request, 0, |compressed| {
+            super::inflate(compressed, &mut data).map_err(|hr| super::fail(request, hr, "zlib"))
+        })?;
         data.truncate(n);
 
         let decoded = Arc::new(data);
