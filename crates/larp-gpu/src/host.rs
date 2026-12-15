@@ -1883,6 +1883,7 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("hitches_unaccounted", HITCH_UNACCOUNTED[0].load(Ordering::Relaxed)),
         ("unaccounted_ms_most", HITCH_UNACCOUNTED[1].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("private_mb_most", crate::memline::private_most() >> 20),
+        ("pipelines_unkept_at_ceiling", crate::pipeline::unkept_at_ceiling()),
     ]
 }
 
@@ -18500,7 +18501,8 @@ mod mips_retire_batch_tests {
                 "input_poll_gap_most_ms",
                 "hitches_unaccounted",
                 "unaccounted_ms_most",
-                "private_mb_most"
+                "private_mb_most",
+                "pipelines_unkept_at_ceiling"
             ]
         );
         let s = super::SessionStats::new();

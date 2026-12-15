@@ -219,6 +219,61 @@ fn keep_mesh_pipelines() -> bool {
     })
 }
 
+/// The share of the commit ceiling ([`compile_commit_ceiling`]) at which no
+/// pipeline is kept ahead of its first ask (preloaded, mesh-stage or extra
+/// retention), and the share it must fall under before they are again.
+const RETAIN_STOP_PCT: u128 = 80;
+const RETAIN_RESUME_PCT: u128 = 70;
+
+/// Whether keeping pipelines ahead of their first ask stays stopped, from
+/// whether it was and the process's private bytes against the ceiling.
+fn retention_stopped_step(stopped: bool, private: u64, ceiling: u64) -> bool {
+    if ceiling == 0 {
+        return false;
+    }
+    let share = |pct: u128| ((u128::from(ceiling) * pct) / 100) as u64;
+    if stopped { private >= share(RETAIN_RESUME_PCT) } else { private >= share(RETAIN_STOP_PCT) }
+}
+
+static RETAIN_CHECKS: AtomicU64 = AtomicU64::new(0);
+static RETAIN_STOPPED: AtomicBool = AtomicBool::new(false);
+/// Pipelines made without being kept because private bytes were near the
+/// ceiling (the session summary's `pipelines_unkept_at_ceiling`).
+static UNKEPT_AT_CEILING: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn unkept_at_ceiling() -> u64 {
+    UNKEPT_AT_CEILING.load(Ordering::Relaxed)
+}
+
+/// Whether a pipeline may be kept ahead of its first ask: the process's
+/// private bytes (sampled every 32nd ask) are under [`RETAIN_STOP_PCT`] of
+/// the ceiling, or have fallen under [`RETAIN_RESUME_PCT`] since.
+fn retention_under_ceiling() -> bool {
+    const SAMPLE_STRIDE: u64 = 32;
+    let was = RETAIN_STOPPED.load(Ordering::Relaxed);
+    let stopped = if RETAIN_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+        let (private, ceiling) = (crate::host::private_commit(), compile_commit_ceiling());
+        let now = retention_stopped_step(was, private, ceiling);
+        if now != was && RETAIN_STOPPED.swap(now, Ordering::Relaxed) != now {
+            tracing::info!(
+                private_mb = private >> 20,
+                ceiling_mb = ceiling >> 20,
+                kept = kept_now(),
+                stopped = now,
+                "pipelines: keeping pipelines ahead of their first ask {} at the commit ceiling",
+                if now { "stopped" } else { "resumed" }
+            );
+        }
+        now
+    } else {
+        was
+    };
+    if stopped {
+        UNKEPT_AT_CEILING.fetch_add(1, Ordering::Relaxed);
+    }
+    !stopped
+}
+
 static MESH_RAM_CHECKS: AtomicU64 = AtomicU64::new(0);
 static MESH_PAUSED: AtomicBool = AtomicBool::new(false);
 
@@ -435,9 +490,13 @@ impl Pending {
             return false;
         }
         let tier = self.preload_tier();
-        (tier != TIER_NONE && preload_allowed_for(tier))
+        let wanted = (tier != TIER_NONE && preload_allowed_for(tier))
             || (self.base.is_none() && self.is_mesh_pipeline() && mesh_retention_allowed())
-            || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()))
+            || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()));
+        // Each reason keeps a pipeline nothing may ask for this session; a
+        // kept pipeline is never released (draws hold it unbounded), so none
+        // is kept near the commit ceiling: it is made for its blob only.
+        wanted && retention_under_ceiling()
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -3027,6 +3086,31 @@ mod tests {
         assert!(keep_mesh_pipelines_for(Some("1"), Some(16), true));
         assert!(!keep_mesh_pipelines_for(Some("0"), Some(64), false));
         assert!(keep_mesh_pipelines_for(Some("auto"), Some(32), false));
+    }
+
+    #[test]
+    fn keeping_ahead_of_an_ask_stops_at_80pct_of_the_ceiling_on_16_and_32_gb_and_resumes_under_70pct() {
+        const MIB: u64 = 1 << 20;
+        for ram in [16 * GIB, 32 * GIB] {
+            let ceiling = compile_commit_ceiling_for(Some(ram), None);
+            let at = |pct: u64| ceiling / 100 * pct;
+            assert!(!retention_stopped_step(false, at(79), ceiling), "{ram}");
+            assert!(retention_stopped_step(false, at(80) + MIB, ceiling), "{ram}");
+            // Hysteresis: one release under 80% does not restart keeping.
+            assert!(retention_stopped_step(true, at(75), ceiling), "{ram}");
+            assert!(!retention_stopped_step(true, at(69), ceiling), "{ram}");
+        }
+        // The 16 GB ceiling binds where the 32 GB one would not: 8 GiB of
+        // private bytes is over 80% of 55% of 16 GiB (7.04 GiB).
+        assert!(retention_stopped_step(false, 8 * GIB, compile_commit_ceiling_for(Some(16 * GIB), None)));
+        assert!(!retention_stopped_step(false, 8 * GIB, compile_commit_ceiling_for(Some(32 * GIB), None)));
+        // Machine B (launcher1.log:3183): private 24,997 MB against a
+        // ceiling of 19,581 MB kept pipelines; it stops well before.
+        assert!(retention_stopped_step(false, 24_997 * MIB, 19_581 * MIB));
+        assert!(retention_stopped_step(false, 15_665 * MIB, 19_581 * MIB));
+        assert!(!retention_stopped_step(false, 15_664 * MIB, 19_581 * MIB));
+        // No ceiling known: nothing is stopped.
+        assert!(!retention_stopped_step(true, u64::MAX, 0));
     }
 
     #[test]

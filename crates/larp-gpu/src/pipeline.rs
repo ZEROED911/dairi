@@ -836,15 +836,22 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
-/// Host pipelines, for the performance panel: made (compiled by the
-/// driver) and loaded from the library since the start; being made now (our
-/// translation and the driver's compile), and queued and not made yet.
 /// The kept host pipelines' bytes by the measured size of a pipeline's
 /// cached blob ([`blobs::bytes_each`]) times their count
 /// ([`make::kept_now`]): the memory line's `pipelines_mb` (`crate::memline`).
 pub(crate) fn kept_bytes() -> u64 {
     make::kept_now().saturating_mul(blobs::bytes_each())
 }
+
+/// Pipelines made for their blob only, not kept, because private bytes
+/// were near the commit ceiling ([`make::unkept_at_ceiling`]).
+pub(crate) fn unkept_at_ceiling() -> u64 {
+    make::unkept_at_ceiling()
+}
+
+/// Host pipelines, for the performance panel: made (compiled by the
+/// driver) and loaded from the library since the start; being made now (our
+/// translation and the driver's compile), and queued and not made yet.
 
 pub(crate) fn host_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
