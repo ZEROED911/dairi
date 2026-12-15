@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 const EVERY: Duration = Duration::from_secs(5);
 /// A walk of the address space every this many lines (30 s).
 const WALK_EVERY: u64 = 6;
+/// Lines between two logs of the session so far: a minute.
+const SO_FAR_EVERY: u64 = 12;
 
 /// One look at the process's and the system's memory, in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -394,6 +396,10 @@ fn run() {
         let walked = (lines % WALK_EVERY == 0).then(|| (walk(owner_now, heap_now), Named::now()));
         let text = line(&now, &before, then.elapsed().as_secs_f64(), hard, walked.as_ref().map(|(w, n)| (w, n)));
         tracing::info!("{text}");
+        // Every minute, the session so far (`crate::host`).
+        if lines % SO_FAR_EVERY == 0 {
+            crate::host::log_session_so_far();
+        }
         *LAST_HARD.lock().unwrap_or_else(|e| e.into_inner()) = hard_now.map(|h| (h, Instant::now()));
         before = now;
         hard_before = hard_now;

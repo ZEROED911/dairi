@@ -337,8 +337,12 @@ pub fn analyze_session_log(
     let mut fps_samples = Vec::new();
     let mut prep_samples = Vec::new();
     let mut submit_ahead_active = submit_ahead_setting == "on";
-    // The last session's summary line.
+    // The last session's summary line, and its last `SESSION SO FAR:` line
+    // (logged every minute of play) for a session that ended without one:
+    // both forgotten at each start (`dairi build`), so an earlier session's
+    // never stands for the last one.
     let mut summary: Option<&str> = None;
+    let mut so_far: Option<&str> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -349,8 +353,14 @@ pub fn analyze_session_log(
         if lower.contains(" error ") || trimmed.contains("ERROR ") {
             out.error_count += 1;
         }
+        if trimmed.contains("dairi: dairi build") {
+            (summary, so_far) = (None, None);
+        }
         if trimmed.contains("SESSION SUMMARY:") {
             summary = Some(trimmed);
+        }
+        if trimmed.contains("SESSION SO FAR:") {
+            so_far = Some(trimmed);
         }
         if trimmed.contains("[HLE-WATCHDOG]") {
             out.watchdog_alerts += 1;
@@ -425,7 +435,7 @@ pub fn analyze_session_log(
             out.watchdog_alerts
         ));
     }
-    if let Some(line) = summary {
+    if let Some(line) = summary.or(so_far) {
         out.hints.extend(summary_hints(line));
     }
     if out.hints.is_empty() && out.warn_count == 0 && out.error_count == 0 {
@@ -1577,6 +1587,14 @@ mod tests {
         assert!(!analysis.hints.iter().any(|h| h.contains("no CPU free")), "{:?}", analysis.hints);
         assert!(!analysis.hints.iter().any(|h| h.contains("runtime's own waits")), "{:?}", analysis.hints);
         assert!(analysis.hints.iter().any(|h| h.contains("Memory ran low 3 time(s) (free commit fell to 612 MB); the runtime gave back 1840 MB")), "{:?}", analysis.hints);
+        // The last session ended without its summary: its last line so far
+        // is read, and the session before it is not.
+        let log = "INFO dairi: dairi build build=a\nINFO SESSION SUMMARY: hitches_watched=20 hitch_paging=9\n\
+                   INFO dairi: dairi build build=b\nINFO SESSION SO FAR: hitches_watched=10 hitch_starved=6\n\
+                   INFO SESSION SO FAR: hitches_watched=30 hitch_starved=20\n";
+        let analysis = analyze_session_log(log, &mk_hw("NVIDIA GeForce RTX 5060 Ti", 0x10DE, 0x2C05, 16, 32, 16, 8, true), "auto", 0, None);
+        assert!(analysis.hints.iter().any(|h| h.starts_with("20 of 30 long frames had threads ready")), "{:?}", analysis.hints);
+        assert!(!analysis.hints.iter().any(|h| h.contains("waited for memory")), "{:?}", analysis.hints);
         // Too few long frames looked at: no cause said; whole keys only.
         assert!(summary_hints(" hitches_watched=4 hitch_paging=4").is_empty());
         assert_eq!(summary_count(" xhitch_paging=7 hitch_paging=2", "hitch_paging"), Some(2));

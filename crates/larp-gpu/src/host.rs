@@ -2077,22 +2077,79 @@ fn frame_time_lows() -> [f64; 2] {
 /// `LARP_HITCH_MS` says.
 static SEVERE_HITCHES: AtomicU64 = AtomicU64::new(0);
 
-/// Logs the session's one-line summary (`SESSION SUMMARY: ...`), once,
-/// whichever way the title ends.
+/// Logs the session's one-line summary (`SESSION SUMMARY: ...`) and its
+/// goals line ([`goals_line`]), once, whichever way the title ends.
 pub fn log_session_summary() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let line = SESSION
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .line(
-                SEVERE_HITCHES.load(Ordering::Relaxed),
-                frame_time_lows(),
-                &streaming_counters(),
-                &crate::exp_flags_on(),
-            );
+        let line = summary_now().1;
         tracing::info!("{line}");
+        tracing::info!("{}", goals_line(&line));
     });
+}
+
+/// The session's frames so far and its summary line as it would be now.
+fn summary_now() -> (u64, String) {
+    let session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let line = session.line(
+        SEVERE_HITCHES.load(Ordering::Relaxed),
+        frame_time_lows(),
+        &streaming_counters(),
+        &crate::exp_flags_on(),
+    );
+    (session.frames, line)
+}
+
+/// Logs the session so far, once it has frames: its summary as it would be
+/// now, headed `SESSION SO FAR:`, and its goals line. The memory line's
+/// thread logs it every minute, so a session that ends without its summary
+/// (ended outright, a crash) still says how it went; the last playtest,
+/// ended from the launcher, said nothing of the kind.
+pub(crate) fn log_session_so_far() {
+    let (frames, line) = summary_now();
+    if frames == 0 {
+        return;
+    }
+    tracing::info!("{}", line.replacen("SESSION SUMMARY:", "SESSION SO FAR:", 1));
+    tracing::info!("{}", goals_line(&line));
+}
+
+/// The few keys of a summary line that say whether each goal moved, by
+/// goal: smooth (severe hitches a minute, the 0.1% low), on time (reads
+/// the title was blocked on that came late, the longest read, the longest
+/// wait for a worker), fast (the average frame rate, the 1% low), instant
+/// (the latency's average and 99th percentile, with Reflex on), light (the
+/// most private bytes, the least free commit, the CPU's average busy
+/// share). A key the summary lacks is left out.
+pub(crate) fn goals_line(summary: &str) -> String {
+    let get = |key: &str| summary.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('='));
+    let secs: f64 = get("secs").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let severe_per_min = get("severe_hitches")
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|n| if secs > 0.0 { n * 60.0 / secs } else { 0.0 });
+    let goals: [(&str, &[&str]); 5] = [
+        ("smooth", &["fps_low01"]),
+        ("on_time", &["dstorage_blocked_reads_late", "dstorage_read_most_ms", "dstorage_queue_most_ms"]),
+        ("fast", &["fps_avg", "fps_low1"]),
+        ("instant", &["latency_avg_ms", "latency_p99_ms"]),
+        ("light", &["private_mb_most", "commit_free_least_mb", "cpu_busy_avg_pct"]),
+    ];
+    let mut out = String::from("GOALS:");
+    for (i, (goal, keys)) in goals.iter().enumerate() {
+        out.push_str(if i == 0 { " " } else { " | " });
+        out.push_str(goal);
+        if i == 0
+            && let Some(n) = severe_per_min
+        {
+            out.push_str(&format!(" severe_per_min={n:.1}"));
+        }
+        for key in *keys {
+            if let Some(v) = get(key) {
+                out.push_str(&format!(" {key}={v}"));
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18495,6 +18552,26 @@ mod mips_retire_batch_tests {
         // The 10th percentile reaches the slow second once it is a tenth or more.
         s.second(1.0, 6.0, [0.0; 5]);
         assert!(s.line_with(0, [0.0; 2], none, &[], "cpu").contains("fps_p10=6.0"));
+    }
+
+    #[test]
+    fn the_goals_line_picks_each_goal_s_keys_from_the_summary() {
+        let summary = "SESSION SUMMARY: secs=600 frames=10800 fps_avg=18.0 fps_med=18.4 fps_p10=14.0 fps_low1=6.2 \
+                       fps_low01=3.1 prep_ms=22.0 severe_hitches=30 limit=cpu dstorage_reads_late=900 \
+                       dstorage_blocked_reads_late=12 dstorage_read_most_ms=410 dstorage_queue_most_ms=95 \
+                       latency_avg_ms=61 latency_p99_ms=180 private_mb_most=29700 commit_free_least_mb=2900 \
+                       cpu_busy_avg_pct=95 exp_flags=[]";
+        assert_eq!(
+            super::goals_line(summary),
+            "GOALS: smooth severe_per_min=3.0 fps_low01=3.1 | on_time dstorage_blocked_reads_late=12 \
+             dstorage_read_most_ms=410 dstorage_queue_most_ms=95 | fast fps_avg=18.0 fps_low1=6.2 | instant \
+             latency_avg_ms=61 latency_p99_ms=180 | light private_mb_most=29700 commit_free_least_mb=2900 \
+             cpu_busy_avg_pct=95"
+        );
+        // Keys a summary lacks (no Reflex) are left out; a key is matched
+        // whole (`dstorage_reads_late` is not `reads_late`).
+        let line = super::goals_line("SESSION SUMMARY: secs=0 fps_avg=0.0 severe_hitches=0 exp_flags=[]");
+        assert_eq!(line, "GOALS: smooth severe_per_min=0.0 | on_time | fast fps_avg=0.0 | instant | light");
     }
 
     #[test]
