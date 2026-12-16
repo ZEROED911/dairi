@@ -21,14 +21,27 @@
 //! while less than [`LOW_AVAIL`] of RAM is free. It costs no commit: only
 //! which pages Windows takes first. `DAIRI_WS_FLOOR=0` turns it off.
 //!
+//! **Early step-down (2.5).** The 2.4 playtest held about 4 GB free for
+//! most of the session with a 14 GB floor, and the upscaler's feature
+//! creation then paged (the 10 s hitch): the floor kept the game's pages
+//! while the driver's new ones had nowhere cheap to go. Under
+//! [`EARLY_AVAIL`] free the floor now no longer rises and steps down an
+//! eighth a line, before the PC is short rather than after. A floor never
+//! touches a page itself: raising the minimum faults nothing in, lowering
+//! it trims nothing at once; it only orders what Windows takes first.
+//!
 //! The session summary says `ws_floor_mb_most`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const MB: u64 = 1 << 20;
 const GB: u64 = 1 << 30;
-/// Under this much free RAM the floor steps down, so the PC can breathe.
+/// Under this much free RAM the floor steps down a quarter a line, so the
+/// PC can breathe.
 pub(crate) const LOW_AVAIL: u64 = GB;
+/// Under this much free RAM the floor no longer rises and steps down an
+/// eighth a line: room for a burst of new pages (a driver's, a load's).
+pub(crate) const EARLY_AVAIL: u64 = 4 * GB;
 /// RAM always left to the rest of the PC.
 const LEFT_TO_PC: u64 = 10 * GB;
 /// No floor under this: the default minimum is as good.
@@ -41,7 +54,13 @@ const STEP: u64 = 256 * MB;
 pub(crate) fn floor(ws: u64, total: u64, avail: u64, was: u64) -> u64 {
     let cap = (total / 2).min(total.saturating_sub(LEFT_TO_PC));
     let want = (ws / 8 * 7).min(cap);
-    let next = if avail > 0 && avail < LOW_AVAIL { (was / 4 * 3).min(want) } else { want };
+    let next = if avail > 0 && avail < LOW_AVAIL {
+        (was / 4 * 3).min(want)
+    } else if avail > 0 && avail < EARLY_AVAIL && was > 0 {
+        (was / 8 * 7).min(want)
+    } else {
+        want
+    };
     let next = next / STEP * STEP;
     if next < LEAST { 0 } else { next }
 }
@@ -128,9 +147,10 @@ pub(crate) fn line(ws: u64, avail: u64) {
     }
     FLOOR.store(next, Relaxed);
     FLOOR_MOST.fetch_max(next, Relaxed);
-    if was == 0 || (avail > 0 && avail < LOW_AVAIL) {
+    if was == 0 || (avail > 0 && avail < EARLY_AVAIL) {
         tracing::info!(
             floor_mb = next / MB,
+            was_mb = was / MB,
             working_set_mb = ws / MB,
             avail_phys_mb = avail / MB,
             "working-set floor: Windows keeps this much of the game in RAM before others' pages (DAIRI_WS_FLOOR=0 turns it off)"
@@ -168,6 +188,23 @@ mod tests {
         assert_eq!(floor(15 * GB, 32 * GB, 512 * MB, f), (9 * GB / 4 * 3) / STEP * STEP);
         // Free RAM not known: judged as not short.
         assert_eq!(floor(15 * GB, 32 * GB, 0, was), (15 * GB / 8 * 7) / STEP * STEP);
+    }
+
+    #[test]
+    fn under_four_gigabytes_free_the_floor_steps_down_an_eighth_and_never_rises() {
+        // The 2.4 playtest: 14 GB floor, about 4 GB free, the set growing.
+        let was = 14 * GB;
+        let f = floor(18 * GB, 32 * GB, 3900 * MB, was);
+        assert_eq!(f, (was / 8 * 7) / STEP * STEP);
+        assert!(f < was);
+        // A smaller working set still pulls it lower.
+        assert_eq!(floor(8 * GB, 32 * GB, 3900 * MB, was), (8 * GB / 8 * 7) / STEP * STEP);
+        // With no floor yet, the first one is set as before.
+        assert_eq!(floor(15 * GB, 32 * GB, 3900 * MB, 0), (15 * GB / 8 * 7) / STEP * STEP);
+        // At 4 GB free and over, as before.
+        assert_eq!(floor(18 * GB, 32 * GB, 4 * GB, was), 15 * GB + 768 * MB);
+        // Each step is worth setting.
+        assert!(moved(was, f));
     }
 
     #[test]
