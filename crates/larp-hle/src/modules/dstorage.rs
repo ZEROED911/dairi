@@ -2076,7 +2076,10 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
     match tables {
         Some(tables) => stats::timed(Phase::Unpack, || {
             let _slot = decode_slot();
-            bcpack::decode(bc, source, out, tables)
+            let start = std::time::Instant::now();
+            let decoded = bcpack::decode(bc, source, out, tables);
+            larp_gpu::note_dstorage_decode(true, start.elapsed());
+            decoded
         })
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
@@ -2091,7 +2094,10 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
     stats::timed(Phase::Inflate, || {
         let _slot = decode_slot();
-        inflate_into(source, out)
+        let start = std::time::Instant::now();
+        let inflated = inflate_into(source, out);
+        larp_gpu::note_dstorage_decode(false, start.elapsed());
+        inflated
     })
 }
 

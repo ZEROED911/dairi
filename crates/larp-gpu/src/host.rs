@@ -1890,6 +1890,8 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("dstorage_blocked_reads_late", DSTORAGE_READ_KINDS[3].load(Ordering::Relaxed)),
         ("dstorage_read_most_ms", DSTORAGE_READS[2].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("dstorage_queue_most_ms", DSTORAGE_READS[3].load(Ordering::Relaxed).saturating_add(500) / 1000),
+        ("dstorage_inflate_cpu_ms", DSTORAGE_DECODE_NS[0].load(Ordering::Relaxed) / 1_000_000),
+        ("dstorage_bcpack_cpu_ms", DSTORAGE_DECODE_NS[1].load(Ordering::Relaxed) / 1_000_000),
         ("gpu_detiles", crate::detile_gpu::totals()[0]),
         ("cpu_detiles", crate::detile_gpu::totals()[1]),
         ("detile_no_scratch", crate::detile_gpu::totals()[2]),
@@ -2023,6 +2025,17 @@ const DSTORAGE_READ_LATE: std::time::Duration = std::time::Duration::from_millis
 pub fn note_dstorage_read(urgent: bool, blocked: bool, queued: std::time::Duration, landed: std::time::Duration) {
     note_dstorage_read_in(&DSTORAGE_READS, urgent, queued, landed);
     note_dstorage_read_kind_in(&DSTORAGE_READ_KINDS, urgent, blocked, landed > DSTORAGE_READ_LATE);
+}
+
+/// The CPU time DirectStorage's workers spent inflating zlib and decoding
+/// BCPack, in nanoseconds (the summary's `dstorage_inflate_cpu_ms` and
+/// `dstorage_bcpack_cpu_ms`): what moving either onto the card could save.
+static DSTORAGE_DECODE_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A worker inflated (`bcpack` false) or decoded BCPack for `spent`.
+pub fn note_dstorage_decode(bcpack: bool, spent: std::time::Duration) {
+    let ns = u64::try_from(spent.as_nanos()).unwrap_or(u64::MAX);
+    DSTORAGE_DECODE_NS[usize::from(bcpack)].fetch_add(ns, Ordering::Relaxed);
 }
 
 /// Counts a read by kind: all, urgent, blocked on, blocked on and late.
@@ -18785,6 +18798,8 @@ mod mips_retire_batch_tests {
                 "dstorage_blocked_reads_late",
                 "dstorage_read_most_ms",
                 "dstorage_queue_most_ms",
+                "dstorage_inflate_cpu_ms",
+                "dstorage_bcpack_cpu_ms",
                 "gpu_detiles",
                 "cpu_detiles",
                 "detile_no_scratch",
