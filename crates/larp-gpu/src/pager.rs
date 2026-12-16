@@ -654,6 +654,27 @@ fn keep_pages() -> u32 {
     })
 }
 
+/// The pages kept while memory is pressed: a quarter of `keep` (64 MB of a
+/// 32 GB PC's 256), so the commit given back is most of it, or none
+/// (`DAIRI_ARENA_KEEP_UNDER_PRESSURE=0`, the rule until 2.5.1).
+///
+/// Why: in the 2.5.1 field session the pressure began at 251 s and never
+/// ended (free commit stayed under 5 GB). Up to then half the pages handed
+/// out were kept ones (6,767 MB warm, 6,667 MB fresh); from then on none
+/// were (82,371 MB more fresh in 806 s, 102 MB a second: some 26,000 demand-
+/// zero faults a second, each zeroing 4 KiB on the thread that wrote it).
+/// The lowest pages kept are the next handed out ([`Kept`]), so a few
+/// cover much of the churn.
+fn pressed_keep(keep: u32, on: bool) -> u32 {
+    if on { keep / 4 } else { 0 }
+}
+
+/// [`pressed_keep`]'s switch: on unless `DAIRI_ARENA_KEEP_UNDER_PRESSURE=0`.
+fn keep_under_pressure() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_ARENA_KEEP_UNDER_PRESSURE"))
+}
+
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
 fn settle_resting(
     resting: &mut Vec<(u32, usize, u32)>,
@@ -707,7 +728,7 @@ impl State {
     /// committed: those kept are decommitted, and none is kept until it
     /// ends. The bytes decommitted.
     fn pressure(&mut self, pressed: bool) -> u64 {
-        self.kept.limit = if pressed { 0 } else { keep_pages() };
+        self.kept.limit = if pressed { pressed_keep(keep_pages(), keep_under_pressure()) } else { keep_pages() };
         let mut pages = 0u64;
         for (first, n) in self.kept.shrink_to(self.kept.limit) {
             Self::decommit_at(self.base, first, n);
@@ -1704,8 +1725,15 @@ mod tests {
     /// back lets go of its committed pages): the pages handed out that were
     /// committed fresh, of all handed out.
     fn fresh_share(lowest: bool, seed: u64) -> (u64, u64) {
+        fresh_share_with(lowest, 2048, seed) // 128 MB kept, a 16 GB PC's
+    }
+
+    fn fresh_share_kept(limit: u32, seed: u64) -> (u64, u64) {
+        fresh_share_with(true, limit, seed)
+    }
+
+    fn fresh_share_with(lowest: bool, limit: u32, seed: u64) -> (u64, u64) {
         let pages = 32 * 1024; // a 2 GiB arena
-        let limit = 2048; // 128 MB kept, a 16 GB PC's
         let mut buddy = Buddy::new(pages);
         let mut kept = Kept::new(pages, limit, lowest);
         let mut live: std::collections::VecDeque<(u32, usize, u32)> = std::collections::VecDeque::new();
@@ -1740,6 +1768,26 @@ mod tests {
             live.push_back((page, order, committed));
         }
         (fresh, handed)
+    }
+
+    /// A quarter of the keep, lowest pages, still takes a large share of
+    /// the hand-outs off fresh commits, where pressure kept none before.
+    #[test]
+    fn a_quarter_kept_under_pressure_still_spares_fresh_commits() {
+        assert_eq!(pressed_keep(4096, true), 1024);
+        assert_eq!(pressed_keep(4096, false), 0);
+        assert_eq!(pressed_keep(0, true), 0);
+        for seed in [3u64, 99, 0xC0FFEE] {
+            let (none, handed) = fresh_share_kept(0, seed);
+            let (quarter, _) = fresh_share_kept(pressed_keep(2048, true), seed);
+            println!(
+                "seed {seed}: fresh of handed out, none kept {:.1}%, a quarter kept {:.1}%",
+                none as f64 * 100.0 / handed as f64,
+                quarter as f64 * 100.0 / handed as f64
+            );
+            assert_eq!(none, handed, "nothing kept: every page fresh");
+            assert!(quarter * 10 <= none * 8, "seed {seed}: {quarter} of {handed}");
+        }
     }
 
     /// Keeping the lowest free pages (v2.3.0) commits far fewer fresh pages
