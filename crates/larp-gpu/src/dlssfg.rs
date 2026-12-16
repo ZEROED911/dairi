@@ -1820,9 +1820,34 @@ pub fn ask_min_base_fps(fps: u32) {
     MIN_BASE_FPS.store(fps, Relaxed);
 }
 
+/// Frame generation "auto" (`frame_generation = auto`, off by default):
+/// one picture to each frame, paused while the title's own frame rate is
+/// under [`AUTO_FLOOR_FPS`] (the player's floor where it is higher), so it
+/// adds pictures only where its delay and smear are small.
+static AUTO: AtomicBool = AtomicBool::new(false);
+
+/// The base frame rate "auto" generates over.
+pub const AUTO_FLOOR_FPS: u32 = 40;
+
+/// Asks for frame generation "auto" (on: one picture to each frame over
+/// [`AUTO_FLOOR_FPS`]) or leaves it (the count asked by [`ask`] holds).
+pub fn ask_auto(on: bool) {
+    if AUTO.swap(on, Relaxed) != on {
+        if on {
+            ask(1);
+        }
+        tracing::info!(on, floor = floor_of(MIN_BASE_FPS.load(Relaxed), on), "frame generation: auto (2x while the title's frame rate is over the floor)");
+    }
+}
+
+/// The floor: the player's, raised to "auto"'s where auto is on.
+fn floor_of(asked: u32, auto: bool) -> u32 {
+    if auto { asked.max(AUTO_FLOOR_FPS) } else { asked }
+}
+
 /// The base frame rate frame generation pauses under (0: never).
 pub fn min_base_fps() -> u32 {
-    MIN_BASE_FPS.load(Relaxed)
+    floor_of(MIN_BASE_FPS.load(Relaxed), AUTO.load(Relaxed))
 }
 
 /// The title's frames' pace as frame generation sees it: the average of
@@ -2759,6 +2784,15 @@ mod tests {
             UiPrepMode::CompositeClearSdr
         );
         assert_eq!(select_ui_prep_mode(&[(3840, 2160, 28, true)], [1920, 1080], true, true, None), UiPrepMode::CompositeHdrPq);
+    }
+
+    #[test]
+    fn auto_raises_the_floor_to_forty_and_keeps_a_higher_one() {
+        assert_eq!(super::floor_of(0, false), 0);
+        assert_eq!(super::floor_of(30, false), 30);
+        assert_eq!(super::floor_of(0, true), super::AUTO_FLOOR_FPS);
+        assert_eq!(super::floor_of(30, true), 40);
+        assert_eq!(super::floor_of(60, true), 60);
     }
 
     #[test]

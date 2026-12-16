@@ -281,9 +281,14 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
             value.unwrap_or(0.0) as u8,
         )),
-        Target::FrameGeneration => {
-            larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
-        }
+        // 4 is "auto": 2x over the auto floor.
+        Target::FrameGeneration => match value.unwrap_or(0.0) as u32 {
+            4 => larp_gpu::dlssfg::ask_auto(true),
+            n => {
+                larp_gpu::dlssfg::ask_auto(false);
+                larp_gpu::dlssfg::ask(n);
+            }
+        },
         Target::FrameGenerationMinBaseFps => larp_gpu::dlssfg::ask_min_base_fps(
             value.map_or(larp_gpu::dlssfg::DEFAULT_MIN_BASE_FPS, |v| v as u32),
         ),
