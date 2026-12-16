@@ -374,8 +374,8 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
         // The first ask while pending: its reads go first now, and a worker
         // kept for such reads may start one. Taken under the lock, so a
         // worker that looked before the flag was set is waiting already.
-        drop(scheduler.lock());
-        scheduler.work.notify_all();
+        let lanes = scheduler.lock();
+        scheduler.wake(&lanes);
     }
     result
 }
@@ -442,8 +442,12 @@ type QueueRef = *const Instance<Queue>;
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
-    /// Requests to start, or staging space freed.
+    /// Requests to start, or staging space freed: for the workers that
+    /// start any read.
     work: Condvar,
+    /// The same, for the workers kept for blocked reads
+    /// ([`reserved_workers`]).
+    blocked_work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
 }
@@ -683,6 +687,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     oldest_first_after: OLDEST_FIRST_AFTER,
                 }),
                 work: Condvar::new(),
+                blocked_work: Condvar::new(),
                 finished: Condvar::new(),
             })
         })
@@ -739,6 +744,23 @@ impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Wakes one idle worker if a read waits, and one kept for blocked
+    /// reads if a blocked read waits ([`Lanes::wanted`]), under the lock.
+    /// A worker that starts a read calls this again, so a burst wakes
+    /// workers one by one as they are needed and never all of them for each
+    /// read (until 2.4.0 every submit and every first ask of a status woke
+    /// the whole pool, and the workers with nothing to do went back to
+    /// sleep after taking a turn on a crowded processor).
+    fn wake(&self, lanes: &Lanes) {
+        let (any, blocked) = lanes.wanted();
+        if any {
+            self.work.notify_one();
+        }
+        if blocked {
+            self.blocked_work.notify_one();
+        }
+    }
 }
 
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
@@ -780,19 +802,37 @@ fn work(scheduler: &'static Scheduler, reserved: bool) {
     // BELOW_NORMAL priority (opt-out via `DAIRI_BG_PRIORITY=normal`) so
     // streaming bursts never preempt `larp-relay` or title render threads.
     crate::modules::placement::configure_background_worker(true);
+    // A worker kept for blocked reads waits for one above the title's
+    // threads (`placement::worker_urgency`): woken at BELOW_NORMAL it would
+    // queue behind them before it could raise itself.
+    if let Some(urgent) = crate::modules::placement::worker_urgency(reserved, None, true) {
+        crate::modules::placement::set_background_urgent(urgent);
+    }
+    let wakes = if reserved { &scheduler.blocked_work } else { &scheduler.work };
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start_for(reserved) else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            // Any other idle worker gives back its place above the title's
+            // threads (`placement::above_places`) for the next blocked read.
+            if let Some(urgent) = crate::modules::placement::worker_urgency(reserved, None, false) {
+                crate::modules::placement::set_background_urgent(urgent);
+            }
+            lanes = wakes.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        // More to start: the next idle worker takes it.
+        scheduler.wake(&lanes);
         drop(lanes);
-        // A read the title is blocked on runs at NORMAL priority, so busy
-        // render and translator threads cannot starve it; the rest stay
-        // BELOW_NORMAL. Every late read of both playtests came from a high
-        // or real-time queue (dstorage_reads_late equal to
+        // A read the title is blocked on runs above the title's NORMAL
+        // threads while one of a bounded number of places is free, else at
+        // NORMAL (`placement::set_background_urgent`): the title's thread
+        // sleeps until its bytes land, so it is the frame's critical path.
+        // The rest stay BELOW_NORMAL. Every late read of both playtests
+        // came from a high or real-time queue (dstorage_reads_late equal to
         // dstorage_urgent_reads_late), so the class alone raised them all.
-        crate::modules::placement::set_background_urgent(job.blocked);
+        if let Some(urgent) = crate::modules::placement::worker_urgency(reserved, Some(job.blocked), false) {
+            crate::modules::placement::set_background_urgent(urgent);
+        }
         let waited = job.queued.elapsed();
         stats::started(job.queued);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -803,7 +843,7 @@ fn work(scheduler: &'static Scheduler, reserved: bool) {
                 let mut lanes = scheduler.lock();
                 lanes.release_staging(&mut job);
                 if std::mem::take(&mut lanes.starved) {
-                    scheduler.work.notify_all();
+                    scheduler.wake(&lanes);
                 }
             }
             // A read into a mip handle's transient buffer: its bytes are in
@@ -838,7 +878,7 @@ fn work(scheduler: &'static Scheduler, reserved: bool) {
         lanes = scheduler.lock();
         lanes.finish_with_signals(&job, result.map(drop), &mut ready_signals);
         if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
+            scheduler.wake(&lanes);
         }
         scheduler.finished.notify_all();
         if !ready_signals.is_empty() {
@@ -862,6 +902,17 @@ impl Lanes {
     #[cfg(test)]
     fn start(&mut self) -> Option<Job> {
         self.start_for(false)
+    }
+
+    /// Whether a read waits for a worker, and whether one the title is
+    /// blocked on does (one a worker kept for those may start), as
+    /// [`Lanes::start_for`] picks them.
+    fn wanted(&self) -> (bool, bool) {
+        let after = self.oldest_first_after;
+        self.lanes.values().fold((false, false), |(any, blocked), l| match l.next_read(after) {
+            Some((_, _, waits)) => (true, blocked || waits),
+            None => (any, blocked),
+        })
     }
 
     /// As [`Lanes::start`], for a worker: one kept for blocked reads
@@ -1480,7 +1531,7 @@ fn queue(this: QueueRef, command: Command) {
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
             lanes.submit_with_signals(id, &mut ready_signals);
-            scheduler.work.notify_all();
+            scheduler.wake(&lanes);
             continue;
         }
         let (next, res) = scheduler
@@ -1689,7 +1740,7 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit_with_signals(id, &mut ready_signals);
-    scheduler.work.notify_all();
+    scheduler.wake(&lanes);
     drop(lanes);
     for sig in ready_signals {
         sig.signal();
@@ -2497,6 +2548,9 @@ mod queue_tests {
         push_read(&mut lanes, 2, 4096);
         push_status(&mut lanes, 2, array, 0);
         push_status(&mut lanes, 1, array, 1);
+        // Reads wait, none blocked: one worker is woken, none kept for
+        // blocked reads.
+        assert_eq!(lanes.wanted(), (true, false));
         // Nothing waited on: the real-time queue first, its newest read.
         let newest = lanes.start().expect("a read");
         assert_eq!((newest.lane, newest.seq, newest.blocked), (1, 2, false));
@@ -2505,6 +2559,7 @@ mod queue_tests {
         // The title asks for the low queue's status: its read goes first,
         // before the real-time queue's, and a kept worker may start it.
         assert_eq!(status_result(array, 0), E_PENDING);
+        assert_eq!(lanes.wanted(), (true, true));
         let waited = lanes.start_for(true).expect("the blocked read");
         assert_eq!((waited.lane, waited.seq, waited.blocked), (2, 3, true));
         lanes.finish(&waited, Ok(()));
@@ -2523,6 +2578,8 @@ mod queue_tests {
         lanes.finish(&oldest, Ok(()));
         assert!(is_complete(array, 1));
         assert!(lanes.start().is_none());
+        // Nothing left: nobody is woken.
+        assert_eq!(lanes.wanted(), (false, false));
         release(array);
     }
 
@@ -2534,6 +2591,43 @@ mod queue_tests {
         // Both playtest machines ran 12 workers.
         assert_eq!(reserved_workers(12), 2);
         assert_eq!(reserved_workers(64), 10);
+    }
+
+    #[test]
+    fn a_burst_woken_one_worker_at_a_time_is_served_to_the_last_read() {
+        // The real pool: each submit wakes one worker and each worker that
+        // starts a read wakes the next, so no read is left waiting for a
+        // wake that never comes. Reads with no source fail at once.
+        let scheduler = scheduler().expect("scheduler");
+        for blocked in [false, true] {
+            let array = test_array(1);
+            let id = {
+                let mut lanes = scheduler.lock();
+                let id = lanes.next_id;
+                lanes.next_id += 1;
+                lanes.lanes.insert(id, Lane::new(1, 256));
+                for _ in 0..100 {
+                    push_read(&mut lanes, id, 4096);
+                }
+                id
+            };
+            {
+                let mut lanes = scheduler.lock();
+                push_status(&mut lanes, id, array, 0);
+                scheduler.wake(&lanes);
+            }
+            if blocked {
+                // The title asks: a kept worker is woken for these too.
+                status_result(array, 0);
+            }
+            let start = std::time::Instant::now();
+            while !is_complete(array, 0) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(20), "reads left waiting (blocked: {blocked})");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            close_lane(id);
+            release(array);
+        }
     }
 
     #[test]

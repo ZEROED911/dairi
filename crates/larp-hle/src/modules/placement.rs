@@ -590,36 +590,204 @@ pub(crate) fn configure_background_worker(isolate: bool) {
     }
 }
 
-/// The thread priority of an isolated background worker: BELOW_NORMAL,
-/// or NORMAL while it serves `urgent` work (a DirectStorage read of a
-/// high or real-time priority queue).
-fn background_priority(urgent: bool) -> i32 {
+/// The thread priority of an isolated background worker: BELOW_NORMAL, or
+/// for `urgent` work (a DirectStorage read the title is blocked on)
+/// ABOVE_NORMAL when it `holds` one of the places above the title's threads
+/// ([`above_places`]), else NORMAL.
+fn background_priority(urgent: bool, holds: bool) -> i32 {
     const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
     const THREAD_PRIORITY_NORMAL: i32 = 0;
-    if urgent { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL }
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    match (urgent, holds) {
+        (false, _) => THREAD_PRIORITY_BELOW_NORMAL,
+        (true, false) => THREAD_PRIORITY_NORMAL,
+        (true, true) => THREAD_PRIORITY_ABOVE_NORMAL,
+    }
 }
 
-/// Raises the current isolated background worker to NORMAL for `urgent`
-/// work, or lowers it back to BELOW_NORMAL ([`configure_background_worker`]),
-/// only when that changes and background priorities are on
-/// (`DAIRI_BG_PRIORITY`). Returns whether a change was asked of the system.
+/// How many workers may serve a blocked read above the title's NORMAL
+/// threads at once: a quarter of the logical processors, at least two.
+///
+/// **Why.** A read the title is blocked on is the title's critical path:
+/// its thread sleeps until the bytes land. At NORMAL such a read took its
+/// turn among up to 37 ready threads of the process (the v2.3.0 watcher),
+/// so the waits for a worker reached 573 ms and one read 2,003 ms while the
+/// world stood still. ABOVE_NORMAL lets the decode preempt; the bound keeps
+/// a burst of blocked reads from taking every core from the frame. 0 (by
+/// `DAIRI_BLOCKED_READS=normal`) keeps v2.3.0's NORMAL.
+pub(crate) fn above_places(logical: usize, raw: Option<&str>) -> usize {
+    if matches!(raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("normal" | "0" | "off")) {
+        return 0;
+    }
+    (logical / 4).max(2)
+}
+
+fn above_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let raw = std::env::var("DAIRI_BLOCKED_READS").ok();
+        let cap = above_places(logical, raw.as_deref());
+        tracing::info!(places = cap, logical, "dstorage: reads the title is blocked on run above its threads (DAIRI_BLOCKED_READS=normal: at NORMAL)");
+        cap
+    })
+}
+
+/// Places above the title's threads held now ([`above_places`]).
+static ABOVE_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Takes a place of `cap` from `held`, if one is free.
+pub(crate) fn take_place(held: &AtomicU64, cap: usize) -> bool {
+    held.fetch_update(Relaxed, Relaxed, |n| (n < cap as u64).then_some(n + 1)).is_ok()
+}
+
+/// What a DirectStorage worker asks of [`set_background_urgent`], if
+/// anything: when `starting`, idle (`job` none) or about to run a read
+/// (`job`: whether the title is blocked on it).
+///
+/// A worker kept for blocked reads (`reserved`) is urgent from its start
+/// and stays so while idle: it runs only blocked reads, and one woken at
+/// BELOW_NORMAL took its turn behind the title's NORMAL threads (up to 37
+/// ready in a playtest) before it could raise itself; that wait was what
+/// the 573 ms waits for a worker measured. Its place above the title's
+/// threads counts against the same [`above_places`] bound. Any other
+/// worker is raised only for a blocked read and gives its place back when
+/// idle.
+pub(crate) fn worker_urgency(reserved: bool, job: Option<bool>, starting: bool) -> Option<bool> {
+    match (job, starting) {
+        (Some(blocked), _) => Some(reserved || blocked),
+        (None, true) => reserved.then_some(true),
+        (None, false) => (!reserved).then_some(false),
+    }
+}
+
+/// A worker's urgency: whether its work is urgent and whether it holds a
+/// place above the title's threads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Urgency {
+    pub urgent: bool,
+    pub holds: bool,
+}
+
+/// The next [`Urgency`] for `urgent` work from `was`: an urgent worker
+/// keeps its place or takes one of `cap` from `held` if one is free; one
+/// no longer urgent gives its place back.
+pub(crate) fn urgency_step(was: Urgency, urgent: bool, held: &AtomicU64, cap: usize) -> Urgency {
+    let holds = urgent && (was.holds || take_place(held, cap));
+    if was.holds && !holds {
+        held.fetch_sub(1, Relaxed);
+    }
+    Urgency { urgent, holds }
+}
+
+/// Raises the current isolated background worker for `urgent` work
+/// ([`background_priority`]: ABOVE_NORMAL while a place is free, else
+/// NORMAL), or lowers it back to BELOW_NORMAL
+/// ([`configure_background_worker`]), only when that changes and
+/// background priorities are on (`DAIRI_BG_PRIORITY`). Returns whether a
+/// change was asked of the system.
 pub(crate) fn set_background_urgent(urgent: bool) -> bool {
-    thread_local! { static URGENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-    if !bg_priority_enabled() || URGENT.get() == urgent {
+    thread_local! {
+        static NOW: std::cell::Cell<Urgency> = const { std::cell::Cell::new(Urgency { urgent: false, holds: false }) };
+    }
+    if !bg_priority_enabled() {
         return false;
     }
-    URGENT.set(urgent);
+    let was = NOW.get();
+    let next = urgency_step(was, urgent, &ABOVE_HELD, above_cap());
+    if next == was {
+        return false;
+    }
+    NOW.set(next);
     let set_prio = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
-    let _ = set_prio(current_thread(), background_priority(urgent));
+    let _ = set_prio(current_thread(), background_priority(next.urgent, next.holds));
     true
 }
 
 #[cfg(test)]
 mod urgent_tests {
+    use super::*;
+
     #[test]
-    fn urgent_background_work_runs_at_normal_and_the_rest_below() {
-        assert_eq!(super::background_priority(true), 0);
-        assert_eq!(super::background_priority(false), -1);
+    fn blocked_reads_run_above_normal_while_a_place_is_free() {
+        assert_eq!(background_priority(true, true), 1);
+        assert_eq!(background_priority(true, false), 0);
+        assert_eq!(background_priority(false, true), -1);
+        assert_eq!(background_priority(false, false), -1);
+    }
+
+    #[test]
+    fn a_quarter_of_the_processors_at_least_two_may_run_above() {
+        assert_eq!(above_places(16, None), 4);
+        assert_eq!(above_places(32, None), 8);
+        assert_eq!(above_places(4, None), 2);
+        assert_eq!(above_places(16, Some(" Normal ")), 0);
+        assert_eq!(above_places(16, Some("0")), 0);
+    }
+
+    #[test]
+    fn places_are_never_taken_past_the_cap() {
+        let held = AtomicU64::new(0);
+        assert!(take_place(&held, 2));
+        assert!(take_place(&held, 2));
+        assert!(!take_place(&held, 2));
+        held.fetch_sub(1, Relaxed);
+        assert!(take_place(&held, 2));
+        assert!(!take_place(&AtomicU64::new(0), 0));
+    }
+
+    #[test]
+    fn kept_workers_wait_above_the_title_and_stay_within_the_bound() {
+        // Started, a kept worker asks to be urgent; idle it asks nothing
+        // (it keeps its place); any other worker idles at BELOW_NORMAL.
+        assert_eq!(worker_urgency(true, None, true), Some(true));
+        assert_eq!(worker_urgency(true, None, false), None);
+        assert_eq!(worker_urgency(false, None, true), None);
+        assert_eq!(worker_urgency(false, None, false), Some(false));
+        assert_eq!(worker_urgency(false, Some(true), false), Some(true));
+        assert_eq!(worker_urgency(false, Some(false), false), Some(false));
+        assert_eq!(worker_urgency(true, Some(true), false), Some(true));
+
+        // 12 workers, 2 kept, 3 places (a 12-processor PC), every worker
+        // driven through starts, idles and reads as the pool runs them.
+        let (cap, held) = (3usize, AtomicU64::new(0));
+        let kept = |i: usize| i >= 10;
+        let mut now = [Urgency::default(); 12];
+        let ask = |i: usize, job: Option<bool>, starting: bool, now: &mut [Urgency; 12]| {
+            if let Some(urgent) = worker_urgency(kept(i), job, starting) {
+                now[i] = urgency_step(now[i], urgent, &held, cap);
+            }
+        };
+        for i in 0..12 {
+            ask(i, None, true, &mut now);
+        }
+        // Both kept workers hold a place before any read arrives...
+        assert!(now[10].holds && now[11].holds);
+        assert_eq!(held.load(Relaxed), 2);
+        let mut seed = 0x2545_f491_u64;
+        for _ in 0..10_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let i = (seed % 12) as usize;
+            let job = match (seed >> 8) % 3 {
+                0 => None,
+                1 => Some(true),
+                _ => Some(kept(i)),
+            };
+            ask(i, job, false, &mut now);
+            // ...never more places are held than the bound, each counted once...
+            let holders = now.iter().filter(|u| u.holds).count() as u64;
+            assert_eq!(held.load(Relaxed), holders);
+            assert!(holders <= cap as u64);
+            // ...and a kept worker, once above, stays above while idle.
+            assert!(now[10].holds && now[11].holds);
+        }
+        // More kept workers than places: the rest wait at NORMAL, not below.
+        let (held, cap) = (AtomicU64::new(0), 1);
+        let a = urgency_step(Urgency::default(), true, &held, cap);
+        let b = urgency_step(Urgency::default(), true, &held, cap);
+        assert_eq!((background_priority(a.urgent, a.holds), background_priority(b.urgent, b.holds)), (1, 0));
     }
 }
 
