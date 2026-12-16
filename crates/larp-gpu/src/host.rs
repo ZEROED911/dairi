@@ -1739,6 +1739,12 @@ pub(crate) const HITCH_DLSSFG: usize = 1;
 pub(crate) const HITCH_PREP: usize = 2;
 pub(crate) const HITCH_PRE_PREP: usize = 3;
 pub(crate) const HITCH_GPU_WAIT: usize = 4;
+/// Lookups in the refresh batches since the last call, and those the
+/// last lookup answered (the "prep stages" line). None before the cache.
+pub(crate) fn batch_lookups_taken() -> (u64, u64) {
+    (0, 0)
+}
+
 pub(crate) const HITCH_THIN_WAIT: usize = 5;
 pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
@@ -15610,6 +15616,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::submitzones::report();
             let every = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
             for report in every {
                 report();
