@@ -43,6 +43,7 @@ pub(crate) use mnk::aim_settings;
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
+mod padline;
 mod script;
 mod sdl;
 mod stats;
@@ -1060,6 +1061,7 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
         larp_gpu::on_every_report(stats::report);
+        larp_gpu::on_every_report(padline::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
         std::thread::spawn(move || {
@@ -1176,6 +1178,7 @@ impl Hub {
         let events = state.poll(&self.devices, pad, keys);
         drop(state);
         stats::polled();
+        padline::polled(&pad);
         let delivering = Instant::now();
         self.deliver(events);
         (lock_wait, delivering.elapsed())
@@ -1409,6 +1412,9 @@ fn counted(state: &State, device: Option<usize>, found: Option<&Ref>, current: b
             let index = unsafe { (*r.device).index };
             let newest = state.slots[index].sequence;
             stats::pad_reading(index, r.sequence, r.timestamp, newest, current);
+            if current && index == PAD {
+                padline::used();
+            }
         }
         Some(_) => {}
         None => stats::failed(device, false),
