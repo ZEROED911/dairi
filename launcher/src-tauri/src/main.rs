@@ -533,19 +533,41 @@ async fn diagnostic_bundle(state: State<'_, Launcher>, config: Config) -> Reply<
         // Every session ends with its summary: those are read from far more
         // of the log than the tail the bundle carries.
         let summaries = power::session_summaries(&process::read_tail(&base.join("logs").join("launcher.log"), 16 * 1024 * 1024), 8);
+        let settings_ini = std::fs::read_to_string(settings::path(&config.paths.data_dir)).unwrap_or_default();
+        let pc = pcsetup::bundle_lines();
         let logs = [
             ("launcher.log", process::read_tail(&base.join("logs").join("launcher.log"), 48 * 1024)),
             ("crashes.log", crashes),
         ];
+        let (username, profile, machine) =
+            (std::env::var("USERNAME").ok(), std::env::var("USERPROFILE").ok(), std::env::var("COMPUTERNAME").ok());
+        let folders = [
+            (&config.paths.game_dir, "GAME"),
+            (&config.paths.data_dir, "DATA"),
+            (&config.paths.cache_dir, "CACHE"),
+            (&config.paths.shader_replace, "SHADERS"),
+            (&root, "RUNTIME"),
+            (&base, "LAUNCHER"),
+        ]
+        .into_iter()
+        .map(|(path, role)| (path.display().to_string(), role))
+        .collect();
+        let private = power::Private {
+            username: username.as_deref(),
+            profile: profile.as_deref(),
+            machine: machine.as_deref(),
+            folders,
+        };
         power::diagnostic_bundle(
             updater::CURRENT_VERSION,
             &hardware,
+            &pc,
             &health,
             &checks,
             &summaries,
+            &settings_ini,
             &logs,
-            std::env::var("USERNAME").ok().as_deref(),
-            std::env::var("USERPROFILE").ok().as_deref(),
+            &private,
         )
     })
     .await

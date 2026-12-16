@@ -135,6 +135,8 @@ struct Facts {
     vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
+    /// The user-mode driver's version, `a.b.c.d`, for any vendor.
+    driver: Option<u64>,
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
@@ -178,8 +180,9 @@ fn facts() -> Facts {
                 facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
                 facts.vendor = desc.VendorId;
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
-                if desc.VendorId == 0x10de {
-                    if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
+                if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
+                    facts.driver = Some(umd as u64);
+                    if desc.VendorId == 0x10de {
                         facts.nvidia_driver = Some(nvidia_version(umd as u64));
                     }
                 }
@@ -205,6 +208,47 @@ fn nvidia_version(umd: u64) -> (u32, u32) {
     let d = (umd & 0xffff) as u32;
     let joined = (c % 10) * 10000 + d;
     (joined / 100, joined % 100)
+}
+
+/// A user-mode driver version as Windows shows it (`32.0.15.7216`).
+fn driver_text(umd: u64) -> String {
+    format!("{}.{}.{}.{}", umd >> 48, (umd >> 32) & 0xffff, (umd >> 16) & 0xffff, umd & 0xffff)
+}
+
+/// The power plan's name from `powercfg /getactivescheme` (`… (Balanced)`).
+fn scheme_name(text: &str) -> Option<String> {
+    let line = text.lines().find(|l| active_scheme(l).is_some())?;
+    let open = line.rfind('(')?;
+    let close = line[open..].find(')')? + open;
+    Some(line[open + 1..close].trim().to_owned()).filter(|n| !n.is_empty())
+}
+
+/// The PC lines of the diagnostic bundle: processor, graphics card and its
+/// driver, memory, power plan and Game Mode.
+pub fn bundle_lines() -> Vec<(&'static str, String)> {
+    let facts = facts();
+    let cpu = reg_value(r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")
+        .map_or_else(|| "unknown".to_owned(), |n| n.split_whitespace().collect::<Vec<_>>().join(" "));
+    let driver = facts.driver.map_or_else(|| "unknown".to_owned(), driver_text);
+    let driver = match facts.nvidia_driver {
+        Some((major, minor)) => format!("{driver} ({major}.{minor:02})"),
+        None => driver,
+    };
+    let scheme = run("powercfg.exe", &["/getactivescheme"]);
+    let power = match scheme.as_deref().and_then(active_scheme) {
+        Some(guid) => format!("{} ({guid})", scheme.as_deref().and_then(scheme_name).unwrap_or_default()),
+        None => "unknown".to_owned(),
+    };
+    let game_mode = match game_mode_check(reg_value(GAME_BAR_KEY, "AutoGameModeEnabled").as_deref()).status {
+        Status::Warn => "off",
+        _ => "on",
+    };
+    vec![
+        ("cpu", cpu),
+        ("gpu driver", format!("{driver} ({} hardware adapter(s))", facts.adapters)),
+        ("power plan", power),
+        ("game mode", game_mode.to_owned()),
+    ]
 }
 
 /// The oldest NVIDIA driver the Setup tab is happy with.
@@ -1232,6 +1276,15 @@ mod tests {
         let missing = check_game_files(temp.path());
         assert_eq!(missing.status, Status::Bad);
         assert!(missing.detail.contains(GAME_FILES[0].1));
+    }
+
+    #[test]
+    fn the_bundle_reads_the_driver_and_the_power_plan_name() {
+        let umd = (32u64 << 48) | (15 << 16) | 7216;
+        assert_eq!(driver_text(umd), "32.0.15.7216");
+        let text = "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n";
+        assert_eq!(scheme_name(text).as_deref(), Some("Balanced"));
+        assert_eq!(scheme_name("nothing here"), None);
     }
 
     #[test]

@@ -1180,6 +1180,58 @@ pub fn scrub_for_sharing(raw: &str, username: Option<&str>, profile: Option<&str
     sanitize_bug_report(&text, username)
 }
 
+/// What the bundle keeps out besides the user's name and profile: the PC's
+/// name, and folders the user chose (the game's, the data and cache
+/// folders), each named by its role.
+#[derive(Debug, Default)]
+pub struct Private<'a> {
+    pub username: Option<&'a str>,
+    pub profile: Option<&'a str>,
+    pub machine: Option<&'a str>,
+    pub folders: Vec<(String, &'static str)>,
+}
+
+/// Replaces `needle` in `text`, any case; with `whole`, only where it is
+/// not part of a longer word.
+fn replace_any_case(text: &str, needle: &str, with: &str, whole: bool) -> String {
+    let lower = text.to_ascii_lowercase();
+    let needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    while let Some(found) = lower[pos..].find(&needle) {
+        let at = pos + found;
+        let end = at + needle.len();
+        if whole && (word(text[..at].chars().next_back()) || word(text[end..].chars().next())) {
+            out.push_str(&text[pos..end]);
+        } else {
+            out.push_str(&text[pos..at]);
+            out.push_str(with);
+        }
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+/// [`scrub_for_sharing`], and the PC's name and the chosen folders.
+pub fn scrub_private(raw: &str, private: &Private) -> String {
+    let mut text = raw.to_owned();
+    let mut folders: Vec<&(String, &str)> = private.folders.iter().filter(|(f, _)| f.trim().len() >= 4).collect();
+    // The longest first: a cache folder inside the data folder.
+    folders.sort_by_key(|(f, _)| std::cmp::Reverse(f.len()));
+    for (folder, role) in folders {
+        let folder = folder.trim().trim_end_matches(['\\', '/']);
+        for form in [folder.to_owned(), folder.replace('\\', "/")] {
+            text = replace_any_case(&text, &form, &format!("<{role}>"), false);
+        }
+    }
+    if let Some(machine) = private.machine.map(str::trim).filter(|m| m.len() >= 2) {
+        text = replace_any_case(&text, machine, "<PC>", true);
+    }
+    scrub_for_sharing(&text, private.username, private.profile)
+}
+
 /// The `SESSION SUMMARY` lines of a log, the last `keep` of them, each as
 /// its `key=value` text without the line's time and level: every play
 /// session ends with one, and the end of a long log (the part the bundle
@@ -1202,18 +1254,22 @@ pub fn session_summaries(raw: &str, keep: usize) -> Vec<String> {
 pub fn diagnostic_bundle(
     version: &str,
     hardware: &str,
+    pc: &[(&str, String)],
     health: &StreamingHealth,
     checks: &[(String, String, String)],
     summaries: &[String],
+    settings_ini: &str,
     logs: &[(&str, String)],
-    username: Option<&str>,
-    profile: Option<&str>,
+    private: &Private,
 ) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let _ = writeln!(out, "DAIRI diagnostic bundle (user name and profile paths removed)");
+    let _ = writeln!(out, "DAIRI diagnostic bundle (user, PC and folder names removed)");
     let _ = writeln!(out, "launcher       {version}");
     let _ = writeln!(out, "{hardware}");
+    for (name, value) in pc {
+        let _ = writeln!(out, "{name:<14} {value}");
+    }
     let _ = writeln!(out, "\n[storage & streaming]");
     let _ = writeln!(out, "hags           {:?}", health.hags);
     let _ = writeln!(out, "rebar          {:?}", health.rebar);
@@ -1240,6 +1296,13 @@ pub fn diagnostic_bundle(
     for line in summaries {
         let _ = writeln!(out, "{line}");
     }
+    let _ = writeln!(out, "\n[settings.ini]");
+    if settings_ini.trim().is_empty() {
+        let _ = writeln!(out, "(none: every option at its default)");
+    } else {
+        out.push_str(settings_ini.trim_end());
+        out.push('\n');
+    }
     for (name, tail) in logs {
         let _ = writeln!(out, "\n[{name} (last lines)]");
         out.push_str(tail);
@@ -1247,7 +1310,7 @@ pub fn diagnostic_bundle(
             out.push('\n');
         }
     }
-    scrub_for_sharing(&out, username, profile)
+    scrub_private(&out, private)
 }
 
 #[cfg(test)]
@@ -1332,17 +1395,35 @@ mod tests {
         assert_eq!(session_summaries(raw, 1).len(), 1);
         assert!(session_summaries(raw, 0).is_empty());
         assert!(session_summaries("", 8).is_empty());
+        let private = Private {
+            username: Some("JaneDoe"),
+            profile: Some(r"D:\Profiles\JaneDoe"),
+            machine: Some("DESK-7"),
+            folders: vec![(r"E:\Play\SomeTitle".to_owned(), "GAME"), (r"E:\Play\SomeTitle\cache".to_owned(), "CACHE")],
+        };
+        let pc = [("cpu", "Test CPU".to_owned()), ("power plan", "Balanced (381b4222-f694-41f0-9685-ff5bb260df2e)".to_owned())];
+        let logs = [
+            logs.as_slice(),
+            &[("larp.log", r"host DESK-7 (desk-7) game E:\Play\SomeTitle\x.exe cache e:/play/sometitle/cache/y; DESK-77 stays".to_owned())],
+        ]
+        .concat();
         let bundle = diagnostic_bundle(
             "1.5.0",
             "gpu            Test GPU",
+            &pc,
             &health,
             &checks,
             &summaries,
+            "[picture]\nimage_boost = on\n",
             &logs,
-            Some("JaneDoe"),
-            Some(r"D:\Profiles\JaneDoe"),
+            &private,
         );
         assert!(!bundle.to_ascii_lowercase().contains("janedoe"), "{bundle}");
+        assert!(!bundle.to_ascii_lowercase().contains("sometitle"), "{bundle}");
+        assert!(!bundle.contains("DESK-7 ") && !bundle.contains("(desk-7)") && bundle.contains("DESK-77 stays"), "{bundle}");
+        assert!(bundle.contains("host <PC> (<PC>) game <GAME>\\x.exe cache <CACHE>/y"), "{bundle}");
+        assert!(bundle.contains("cpu            Test CPU") && bundle.contains("power plan     Balanced"));
+        assert!(bundle.contains("[settings.ini]\n[picture]\nimage_boost = on"), "{bundle}");
         assert!(!bundle.to_ascii_lowercase().contains(r"profiles\"), "{bundle}");
         assert!(bundle.contains("<REDACTED>") && bundle.contains("<PROFILE>"));
         assert!(bundle.contains("dstorage store Missing"));
