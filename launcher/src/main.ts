@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { open, save } from '@tauri-apps/plugin-dialog'
+import { ask, open, save } from '@tauri-apps/plugin-dialog'
 import {
   advancedEngineFields,
   allowsNative,
@@ -1652,6 +1652,11 @@ function renderQuickActionsBar(): string {
           <input type="checkbox" data-option="perfOverQuality"${config.launch.perfOverQuality ? ' checked' : ''}>
           <span class="switch-track"></span>
           <span>${tx('Performance over quality')}</span>
+        </label>
+        <label class="switch" title="${tx('While the game runs: the fastest power plan, no parked cores, the game above normal priority. All put back when it closes. Off by default.')}">
+          <input type="checkbox" data-option="maximumPerformance"${config.launch.maximumPerformance ? ' checked' : ''}>
+          <span class="switch-track"></span>
+          <span>${tx('Maximum performance')}</span>
         </label>
       </div>
       <div class="quick-actions-group" role="group" aria-label="${tx('Performance preset')}">
@@ -5239,6 +5244,8 @@ function wireEvents(): void {
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
+    } else if (target.dataset.option === 'maximumPerformance' && target instanceof HTMLInputElement && target.checked) {
+      void confirmMaximumPerformance(target)
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
     } else if (target.dataset.kbBool && bindingsState) {
@@ -6007,6 +6014,16 @@ async function clearStaleTempFiles(): Promise<void> {
       drawSettingsTabContent()
     }
   }
+}
+
+/** Asks once, in plain words, before "Maximum performance" changes Windows settings. */
+async function confirmMaximumPerformance(target: HTMLInputElement): Promise<void> {
+  const yes = await ask(t("Maximum performance changes these Windows settings while the game runs: the fastest power plan, and the processor at full speed with no parked cores; the game runs above normal priority. All of it is put back when the game closes. On an NVIDIA card, the game's own driver profile also prefers maximum performance; it acts only while the game runs and is put back at the first start after you turn this off. Windows may ask for administrator approval. The PC uses more power and may run warmer. Turn it on?"), { title: t('Maximum performance'), kind: 'info' }).catch(() => false)
+  if (!yes) {
+    target.checked = false
+    return
+  }
+  handleLaunchInput(target, 'maximumPerformance')
 }
 
 async function clearDstorageCache(): Promise<void> {

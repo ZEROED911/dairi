@@ -164,8 +164,14 @@ fn ps_single_quote(text: &str) -> String {
 /// A declined UAC prompt exits 1223 (ERROR_CANCELLED), not `exit $null` (0).
 #[cfg(windows)]
 pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
+    run_nvprofile_elevated_with(exe, root, "'nvprofile'")
+}
+
+/// [`run_nvprofile_elevated`] with PowerShell's `-ArgumentList` as given.
+#[cfg(windows)]
+fn run_nvprofile_elevated_with(exe: &Path, root: &Path, arguments: &str) -> bool {
     let script = format!(
-        "try {{ $p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode",
+        "try {{ $p = Start-Process -FilePath {} -ArgumentList {arguments} -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode",
         ps_single_quote(&exe.to_string_lossy()),
         ps_single_quote(&root.to_string_lossy()),
     );
@@ -177,6 +183,11 @@ pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
 
 #[cfg(not(windows))]
 pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn run_nvprofile_elevated_with(_exe: &Path, _root: &Path, _arguments: &str) -> bool {
     false
 }
 
@@ -200,6 +211,88 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
         "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world. Open PC Setup -> Remove foreign shaders to clean it.",
         audit.foreign_files.len(),
     ));
+}
+
+/// "Maximum performance" (`maxperf.rs`) before the game starts: the power
+/// plan and processor settings, then the settings only reported and the
+/// programs busy in the background, each in a line of the log.
+fn maximum_performance_on(base: &Path, output: &mut Output) {
+    crate::maxperf::apply(base, &mut crate::maxperf::System, &mut |line| output.note(line));
+    let lines = crate::maxperf::report_lines(
+        crate::pcsetup::hags_mode(),
+        crate::pcsetup::game_mode_off(),
+        crate::pcsetup::memory_integrity(),
+    );
+    for line in lines {
+        output.note(line);
+    }
+    let busy = crate::maxperf::background_programs(Duration::from_millis(750));
+    output.note(if busy.is_empty() {
+        "Report: no other program takes 2% or more of the processor.".to_owned()
+    } else {
+        format!(
+            "Report: busy in the background (share of the whole processor; nothing is closed): {}",
+            busy.iter().map(|b| format!("{} {:.1}%", b.name, b.percent)).collect::<Vec<_>>().join(", ")
+        )
+    });
+}
+
+fn is_nvidia() -> bool {
+    crate::hardware::detect().gpu.is_some_and(|gpu| gpu.to_ascii_lowercase().contains("nvidia"))
+}
+
+/// `larp nvprofile --power <power>`, as the user and, where it needs
+/// administrator rights, again elevated (one Windows prompt): whether it
+/// was set, and the value the profile had (`power_before=`).
+fn nvprofile_power(exe: &Path, root: &Path, power: &str) -> (bool, Option<u32>) {
+    let Ok(out) = command(exe).current_dir(root).args(["nvprofile", "--power", power]).output() else {
+        return (false, None);
+    };
+    let before = crate::maxperf::nvidia_before(&String::from_utf8_lossy(&out.stdout));
+    let done = match out.status.code() {
+        Some(0) => true,
+        Some(2) => run_nvprofile_elevated_with(exe, root, &format!("'nvprofile','--power','{power}'")),
+        _ => false,
+    };
+    (done, before)
+}
+
+/// The NVIDIA part of "Maximum performance": the game's own driver profile
+/// prefers maximum performance while the switch is on (the driver applies it
+/// only while the game runs), and gets back its value at the first start
+/// with the switch off.
+fn nvidia_power(config: &Config, root: &Path, base: &Path, output: &mut Output) {
+    let exe = &config.paths.larp_exe;
+    let saved = crate::maxperf::nvidia_saved(base);
+    if !exe.is_file() || !is_nvidia() {
+        return;
+    }
+    match (config.launch.maximum_performance, saved) {
+        (true, None) => {
+            output.message("Maximum performance: NVIDIA profile (may ask for administrator approval)…");
+            let (done, before) = nvprofile_power(exe, root, "max");
+            match (done, before) {
+                (true, Some(before)) => {
+                    let _ = crate::maxperf::nvidia_save(base, before);
+                    output.note(format!(
+                        "Maximum performance: the game's NVIDIA profile prefers maximum performance (power mode {before:#x} -> 0x1); put back when the switch is turned off."
+                    ));
+                }
+                _ => output.note("Maximum performance: the game's NVIDIA profile was not changed (declined or not possible)."),
+            }
+        }
+        (false, Some(before)) => {
+            output.message("Putting back the NVIDIA profile (may ask for administrator approval)…");
+            let (done, _) = nvprofile_power(exe, root, &format!("{before:#x}"));
+            if done {
+                crate::maxperf::nvidia_forget(base);
+                output.note(format!("Maximum performance undone: the game's NVIDIA power mode is back to {before:#x}."));
+            } else {
+                output.note("Maximum performance: the game's NVIDIA power mode could not be put back yet; tried again at the next start.");
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
@@ -962,7 +1055,7 @@ impl Runner {
             if !exp_overrides.is_empty() {
                 output.note(format!("Experiment overrides active: {}", exp_overrides.join(" ")));
             }
-            let result = runner.run(first, &config, &root, &mut output);
+            let result = runner.run(first, &config, &root, &base, &mut output);
             if kind == Kind::Play && config.launch.auto_minimize {
                 if let Some(window) = output.app.get_webview_window("main") {
                     let _ = window.unminimize();
@@ -1042,6 +1135,7 @@ impl Runner {
         mut first: Command,
         config: &Config,
         root: &Path,
+        base: &Path,
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
@@ -1056,6 +1150,11 @@ impl Runner {
                 }
                 warn_foreign_shaders(config, root, output);
                 ensure_nvprofile(&config.paths.larp_exe, root, output);
+                nvidia_power(config, root, base, output);
+                if config.launch.maximum_performance {
+                    output.message("Maximum performance: setting up…");
+                    maximum_performance_on(base, output);
+                }
             }
             Kind::Shaders => {
                 warn_foreign_shaders(config, root, output);
@@ -1068,7 +1167,12 @@ impl Runner {
                 first.arg("nvprofile");
             }
         };
-        let report = self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize)?;
+        let raise = kind == Kind::Play && config.launch.maximum_performance;
+        let report = self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize, raise);
+        if raise {
+            crate::maxperf::undo(base, &mut crate::maxperf::System, &mut |line| output.note(line));
+        }
+        let report = report?;
         if kind == Kind::Profile
             && report.exit.code() == Some(2)
             && !self.active.lock().unwrap().cancelled
@@ -1077,7 +1181,7 @@ impl Runner {
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
                 let mut recheck = prepare_command(config, root, kind)?;
                 recheck.arg("nvprofile");
-                return self.execute(recheck, output, false);
+                return self.execute(recheck, output, false, false);
             }
         }
         if kind == Kind::Shaders
@@ -1094,14 +1198,14 @@ impl Runner {
                 .arg("translate")
                 .arg(&config.paths.game_dir)
                 .arg("--pipelines");
-            let mut report = self.execute(fallback, output, false)?;
+            let mut report = self.execute(fallback, output, false, false)?;
             report.compatibility_mode = true;
             return Ok(report);
         }
         Ok(report)
     }
 
-    fn execute(&self, mut command: Command, output: &mut Output, minimize_window: bool) -> Result<RunReport> {
+    fn execute(&self, mut command: Command, output: &mut Output, minimize_window: bool, raise: bool) -> Result<RunReport> {
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
         let started = SystemTime::now()
@@ -1109,6 +1213,14 @@ impl Runner {
             .unwrap_or_default()
             .as_secs();
         let mut child = command.spawn().context("Starting dairi.exe")?;
+        if raise {
+            let raised = crate::maxperf::raise_priority(&child);
+            output.note(if raised {
+                "Maximum performance: the game runs at above-normal priority (ends with the game)."
+            } else {
+                "Maximum performance: the game's priority could not be raised."
+            });
+        }
         let pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();

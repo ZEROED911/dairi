@@ -706,6 +706,21 @@ fn power_check(scheme: Option<&str>) -> Option<Check> {
 
 const GAME_BAR_KEY: &str = r"HKCU\Software\Microsoft\GameBar";
 
+/// Game Mode turned off (`AutoGameModeEnabled` 0).
+pub(crate) fn game_mode_off() -> bool {
+    !matches!(check_game_mode().status, Status::Ok)
+}
+
+/// Memory Integrity (hypervisor-enforced code integrity): on, off, or not
+/// known.
+pub(crate) fn memory_integrity() -> Option<bool> {
+    let value = reg_value(
+        r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+        "Enabled",
+    )?;
+    u32::from_str_radix(value.trim().trim_start_matches("0x"), 16).ok().map(|v| v != 0)
+}
+
 fn check_game_mode() -> Check {
     game_mode_check(reg_value(GAME_BAR_KEY, "AutoGameModeEnabled").as_deref())
 }

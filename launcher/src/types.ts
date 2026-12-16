@@ -70,6 +70,7 @@ export interface LaunchOptions {
   customUpscalerScale: number | null
   customEnv: string
   perfOverQuality: boolean
+  maximumPerformance: boolean
 }
 
 export type BackdropMode = 'classic' | 'carbon' | 'custom'

@@ -3,6 +3,7 @@
 mod bindings;
 mod config;
 mod hardware;
+mod maxperf;
 mod pcsetup;
 mod power;
 mod process;
@@ -761,6 +762,21 @@ fn main() {
             } else {
                 app.path().app_config_dir()?
             };
+            // "Maximum performance" left on by a launcher or PC that stopped
+            // while the game ran is put back now (maxperf.rs).
+            if base.join(maxperf::UNDO_FILE).is_file() {
+                let mut lines = Vec::new();
+                maxperf::undo_left_over(&base, &mut maxperf::System, &mut |line| lines.push(line));
+                let _ = fs::create_dir_all(base.join("logs"));
+                if let Ok(mut log) =
+                    fs::OpenOptions::new().create(true).append(true).open(base.join("logs").join("launcher.log"))
+                {
+                    use std::io::Write as _;
+                    for line in lines {
+                        let _ = writeln!(log, "[launcher] {line}");
+                    }
+                }
+            }
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {
