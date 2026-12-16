@@ -1,6 +1,15 @@
-//! The decoded-result store: the bytes a BCPack request with a file source
-//! decoded to, kept across runs so that the same request again is a read
-//! of the store and a copy, with no inflate and no BCPack decode.
+//! The decoded-result store: the bytes a BCPack or zlib request with a file
+//! source decoded to, kept across runs so that the same request again is a
+//! read of the store and a copy, with no inflate and no BCPack decode.
+//!
+//! zlib alone is stored from 2.6.0 on (`DAIRI_ZLIB_STORE=0` turns that
+//! off): the 2.5.1 log's workers spent 429 s inflating zlib in an 18 minute
+//! session and 1 s decoding BCPack, and the RAM working set
+//! ([`super::inflate_cache`]) keeps only the last GB. A zlib request is
+//! stored from [`ZLIB_SMALLEST`] up: below that a read of the store saves
+//! little over the inflate. Every five seconds a line says the hits, the
+//! misses and the worker time they saved (each kind's hits times what its
+//! misses cost a byte in the same window, less what reading the hits took).
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -25,7 +34,8 @@
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
-//! (256 by default).
+//! (20 by default from 2.6.0; 256 before, when only BCPack was kept; the
+//! launcher sets it and can clear the store).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -59,7 +69,21 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
-const DEFAULT_CAP_GB: u64 = 256;
+const DEFAULT_CAP_GB: u64 = 20;
+/// The smallest zlib-only result the store keeps or serves.
+const ZLIB_SMALLEST: u32 = 16 << 10;
+
+/// Whether zlib-only requests are stored and served: on unless
+/// `DAIRI_ZLIB_STORE=0`.
+fn zlib_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("DAIRI_ZLIB_STORE").is_ok_and(|v| {
+            let v = v.trim().trim_matches('"');
+            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+        })
+    })
+}
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
@@ -113,6 +137,22 @@ static CHECKED: AtomicU64 = AtomicU64::new(0);
 static DIFFERENT: AtomicU64 = AtomicU64::new(0);
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
 static DATA_END: AtomicU64 = AtomicU64::new(0);
+
+/// The five-second line's counts, by kind (0 zlib alone, 1 with BCPack):
+/// hits, their bytes, the ns reading them took; misses, the bytes their
+/// decodes made and the ns that took. Taken by [`line`].
+const HITS_AT: usize = 0;
+const HIT_BYTES_AT: usize = 1;
+const HIT_NS_AT: usize = 2;
+const MISSES_AT: usize = 3;
+const MADE_BYTES_AT: usize = 4;
+const MADE_NS_AT: usize = 5;
+static LINE: [[AtomicU64; 6]; 2] = [const { [const { AtomicU64::new(0) }; 6] }; 2];
+/// What a miss costs a byte over the session, by kind (bytes, ns): the
+/// rate a window with no misses of its own is reckoned at.
+static MADE_SESSION: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+/// Bytes the writer stored since the last line.
+static LINE_STORED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct KeyHasher(u64);
@@ -443,6 +483,7 @@ fn append_entry(
     };
     STORED.fetch_add(1, Relaxed);
     STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+    LINE_STORED.fetch_add(u64::from(loc.len), Relaxed);
     ENTRIES.store(entries as u64, Relaxed);
     DATA_END.store(files.data_end, Relaxed);
     Ok(WriteOutcome::Stored)
@@ -558,11 +599,11 @@ pub(crate) struct Wanted<'a> {
 }
 
 /// The store's interest in a request: a BCPack request (with or without
-/// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
+/// zlib), or a zlib one of [`ZLIB_SMALLEST`] or more while
+/// [`zlib_wanted`], from a file the store can tell apart, while the store
+/// is open.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    if !kept_kind(request.options, request.destination_size, zlib_wanted()) {
         return None;
     }
     match STATE.load(Acquire) {
@@ -581,6 +622,74 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
         key: Key::of(file, request),
         file,
     })
+}
+
+/// Whether a request of `options` and `destination_size` is of a kind the
+/// store keeps.
+fn kept_kind(options: u64, destination_size: u32, zlib: bool) -> bool {
+    if options & BCPACK != 0 {
+        return true;
+    }
+    zlib && options & ZLIB != 0 && destination_size >= ZLIB_SMALLEST
+}
+
+/// The line's kind of a key: 0 zlib alone, 1 with BCPack.
+fn kind_of(key: &Key) -> usize {
+    let decoding = u32::from_le_bytes(key.0[44..48].try_into().unwrap_or_default());
+    usize::from(u64::from(decoding) & BCPACK != 0)
+}
+
+/// The worker time a window's hits saved, in ns: their bytes at what a
+/// byte of a miss cost (`made`: bytes, ns; the session's when the window
+/// had none), less what reading them took.
+fn saved_ns(hit_bytes: u64, hit_ns: u64, made: (u64, u64), session: (u64, u64)) -> u64 {
+    let (bytes, ns) = if made.0 > 0 { made } else { session };
+    if bytes == 0 {
+        return 0;
+    }
+    let would = (u128::from(hit_bytes) * u128::from(ns) / u128::from(bytes)) as u64;
+    would.saturating_sub(hit_ns)
+}
+
+/// The store's five-second line, in every build (`larp_gpu::on_every_report`);
+/// none while nothing was looked up. Cost: a few atomic swaps.
+pub(crate) fn line() {
+    let take = |kind: usize, at: usize| LINE[kind][at].swap(0, Relaxed);
+    let mut hits = [0u64; 2];
+    let (mut misses, mut served, mut saved) = (0u64, 0u64, 0u64);
+    for kind in 0..2 {
+        hits[kind] = take(kind, HITS_AT);
+        let hit_bytes = take(kind, HIT_BYTES_AT);
+        let hit_ns = take(kind, HIT_NS_AT);
+        misses += take(kind, MISSES_AT);
+        let made = (take(kind, MADE_BYTES_AT), take(kind, MADE_NS_AT));
+        let session = (MADE_SESSION[kind][0].load(Relaxed), MADE_SESSION[kind][1].load(Relaxed));
+        served += hit_bytes;
+        saved += saved_ns(hit_bytes, hit_ns, made, session);
+    }
+    let stored = LINE_STORED.swap(0, Relaxed);
+    let looked = hits[0] + hits[1] + misses;
+    if looked == 0 && stored == 0 {
+        return;
+    }
+    larp_gpu::note_dstorage_store(hits[0] + hits[1], saved);
+    tracing::info!(
+        hits = hits[0] + hits[1],
+        zlib_hits = hits[0],
+        bcpack_hits = hits[1],
+        misses,
+        hit_pct = format_args!("{:.0}", (hits[0] + hits[1]) as f64 * 100.0 / looked.max(1) as f64),
+        served_mb = served >> 20,
+        worker_ms_saved = saved / 1_000_000,
+        stored_mb = stored >> 20,
+        entries = ENTRIES.load(Relaxed),
+        store_gb = format_args!("{:.1}", DATA_END.load(Relaxed) as f64 / f64::from(1u32 << 30)),
+        full = FULL.load(Relaxed),
+        zlib = zlib_wanted(),
+        "dstorage store: the last 5 s (results read from the disk store instead of decoded; worker_ms_saved \
+         is the hits' bytes at what a byte of a miss cost less reading and copying the hits; \
+         DAIRI_ZLIB_STORE=0 keeps zlib out)"
+    );
 }
 
 /// Per-thread reader handle and reusable scratch buffer for cache hits.
@@ -673,7 +782,37 @@ impl Wanted<'_> {
             return None;
         }
         let store = STORE.get()?;
-        self.get_from(store)
+        let started = std::time::Instant::now();
+        let stored = self.get_from(store);
+        let kind = kind_of(&self.key);
+        match &stored {
+            Some(stored) => {
+                LINE[kind][HITS_AT].fetch_add(1, Relaxed);
+                LINE[kind][HIT_BYTES_AT].fetch_add(stored.bytes().len() as u64, Relaxed);
+                LINE[kind][HIT_NS_AT].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            }
+            None => {
+                LINE[kind][MISSES_AT].fetch_add(1, Relaxed);
+            }
+        }
+        stored
+    }
+
+    /// A hit's bytes took `took` to copy to the title: part of what the
+    /// hit cost, beside reading it.
+    pub(crate) fn copied(&self, took: std::time::Duration) {
+        LINE[kind_of(&self.key)][HIT_NS_AT].fetch_add(took.as_nanos() as u64, Relaxed);
+    }
+
+    /// A miss decoded `bytes` in `took` (reading the source included): what
+    /// the line reckons a hit of this kind saves.
+    pub(crate) fn made(&self, bytes: usize, took: std::time::Duration) {
+        let kind = kind_of(&self.key);
+        let ns = took.as_nanos() as u64;
+        LINE[kind][MADE_BYTES_AT].fetch_add(bytes as u64, Relaxed);
+        LINE[kind][MADE_NS_AT].fetch_add(ns, Relaxed);
+        MADE_SESSION[kind][0].fetch_add(bytes as u64, Relaxed);
+        MADE_SESSION[kind][1].fetch_add(ns, Relaxed);
     }
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
@@ -758,7 +897,7 @@ impl Wanted<'_> {
 
     /// Hands a request's decoded bytes (its decode and destination done) to
     /// the writer.
-    pub(crate) fn put(self, bytes: Kept) {
+    pub(crate) fn put(&self, bytes: Kept) {
         let Some(store) = STORE.get() else { return };
         let entry = Entry {
             key: self.key,
@@ -814,7 +953,7 @@ pub(crate) fn report() {
     };
     let mb = |b: u64| b as f64 / 1e6;
     tracing::debug!(
-        "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
+        "dstorage store ({state}): requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
@@ -906,6 +1045,86 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(payload),
         }
+    }
+
+    #[test]
+    fn zlib_alone_is_kept_from_its_smallest_size_and_only_while_wanted() {
+        assert!(kept_kind(BCPACK, 1, false));
+        assert!(kept_kind(BCPACK | ZLIB, 1, false));
+        assert!(kept_kind(ZLIB, ZLIB_SMALLEST, true));
+        assert!(!kept_kind(ZLIB, ZLIB_SMALLEST - 1, true));
+        assert!(!kept_kind(ZLIB, 1 << 20, false));
+        assert!(!kept_kind(0, 1 << 20, true));
+    }
+
+    #[test]
+    fn a_zlib_key_is_its_own_kind_and_differs_from_the_bcpack_one() {
+        let file = fake_file("G:\\data\\streamed.bin");
+        let mut req = Request {
+            options: ZLIB,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 1 << 16,
+            source: std::ptr::null(),
+            offset: 4096,
+            source_size: 1 << 14,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let zlib = Key::of(&file, &req);
+        assert_eq!(kind_of(&zlib), 0);
+        req.options = ZLIB | BCPACK;
+        let both = Key::of(&file, &req);
+        assert_eq!(kind_of(&both), 1);
+        assert!(zlib != both);
+    }
+
+    #[test]
+    fn saved_time_is_the_hits_bytes_at_a_misses_rate_less_their_reading() {
+        // Misses: 4 MB in 4 ms, 1 ns a byte; hits: 2 MB read in 0.5 ms.
+        assert_eq!(saved_ns(2_000_000, 500_000, (4_000_000, 4_000_000), (0, 0)), 1_500_000);
+        // No miss in the window: the session's rate.
+        assert_eq!(saved_ns(2_000_000, 500_000, (0, 0), (1_000_000, 2_000_000)), 3_500_000);
+        // Reading cost more than the decode would have: nothing saved.
+        assert_eq!(saved_ns(1_000, 9_000, (1_000, 1_000), (0, 0)), 0);
+        // Nothing to reckon at.
+        assert_eq!(saved_ns(1_000, 0, (0, 0), (0, 0)), 0);
+    }
+
+    #[test]
+    fn a_zlib_result_comes_back_bit_exact_from_the_store() {
+        let dir = TempDir::new("zlib");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).expect("load new store");
+        let file = fake_file("G:\\data\\zlib.bin");
+        let plain: Vec<u8> = (0..(96u32 << 10)).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let mut room = vec![0u8; zlib_rs::compress_bound(plain.len())];
+        let (packed, code) = zlib_rs::compress_slice(&mut room, &plain, zlib_rs::DeflateConfig::default());
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        let packed = packed.to_vec();
+        let mut inflated = vec![0u8; plain.len()];
+        let n = super::super::inflate(&packed, &mut inflated).expect("inflate");
+        assert_eq!(&inflated[..n], plain.as_slice());
+        let req = Request {
+            options: ZLIB,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: plain.len() as u32,
+            source: std::ptr::null(),
+            offset: 0x40_0000,
+            source_size: packed.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let key = Key::of(&file, &req);
+        PENDING.fetch_add(n as u64, Relaxed);
+        let entry = Entry { key, path: file.path.clone(), bytes: Kept(inflated[..n].to_vec()) };
+        let mut buf = Vec::new();
+        assert!(matches!(append_entry(&store, &mut files, &entry, &mut buf), Ok(WriteOutcome::Stored)));
+        let wanted = Wanted { key, file: &file };
+        assert_eq!(wanted.get_from(&store).expect("hit").bytes(), plain.as_slice());
     }
 
     #[test]

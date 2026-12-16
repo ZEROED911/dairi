@@ -1,6 +1,7 @@
 //! Short-lived working set for ordinary zlib requests. Changing the camera can
 //! repeatedly request the same compressed blocks, even when the file data is
-//! already in the OS cache. BCPack uses the separate persistent store.
+//! already in the OS cache. A miss is looked up in the persistent store
+//! ([`super::store`]) before it is inflated, and an inflate is handed to it.
 use super::{HRESULT, MEMORY_SOURCE, Request, ZLIB};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -216,11 +217,20 @@ fn count(hit: bool, size: usize, memory: bool) {
 /// File reads are stable for the life of the open, read-only, FILE_SHARE_READ
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
-pub(super) fn serve(request: &Request) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
-    serve_with_limit(request, budget_now(budget(), PRESSED.load(Relaxed)))
+///
+/// `store`: the persistent store's interest in the request, if it has one.
+pub(super) fn serve(
+    request: &Request,
+    store: Option<&super::store::Wanted<'_>>,
+) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
+    serve_with_limit(request, budget_now(budget(), PRESSED.load(Relaxed)), store)
 }
 
-fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
+fn serve_with_limit(
+    request: &Request,
+    limit: usize,
+    store: Option<&super::store::Wanted<'_>>,
+) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
     if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
         return None;
     }
@@ -258,11 +268,35 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
+        if let Some(stored) = store.and_then(super::store::Wanted::get) {
+            let copying = std::time::Instant::now();
+            let decoded = Arc::new(stored.bytes().to_vec());
+            if let Some(wanted) = store {
+                wanted.copied(copying.elapsed());
+                if super::store::check() {
+                    let mut again = vec![0; size as usize];
+                    let n = super::with_unpacked_source(request, 0, |compressed| super::inflate(compressed, &mut again)).ok();
+                    wanted.checked(request, &decoded, n.map(|n| &again[..n]));
+                }
+            }
+            bucket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, decoded.clone(), limit);
+            return Ok(decoded);
+        }
+        let decoding = std::time::Instant::now();
         let mut data = vec![0; size as usize];
         let n = super::with_unpacked_source(request, 0, |compressed| {
             super::inflate(compressed, &mut data).map_err(|hr| super::fail(request, hr, "zlib"))
         })?;
         data.truncate(n);
+        if let Some(wanted) = store {
+            wanted.made(n, decoding.elapsed());
+            if let Some(kept) = wanted.keep(&data) {
+                wanted.put(kept);
+            }
+        }
 
         let decoded = Arc::new(data);
         bucket
@@ -358,9 +392,9 @@ mod tests {
             tag: 0,
             name: std::ptr::null(),
         };
-        assert!(serve_with_limit(&req, 0).is_none());
-        let first = serve_with_limit(&req, MIB).unwrap().unwrap();
-        let again = serve_with_limit(&req, MIB).unwrap().unwrap();
+        assert!(serve_with_limit(&req, 0, None).is_none());
+        let first = serve_with_limit(&req, MIB, None).unwrap().unwrap();
+        let again = serve_with_limit(&req, MIB, None).unwrap().unwrap();
         assert!(Arc::ptr_eq(&first, &again));
         assert_eq!(first.as_slice(), &[0x41; 4096]);
         src.copy_from_slice(&[
@@ -368,10 +402,10 @@ mod tests {
             160, 115, 3, 15, 60, 32, 61,
         ]);
         req.source = src.as_ptr().cast();
-        let changed = serve_with_limit(&req, MIB).unwrap().unwrap();
+        let changed = serve_with_limit(&req, MIB, None).unwrap().unwrap();
         assert_eq!(changed.as_slice(), &[0x42; 4096]);
         req.options |= super::super::BCPACK;
-        assert!(serve_with_limit(&req, MIB).is_none());
+        assert!(serve_with_limit(&req, MIB, None).is_none());
     }
 
     #[test]

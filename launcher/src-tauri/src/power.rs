@@ -1148,6 +1148,22 @@ pub fn clear_stale_temp_files(cache_dir: &Path, data_dir: &Path, base: &Path) ->
     inspect_storage(cache_dir, data_dir, base)
 }
 
+/// Empties the DirectStorage store (`<cache>\\dstorage\\data.bin` and
+/// `index.bin`, the decoded results kept across runs): the next run starts
+/// a new one. Nothing else in the cache is touched.
+pub fn clear_dstorage_store(cache_dir: &Path, data_dir: &Path, base: &Path) -> Result<StorageInfo> {
+    let dir = cache_dir.join("dstorage");
+    for name in ["data.bin", "index.bin"] {
+        let path = dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("Cannot remove {}", path.display())),
+        }
+    }
+    Ok(inspect_storage(cache_dir, data_dir, base))
+}
+
 /// On, off, or not known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1760,6 +1776,19 @@ mod tests {
         assert_eq!(after.dstorage_cache_bytes, 2048);
         assert!(pso.is_file() && ds.is_file());
         assert!(!stale1.exists() && !stale2.exists());
+
+        // The store's two files go; the rest of the cache stays.
+        let store_data = cache.join("dstorage").join("data.bin");
+        let store_index = cache.join("dstorage").join("index.bin");
+        fs::write(&store_data, vec![5u8; 1024]).unwrap();
+        fs::write(&store_index, vec![6u8; 64]).unwrap();
+        let cleared = clear_dstorage_store(&cache, &data, &base).unwrap();
+        assert!(!store_data.exists() && !store_index.exists());
+        assert!(pso.is_file() && ds.is_file());
+        assert_eq!(cleared.dstorage_cache_bytes, 2048);
+        assert_eq!(cleared.shader_cache_bytes, 4096);
+        // Clearing an empty store is not an error.
+        assert!(clear_dstorage_store(&cache, &data, &base).is_ok());
     }
 
     #[test]

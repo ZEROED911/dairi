@@ -727,6 +727,17 @@ fn clear_stale_temp(state: State<'_, Launcher>, config: Config) -> Reply<power::
     })())
 }
 
+#[tauri::command]
+fn clear_dstorage_cache(state: State<'_, Launcher>, config: Config) -> Reply<power::StorageInfo> {
+    reply((|| {
+        ensure!(
+            !state.runner.busy(),
+            "Stop DAIRI before clearing the DirectStorage cache."
+        );
+        power::clear_dstorage_store(&config.paths.cache_dir, &config.paths.data_dir, &state.base)
+    })())
+}
+
 /// The build's identity (`build.rs`), kept in the executable as
 /// `DAIRI-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
 #[used]
@@ -803,6 +814,7 @@ fn main() {
             restore_last_good_config,
             storage_info,
             clear_stale_temp,
+            clear_dstorage_cache,
             open_link,
             pc_checks,
             pc_fix,

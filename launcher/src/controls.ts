@@ -326,7 +326,7 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Disk space for recently loaded game data.',
     control: 'integer',
     min: 0,
-    placeholder: '256',
+    placeholder: '20',
     unit: 'GB',
   },
   {

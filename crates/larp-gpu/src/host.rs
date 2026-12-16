@@ -1896,6 +1896,8 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("dstorage_queue_most_ms", DSTORAGE_READS[3].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("dstorage_inflate_cpu_ms", DSTORAGE_DECODE_NS[0].load(Ordering::Relaxed) / 1_000_000),
         ("dstorage_bcpack_cpu_ms", DSTORAGE_DECODE_NS[1].load(Ordering::Relaxed) / 1_000_000),
+        ("dstorage_store_hits", DSTORAGE_STORE[0].load(Ordering::Relaxed)),
+        ("dstorage_store_saved_ms", DSTORAGE_STORE[1].load(Ordering::Relaxed) / 1_000_000),
         ("gpu_detiles", crate::detile_gpu::totals()[0]),
         ("cpu_detiles", crate::detile_gpu::totals()[1]),
         ("detile_no_scratch", crate::detile_gpu::totals()[2]),
@@ -2042,6 +2044,17 @@ static DSTORAGE_DECODE_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub fn note_dstorage_decode(bcpack: bool, spent: std::time::Duration) {
     let ns = u64::try_from(spent.as_nanos()).unwrap_or(u64::MAX);
     DSTORAGE_DECODE_NS[usize::from(bcpack)].fetch_add(ns, Ordering::Relaxed);
+}
+
+/// Reads the DirectStorage store served instead of decoding and the worker
+/// time they saved, in ns (the summary's `dstorage_store_hits` and
+/// `dstorage_store_saved_ms`).
+static DSTORAGE_STORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The store's five-second line: `hits` served, `saved_ns` saved.
+pub fn note_dstorage_store(hits: u64, saved_ns: u64) {
+    DSTORAGE_STORE[0].fetch_add(hits, Ordering::Relaxed);
+    DSTORAGE_STORE[1].fetch_add(saved_ns, Ordering::Relaxed);
 }
 
 /// Counts a read by kind: all, urgent, blocked on, blocked on and late.
@@ -18816,6 +18829,8 @@ mod mips_retire_batch_tests {
                 "dstorage_queue_most_ms",
                 "dstorage_inflate_cpu_ms",
                 "dstorage_bcpack_cpu_ms",
+                "dstorage_store_hits",
+                "dstorage_store_saved_ms",
                 "gpu_detiles",
                 "cpu_detiles",
                 "detile_no_scratch",

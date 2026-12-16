@@ -2627,6 +2627,7 @@ function renderStorageInspectorSection(): string {
         <div class="quick-actions-group">
           <button type="button" class="btn sm ghost" data-action="refresh-storage"${storageBusy ? ' disabled' : ''}>${icons.refresh}<span>${tx('Refresh')}</span></button>
           <button type="button" class="btn sm" data-action="clear-stale-temp"${staleDisabled ? ' disabled' : ''}>${icons.close}<span>${tx('Clear Stale Temp')}</span></button>
+          <button type="button" class="btn sm" data-action="clear-dstorage-cache"${busy || !info || info.dstorageCacheBytes === 0 ? ' disabled' : ''} title="${tx('Removes the game data kept ready to use. The next run unpacks it again and refills the cache.')}">${icons.close}<span>${tx('Clear DirectStorage Cache')}</span></button>
         </div>
       </div>
       <div class="storage-grid">
@@ -4941,6 +4942,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'clear-stale-temp':
       await clearStaleTempFiles()
       break
+    case 'clear-dstorage-cache':
+      await clearDstorageCache()
+      break
     case 'check-streaming-health':
       await checkStreamingHealth()
       break
@@ -5995,6 +5999,24 @@ async function clearStaleTempFiles(): Promise<void> {
     storageInfo = await invoke<StorageInfo>('clear_stale_temp', { config })
     const freed = Math.max(0, prevBytes - storageInfo.staleTempBytes)
     setNotice(t('Cleared stale temporary files ({0} freed).', formatBytes(freed)))
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    storageBusy = false
+    if (tab === 'Settings' && settingsTab === 'game') {
+      drawSettingsTabContent()
+    }
+  }
+}
+
+async function clearDstorageCache(): Promise<void> {
+  if (storageBusy || isBusyProcess()) return
+  storageBusy = true
+  try {
+    const prevBytes = storageInfo?.dstorageCacheBytes ?? 0
+    storageInfo = await invoke<StorageInfo>('clear_dstorage_cache', { config })
+    const freed = Math.max(0, prevBytes - storageInfo.dstorageCacheBytes)
+    setNotice(t('Cleared the DirectStorage cache ({0} freed).', formatBytes(freed)))
   } catch (error) {
     setNotice(error, true)
   } finally {

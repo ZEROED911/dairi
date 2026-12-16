@@ -775,6 +775,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             tracing::info!(workers = started, kept_for_blocked_reads = reserved, decode_slots = slots, "dstorage: workers");
         }
         larp_gpu::on_every_report(waits::report);
+        larp_gpu::on_every_report(store::line);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -804,8 +805,8 @@ impl Scheduler {
     }
 }
 
-/// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
-/// across runs ([`store`]).
+/// Keeps BCPack and zlib requests' decoded bytes in `dir` (a folder of the
+/// cache) across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
 }
@@ -1983,7 +1984,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
-    if let Some(result) = inflate_cache::serve(request) {
+    // The store: a request of a kind it keeps, from a file it holds, is
+    // written from there through the same destination path as a decode;
+    // zlib alone through the RAM working set first.
+    let wanted = store::wanted(request, file_id(request));
+    if let Some(result) = inflate_cache::serve(request, wanted.as_ref()) {
         let data = result?;
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -1994,9 +1999,6 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         return Ok(Served::Decoded);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    // The store: a BCPack request from a file it holds is written from
-    // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
@@ -2006,19 +2008,24 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
         let n = bytes.len().min(size);
+        let copying = std::time::Instant::now();
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 out[..n].copy_from_slice(&bytes[..n]);
                 Ok(n)
             })
         })?;
+        wanted.copied(copying.elapsed());
         return Ok(Served::Stored);
     }
     let mut kept = None;
+    let mut made = 0;
+    let decoding = std::time::Instant::now();
     with_unpacked_source(request, bc, |source| {
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 let n = unpack(request, bc, tables, source, out)?;
+                made = n;
                 if let Some(wanted) = &wanted {
                     kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
                 }
@@ -2026,8 +2033,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             })
         })
     })?;
-    if let (Some(wanted), Some(kept)) = (wanted, kept) {
-        wanted.put(kept);
+    if let Some(wanted) = &wanted {
+        wanted.made(made, decoding.elapsed());
+        if let Some(kept) = kept {
+            wanted.put(kept);
+        }
     }
     tracing::trace!(
         options = format_args!("{options:#x}"),
