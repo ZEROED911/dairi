@@ -1,7 +1,11 @@
 //! Where the card's time goes: as zones in the profiler (builds that are
 //! its client, `larp_tracy::ON`), and in any build with
 //! `LARP_CARD_TIMES` set as sums by what ran, printed with the frame
-//! line ([`report`]). Nothing otherwise.
+//! line ([`report`]). In every other build, unless `DAIRI_CARD_MS=0`,
+//! each list takes only its first timestamp and its close's, and their
+//! sum per host queue is the card's busy time a frame ([`busy`], the
+//! frame line's "card busy" and the summary's `card_frame_us_*`): the
+//! card's own clock, not how long the processor waited for it.
 //!
 //! A host list recorded while a profiler is connected, or with the sums
 //! on, takes a timestamp
@@ -119,10 +123,88 @@ fn times_init(on: &OnceLock<bool>) -> bool {
     *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// Whether lists take their first and last timestamps for the card's busy
+/// time a frame ([`busy_take`]): on unless `DAIRI_CARD_MS=0`.
+#[inline(always)]
+pub(crate) fn busy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    busy_init(&ON)
+}
+
+#[cold]
+#[inline(never)]
+fn busy_init(on: &OnceLock<bool>) -> bool {
+    *on.get_or_init(|| crate::enabled_by_default("DAIRI_CARD_MS"))
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || busy()
+}
+
+/// The timestamps a list's heap holds: with the sums or a profiler, one
+/// for each mark it may take, the close's and a measured read-back's; for
+/// the busy time alone, the start's, the close's and one spare.
+fn heap_size(full: bool) -> u32 {
+    if full { limit() as u32 + 2 } else { 3 }
+}
+
+/// The card's busy time per host queue since the last [`busy_take`]: the
+/// landed lists' ticks from their first timestamp to their last, and how
+/// many lists.
+static BUSY: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+/// Frames presented since the last [`busy_take`].
+static BUSY_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// The session's card busy time a frame on the graphics queue, by report:
+/// the sum of the reports' microseconds, how many reports, the most.
+static BUSY_SESSION: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Adds a landed list's span, `first` to `last` in its queue's ticks.
+fn busy_add(queue: usize, first: u64, last: u64) {
+    BUSY[queue][0].fetch_add(last.saturating_sub(first), Ordering::Relaxed);
+    BUSY[queue][1].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Of `ticks` over `frames` on a clock of `hz`, milliseconds a frame.
+fn busy_ms(ticks: u64, hz: u64, frames: u64) -> f64 {
+    if hz == 0 || frames == 0 {
+        return 0.0;
+    }
+    ticks as f64 * 1e3 / hz as f64 / frames as f64
+}
+
+/// The card's busy time since the last call, per host queue: ms a frame
+/// and lists a frame (`None` with it off or no frame presented). The
+/// graphics queue's goes to the summary.
+pub(crate) fn busy_take() -> Option<[(f64, f64); 2]> {
+    let frames = BUSY_FRAMES.swap(0, Ordering::Relaxed);
+    let taken = [0, 1].map(|q| [0, 1].map(|i| BUSY[q][i].swap(0, Ordering::Relaxed)));
+    if !busy() || frames == 0 {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let out = [0, 1].map(|q| {
+        let hz = host.queue_clock(q).map_or(0, |(_, hz)| hz);
+        (busy_ms(taken[q][0], hz, frames), taken[q][1] as f64 / frames as f64)
+    });
+    let us = (out[0].0 * 1e3) as u64;
+    BUSY_SESSION[0].fetch_add(us, Ordering::Relaxed);
+    BUSY_SESSION[1].fetch_add(1, Ordering::Relaxed);
+    BUSY_SESSION[2].fetch_max(us, Ordering::Relaxed);
+    Some(out)
+}
+
+/// The summary's `card_frame_us_avg` and `card_frame_us_most`: the card's
+/// busy time a frame on the graphics queue, over the session's reports.
+pub(crate) fn busy_summary() -> [u64; 2] {
+    let [sum, n, most] = [0, 1, 2].map(|i| BUSY_SESSION[i].load(Ordering::Relaxed));
+    [sum / n.max(1), most]
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -150,6 +232,9 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
+    if busy() {
+        BUSY_FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -199,6 +284,9 @@ struct Marks {
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// This recording takes its start's timestamp and its close's only:
+    /// for the busy time, with neither the sums nor a profiler.
+    busy_only: bool,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -209,6 +297,9 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// A recording for the busy time alone has its one mark: no more are
+    /// looked at until the reset.
+    one: std::sync::atomic::AtomicBool,
     marks: Mutex<Marks>,
 }
 
@@ -223,9 +314,10 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.one.store(false, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        (m.on, m.closed, m.probed, m.busy_only) = (false, 0, false, false);
     }
 }
 
@@ -270,7 +362,7 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    if !on() || list.zones.one.load(Ordering::Relaxed) {
         return;
     }
     let scope = SCOPE.get();
@@ -297,13 +389,19 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
-        if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
+        let full = times() || larp_tracy::connected();
+        (m.on, m.busy_only) = (full || busy(), !full);
+        let want = heap_size(full);
+        if m.on && m.stamps.as_ref().is_none_or(|s| s.count < want) {
+            m.stamps = stamps(want);
             m.on = m.stamps.is_some();
         }
     }
     if !m.on {
+        return;
+    }
+    if m.busy_only && !m.marks.is_empty() {
+        zones.one.store(true, Ordering::Relaxed);
         return;
     }
     if m.marks.len() == limit() {
@@ -405,7 +503,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(times() || larp_tracy::connected() || busy()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -671,6 +769,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if busy() {
+        busy_add(queue, t[0], t[m.closed - 1]);
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -1016,5 +1117,33 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    #[test]
+    fn the_busy_time_is_the_lists_spans_on_the_cards_clock_over_the_frames() {
+        // 10 MHz: 1 ms is 10 000 ticks.
+        assert_eq!(busy_ms(0, 10_000_000, 4), 0.0);
+        assert_eq!(busy_ms(80_000, 10_000_000, 4), 2.0);
+        assert_eq!(busy_ms(80_000, 0, 4), 0.0, "no clock, no time");
+        assert_eq!(busy_ms(80_000, 10_000_000, 0), 0.0, "no frame, no time");
+        for i in 0..2 {
+            BUSY[1][i].store(0, Ordering::Relaxed);
+        }
+        busy_add(1, 100, 350);
+        busy_add(1, 400, 400);
+        busy_add(1, 900, 800);
+        assert_eq!(BUSY[1][0].load(Ordering::Relaxed), 250, "a span never counts backwards");
+        assert_eq!(BUSY[1][1].load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_list_for_the_busy_time_alone_holds_three_timestamps() {
+        assert_eq!(heap_size(false), 3);
+        assert!(heap_size(true) >= 257);
     }
 }

@@ -1954,6 +1954,8 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("governor_yield_most_us", crate::governor::summary()[1]),
         ("governor_background_cpu_ms", crate::governor::summary()[2]),
         ("governor_frame_cpu_ms", crate::governor::summary()[3]),
+        ("card_frame_us_avg", crate::cardzones::busy_summary()[0]),
+        ("card_frame_us_most", crate::cardzones::busy_summary()[1]),
     ]
 }
 
@@ -15655,10 +15657,22 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            // The card's own clock over the last 5 s (`crate::cardzones::busy`):
+            // what "waiting for the card" is not, as late sends never wait.
+            let card = crate::cardzones::busy_take().map_or_else(
+                || "off".to_owned(),
+                |[g, c]| {
+                    format!(
+                        "graphics {:.2} ms in {:.1} lists, compute {:.2} ms in {:.1} lists, a frame over 5 s",
+                        g.0, g.1, c.0, c.1
+                    )
+                },
+            );
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
-                 on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 waiting for the card; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per \
+                 frame: {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; card \
+                 busy (its clock): {card}",
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
@@ -18828,7 +18842,9 @@ mod mips_retire_batch_tests {
                 "governor_yields",
                 "governor_yield_most_us",
                 "governor_background_cpu_ms",
-                "governor_frame_cpu_ms"
+                "governor_frame_cpu_ms",
+                "card_frame_us_avg",
+                "card_frame_us_most"
             ]
         );
         let s = super::SessionStats::new();
