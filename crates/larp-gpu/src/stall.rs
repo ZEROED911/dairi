@@ -331,7 +331,95 @@ pub(crate) fn name_of(thread: u32) -> String {
             windows_sys::Win32::Foundation::LocalFree(text.cast());
         }
         CloseHandle(handle);
+        if name.is_empty() {
+            return unnamed(thread);
+        }
         name
+    }
+}
+
+/// A thread with no name, said by who made it: `(title)` for the title's
+/// image's (`crate::governor::note_title_thread`), else `(started in
+/// <module>)` for the module its start routine is in: the system's thread
+/// pool, a driver's, ours. The 2.4 playtest's busiest threads had no name.
+fn unnamed(thread: u32) -> String {
+    use std::collections::HashMap;
+    static SEEN: std::sync::Mutex<Option<HashMap<u32, String>>> = std::sync::Mutex::new(None);
+    if crate::governor::is_title_thread(thread) {
+        return "(title)".to_owned();
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(HashMap::new);
+    if let Some(said) = seen.get(&thread) {
+        return said.clone();
+    }
+    let said = start_module(thread).map_or_else(|| "(unnamed)".to_owned(), |m| format!("(started in {})", module_word(&m)));
+    if seen.len() < 4096 {
+        seen.insert(thread, said.clone());
+    }
+    said
+}
+
+/// What a module's file name says in a log: the title's image is `title`,
+/// the layer's executable `layer`, any other its file name (lower case).
+pub(crate) fn module_word(file: &str) -> String {
+    let base = file.rsplit(['\\', '/']).next().unwrap_or(file).to_ascii_lowercase();
+    if base.starts_with("larp-image-") {
+        "title".to_owned()
+    } else if base == "dairi.exe" || base == "larp.exe" {
+        "layer".to_owned()
+    } else {
+        base
+    }
+}
+
+/// The file of the module a thread's start routine is in.
+fn start_module(thread: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+        GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_INFORMATION};
+    type Query = unsafe extern "system" fn(*mut core::ffi::c_void, i32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
+    // ThreadQuerySetWin32StartAddress.
+    const START_ADDRESS: i32 = 9;
+    // SAFETY: ntdll's export with its documented signature; a handle opened
+    // and closed here; one pointer-sized answer.
+    unsafe {
+        let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        let query = GetProcAddress(GetModuleHandleW(ntdll.as_ptr()), c"NtQueryInformationThread".as_ptr().cast())?;
+        let query: Query = std::mem::transmute(query);
+        let handle = OpenThread(THREAD_QUERY_INFORMATION, 0, thread);
+        if handle.is_null() {
+            return None;
+        }
+        let mut start = 0usize;
+        let status = query(handle, START_ADDRESS, (&raw mut start).cast(), size_of::<usize>() as u32, std::ptr::null_mut());
+        CloseHandle(handle);
+        if status < 0 || start == 0 {
+            return None;
+        }
+        let mut module: HMODULE = std::ptr::null_mut();
+        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        if GetModuleHandleExW(flags, start as *const u16, &mut module) == 0 {
+            return None;
+        }
+        let mut path = [0u16; 520];
+        let n = GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize;
+        (n > 0).then(|| String::from_utf16_lossy(&path[..n]))
+    }
+}
+
+#[cfg(test)]
+mod unnamed_tests {
+    #[test]
+    fn a_module_is_said_without_its_folder_and_the_title_and_layer_by_role() {
+        assert_eq!(super::module_word(r"C:\Some\Folder\larp-image-0123456789abcdef.dll"), "title");
+        assert_eq!(super::module_word(r"C:\Other\DAIRI.EXE"), "layer");
+        assert_eq!(super::module_word("larp.exe"), "layer");
+        assert_eq!(super::module_word(r"C:\Windows\System32\NTDLL.DLL"), "ntdll.dll");
+        assert_eq!(super::module_word("plain.dll"), "plain.dll");
     }
 }
 
