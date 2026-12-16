@@ -157,8 +157,15 @@ pub fn pace_until(worker: usize, configured: usize, stop: impl Fn() -> bool) {
         return;
     }
     let began = Instant::now();
-    while began.elapsed() < YIELD_MOST && ask() {
-        std::thread::sleep(Duration::from_micros(500));
+    // A sleep lasts at least the system's timer tick, and a below-normal
+    // thread on a full machine wakes later still: the 2.5 playtest's waits
+    // asked for half a millisecond at a time and ran to 99 ms. So no sleep
+    // begins that could end past the budget, and the first is one tick.
+    loop {
+        std::thread::sleep(STEP);
+        if !another_step(began.elapsed()) || !ask() {
+            break;
+        }
     }
     let us = began.elapsed().as_micros() as u64;
     YIELDS[0].fetch_add(1, Relaxed);
@@ -166,6 +173,16 @@ pub fn pace_until(worker: usize, configured: usize, stop: impl Fn() -> bool) {
     YIELDS[2].fetch_max(us, Relaxed);
     SESSION[0].fetch_add(1, Relaxed);
     SESSION[1].fetch_max(us, Relaxed);
+}
+
+/// One sleep of a wait.
+const STEP: Duration = Duration::from_millis(1);
+
+/// Whether a wait that has lasted `waited` may sleep once more: only if
+/// that sleep, and the lateness a sleep can have, still end within
+/// [`YIELD_MOST`].
+pub fn another_step(waited: Duration) -> bool {
+    waited + STEP * 2 <= YIELD_MOST
 }
 
 /// The summary's `governor_yields`, `governor_yield_most_us`,
@@ -313,6 +330,14 @@ mod tests {
         assert!(should_yield(true, 25, 4, 0, 4));
         // Preparing, past the allowed workers: yes.
         assert!(should_yield(true, 60, 4, 4, 4));
+    }
+
+    #[test]
+    fn a_wait_never_starts_a_sleep_that_could_end_past_its_budget() {
+        assert!(another_step(Duration::ZERO));
+        assert!(another_step(Duration::from_millis(2)));
+        assert!(!another_step(Duration::from_micros(2_100)));
+        assert!(!another_step(Duration::from_millis(30)));
     }
 
     #[test]
