@@ -519,7 +519,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling. Auto: 2x only while the game itself runs at 40 frames a second or more (under that, generated pictures add delay and smear), off below it.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling. Auto: 2x only while the game itself runs at 40 frames a second or more and its frames reach the screen within 80 ms (under that, generated pictures add delay and smear), 3x once it holds 60, off below 40.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("auto", 4.0)],
         when: When::Now,

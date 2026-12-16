@@ -527,7 +527,9 @@ fn note_latency(kind: Kind, frame: u64) {
                 }
             };
             if let Some(start) = start {
-                LATENCY.record(u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX));
+                let us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                LATENCY.record(us);
+                recent_note(us);
             }
         }
         _ => {}
@@ -741,6 +743,24 @@ mod latency_tests {
         long.record(u64::MAX / 2);
         assert_eq!(long.summary(), [u64::MAX / 2, u64::MAX / 2, u64::MAX / 2]);
     }
+}
+
+/// The latency of the frames lately: a moving average (each frame an
+/// eighth) of simulation start to present end, in microseconds; 0 until a
+/// frame was measured. Frame generation "auto" reads it ([`recent_us`]).
+/// Cost: one load and one store a frame.
+static RECENT_US: AtomicU64 = AtomicU64::new(0);
+
+fn recent_note(us: u64) {
+    let us = us.min(1_000_000);
+    let before = RECENT_US.load(Relaxed);
+    RECENT_US.store(if before == 0 { us } else { before - before / 8 + us / 8 }, Relaxed);
+}
+
+/// [`RECENT_US`]: the frames' latency lately (0: none measured, as with
+/// Reflex markers off).
+pub(crate) fn recent_us() -> u64 {
+    RECENT_US.load(Relaxed)
 }
 
 #[cfg(test)]

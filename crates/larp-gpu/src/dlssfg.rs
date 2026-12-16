@@ -1833,10 +1833,11 @@ pub const AUTO_FLOOR_FPS: u32 = 40;
 /// [`AUTO_FLOOR_FPS`]) or leaves it (the count asked by [`ask`] holds).
 pub fn ask_auto(on: bool) {
     if AUTO.swap(on, Relaxed) != on {
+        *AUTO_PACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = AutoPace::default();
         if on {
             ask(1);
         }
-        tracing::info!(on, floor = floor_of(MIN_BASE_FPS.load(Relaxed), on), "frame generation: auto (2x while the title's frame rate is over the floor)");
+        tracing::info!(on, floor = floor_of(MIN_BASE_FPS.load(Relaxed), on), "frame generation: auto (2x while the title's frame rate is over the floor and its latency under 80 ms; 3x over 60)");
     }
 }
 
@@ -1844,6 +1845,19 @@ pub fn ask_auto(on: bool) {
 fn floor_of(asked: u32, auto: bool) -> u32 {
     if auto { asked.max(AUTO_FLOOR_FPS) } else { asked }
 }
+
+/// "auto" pauses while the frames' latency lately ([`crate::reflex::recent_us`],
+/// simulation start to present end) is over this, and resumes once it is
+/// back under [`AUTO_LATENCY_RESUME_MS`]: the
+/// pictures between would add a frame's delay to a game already late.
+pub const AUTO_LATENCY_MS: u64 = 80;
+/// Where "auto" comes back after the latency held it back.
+pub const AUTO_LATENCY_RESUME_MS: u64 = 70;
+
+/// "auto" asks for two pictures to each frame (3x) only while the title's
+/// own frame rate holds this (where the generator offers that many); one
+/// (2x) otherwise.
+pub const AUTO_TRIPLE_FPS: u32 = 60;
 
 /// The base frame rate frame generation pauses under (0: never).
 pub fn min_base_fps() -> u32 {
@@ -1890,6 +1904,96 @@ impl BasePace {
     }
 }
 
+/// What "auto" asks for, frame by frame: whether the latency holds it back
+/// (the frames in a row pointing the other way, as [`BasePace`]) and the
+/// pictures to each frame (1 or 2) with their own streak.
+#[derive(Debug, Clone, Copy, Default)]
+struct AutoPace {
+    late: bool,
+    late_streak: u32,
+    count: u32,
+    count_streak: u32,
+}
+
+impl AutoPace {
+    /// One title frame: `average_us` the base pace's average interval,
+    /// `latency_us` the latency lately (0: unknown, never holds back).
+    /// Returns (held back by latency, pictures to each frame).
+    fn step(&mut self, average_us: f64, latency_us: u64) -> (bool, u32) {
+        if self.count == 0 {
+            self.count = 1;
+        }
+        let other_way = if self.late {
+            latency_us < AUTO_LATENCY_RESUME_MS * 1000
+        } else {
+            latency_us > AUTO_LATENCY_MS * 1000
+        };
+        self.late_streak = if other_way { self.late_streak + 1 } else { 0 };
+        if self.late_streak >= if self.late { RESUME_FRAMES } else { PAUSE_FRAMES } {
+            (self.late, self.late_streak) = (!self.late, 0);
+        }
+        let fps = 1e6 / average_us.max(1.0);
+        let triple = f64::from(AUTO_TRIPLE_FPS);
+        let other_way = if self.count == 2 { fps < triple * 0.92 } else { fps >= triple };
+        self.count_streak = if other_way { self.count_streak + 1 } else { 0 };
+        // Up only after RESUME_FRAMES held (a second at 60), down after
+        // PAUSE_FRAMES.
+        if self.count_streak >= if self.count == 2 { PAUSE_FRAMES } else { RESUME_FRAMES } {
+            (self.count, self.count_streak) = (3 - self.count, 0);
+        }
+        (self.late, self.count)
+    }
+}
+
+static AUTO_PACE: Mutex<AutoPace> = Mutex::new(AutoPace { late: false, late_streak: 0, count: 0, count_streak: 0 });
+/// "auto"'s switches since the start: held back by latency, and changes of
+/// the pictures to each frame (the session summary's
+/// `frame_generation_late_pauses` and `frame_generation_count_switches`).
+static LATE_PAUSES: AtomicU64 = AtomicU64::new(0);
+static COUNT_SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn late_pauses() -> u64 {
+    LATE_PAUSES.load(Relaxed)
+}
+
+pub(crate) fn count_switches() -> u64 {
+    COUNT_SWITCHES.load(Relaxed)
+}
+
+/// "auto" on: whether the latency holds generation back this frame, and
+/// the count asked for set as the base pace allows, each change said.
+fn auto_step(average_us: f64) -> bool {
+    let mut pace = AUTO_PACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (was_late, was_count) = (pace.late, pace.count);
+    let latency = crate::reflex::recent_us();
+    let (late, count) = pace.step(average_us, latency);
+    drop(pace);
+    let fps = 1e6 / average_us.max(1.0);
+    if late != was_late {
+        if late {
+            LATE_PAUSES.fetch_add(1, Relaxed);
+        }
+        tracing::info!(
+            latency_ms = latency / 1000,
+            limit_ms = AUTO_LATENCY_MS,
+            base_fps = format_args!("{fps:.1}"),
+            "frame generation auto: {}",
+            if late { "paused, the frames are late" } else { "the latency is back under the limit" }
+        );
+    }
+    if ASKED.swap(count, Relaxed) != count {
+        if was_count != 0 {
+            COUNT_SWITCHES.fetch_add(1, Relaxed);
+        }
+        tracing::info!(
+            base_fps = format_args!("{fps:.1}"),
+            "frame generation auto: {}x (3x only while the base holds {AUTO_TRIPLE_FPS} and the generator offers it)",
+            count + 1
+        );
+    }
+    late
+}
+
 static BASE_PACE: Mutex<(BasePace, Option<Instant>)> = Mutex::new((BasePace { average_us: 0.0, paused: false, streak: 0 }, None));
 /// Pauses for a slow base frame rate since the start (the session
 /// summary's `frame_generation_slow_pauses`).
@@ -1909,6 +2013,7 @@ fn base_too_slow() -> bool {
     let was = pace.paused;
     let interval = u64::try_from(now.saturating_duration_since(last).as_micros()).unwrap_or(u64::MAX);
     let paused = pace.step(interval, min_base_fps());
+    let average = pace.average_us;
     if paused != was && generated_each() != 0 {
         let fps = 1e6 / pace.average_us.max(1.0);
         if paused {
@@ -1918,7 +2023,10 @@ fn base_too_slow() -> bool {
             tracing::info!(base_fps = format_args!("{fps:.1}"), floor = min_base_fps(), "frame generation: resumes over the base frame rate floor (history reset)");
         }
     }
-    paused
+    drop(held);
+    // "auto" also steps aside while the frames are late, and picks 2x or 3x.
+    let late = AUTO.load(Relaxed) && auto_step(average);
+    paused || late
 }
 
 /// Whether a frame given to DLSS-G resets its history: the title says so, or
@@ -2709,6 +2817,37 @@ mod arm_tests {
 
 #[cfg(test)]
 mod tests {
+    /// "auto": held back only after the latency stays over 80 ms for 30
+    /// frames, back once it stays under 70 ms for 60; unknown latency (no
+    /// markers) never holds back; 3x only once the base held 60 fps for 60
+    /// frames, back to 2x once it stays under 55 for 30.
+    #[test]
+    fn auto_steps_aside_while_late_and_triples_only_over_sixty() {
+        let mut pace = super::AutoPace::default();
+        let at = |fps: f64| 1e6 / fps;
+        for _ in 0..1000 {
+            assert_eq!(pace.step(at(45.0), 0), (false, 1));
+        }
+        for n in 1..=30 {
+            assert_eq!(pace.step(at(45.0), 95_000).0, n == 30, "frame {n}");
+        }
+        for _ in 0..59 {
+            assert!(pace.step(at(45.0), 75_000).0, "between 70 and 80 ms holds");
+        }
+        for n in 1..=60 {
+            assert_eq!(pace.step(at(45.0), 60_000).0, n != 60, "frame {n}");
+        }
+        for n in 1..=60 {
+            assert_eq!(pace.step(at(62.0), 40_000).1, if n == 60 { 2 } else { 1 }, "frame {n}");
+        }
+        for _ in 0..29 {
+            assert_eq!(pace.step(at(56.0), 40_000).1, 2, "within 8% of 60 holds 3x");
+        }
+        for n in 1..=30 {
+            assert_eq!(pace.step(at(50.0), 40_000).1, if n == 30 { 1 } else { 2 }, "frame {n}");
+        }
+    }
+
     use super::{Arc, COPY_SLOTS, CopySlot, copy_slot};
 
     #[test]
