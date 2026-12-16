@@ -210,14 +210,33 @@ fn effective_interval_us(asked_us: u32) -> Duration {
         us => u64::from(us),
     };
     TITLE_ASKED_US.store(title_us, Ordering::Relaxed);
-    if check_unstick_state().0 {
+    interval_for(title_us, PERSISTENT_FPS_US.load(Ordering::Acquire), check_unstick_state().0)
+}
+
+/// The clock's interval for the title's own `title_us`, the persistent cap
+/// `cap_us` (0: none) and whether the mission unstick holds 30 FPS.
+fn interval_for(title_us: u64, cap_us: u64, unstick: bool) -> Duration {
+    if unstick {
         return Duration::from_micros(THIRTIETH_US);
     }
-    let override_us = PERSISTENT_FPS_US.load(Ordering::Acquire);
-    if override_us != 0 {
-        return Duration::from_micros(override_us);
+    if cap_us != 0 {
+        return Duration::from_micros(cap_us);
     }
     Duration::from_micros(title_us)
+}
+
+/// Times a title's interval crossed a cap set at the same moment
+/// ([`set_interval`]) and the cap was set again.
+static CAP_SET_AGAIN: AtomicU64 = AtomicU64::new(0);
+
+/// After [`set_interval`] set `set`: the interval to set again when a cap
+/// set (or cleared) between its read of the cap and its own set left the
+/// clock at the old one; `None` when `set` is still what the cap says.
+/// [`apply_live_fps`] stores the cap before it sets the clock, so a cap
+/// stored after this read is set after `set` by its own call.
+fn crossed(set: Duration, title_us: u64, cap_us: u64, unstick: bool) -> Option<Duration> {
+    let now = interval_for(title_us, cap_us, unstick);
+    (now != set).then_some(now)
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -237,6 +256,20 @@ pub(crate) extern "system" fn set_interval(
     let interval = effective_interval_us(length);
     tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
     set_clock_interval(interval);
+    // The boot race: the settings' cap stored and set between the read
+    // above and this set would be left under the title's 60 Hz.
+    let title_us = TITLE_ASKED_US.load(Ordering::Relaxed);
+    let cap_us = PERSISTENT_FPS_US.load(Ordering::Acquire);
+    if let Some(again) = crossed(interval, title_us, cap_us, check_unstick_state().0) {
+        set_clock_interval(again);
+        let times = CAP_SET_AGAIN.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::info!(
+            title = ?interval,
+            set = ?again,
+            times,
+            "frame interval: the cap was set again after a title's interval crossed it"
+        );
+    }
     S_OK
 }
 
@@ -444,6 +477,26 @@ mod tests {
         assert_eq!(effective_interval_us(33_333), Duration::from_micros(33_333));
 
         FRAME.store(saved_frame, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_cap_stored_while_the_title_sets_its_interval_is_set_again() {
+        // The title read no cap (60 Hz) and set it; the cap (40) was stored
+        // and set in between: set again.
+        assert_eq!(
+            crossed(Duration::from_micros(16_667), 16_667, 25_000, false),
+            Some(Duration::from_micros(25_000))
+        );
+        // The cap cleared in between: the title's own interval again.
+        assert_eq!(
+            crossed(Duration::from_micros(25_000), 16_667, 0, false),
+            Some(Duration::from_micros(16_667))
+        );
+        // Nothing crossed: nothing set again.
+        assert_eq!(crossed(Duration::from_micros(25_000), 16_667, 25_000, false), None);
+        assert_eq!(crossed(Duration::from_micros(16_667), 16_667, 0, false), None);
+        // The unstick holds 30 FPS whatever the cap.
+        assert_eq!(crossed(Duration::from_micros(THIRTIETH_US), 16_667, 25_000, true), None);
     }
 
     #[test]
