@@ -1739,12 +1739,6 @@ pub(crate) const HITCH_DLSSFG: usize = 1;
 pub(crate) const HITCH_PREP: usize = 2;
 pub(crate) const HITCH_PRE_PREP: usize = 3;
 pub(crate) const HITCH_GPU_WAIT: usize = 4;
-/// Lookups in the refresh batches since the last call, and those the
-/// last lookup answered (the "prep stages" line). None before the cache.
-pub(crate) fn batch_lookups_taken() -> (u64, u64) {
-    (0, 0)
-}
-
 pub(crate) const HITCH_THIN_WAIT: usize = 5;
 pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
@@ -14137,6 +14131,49 @@ struct Batch {
     index: FastMap<usize, usize>,
     /// Reusable buffer for `watch::ask_ahead` ranges on flush.
     ask_ranges: Vec<(usize, usize)>,
+    /// The copy looked up last and where it is in `refreshes`: a list's
+    /// refreshes come in runs on one copy (a run of a frame's constants
+    /// in one buffer), and each was a map lookup.
+    last: LastHit,
+    /// Lookups and those the last one answered, for the "prep stages" line.
+    lookups: u64,
+    hits: u64,
+}
+
+/// The key looked up last and its value, while nothing moved it.
+#[derive(Clone, Copy)]
+struct LastHit {
+    key: usize,
+    at: usize,
+}
+
+impl Default for LastHit {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl LastHit {
+    const NONE: Self = Self { key: usize::MAX, at: 0 };
+
+    /// The value for `key`: the last one if `key` was looked up last,
+    /// else `look` (which may add it) and then that.
+    fn get(&mut self, key: usize, look: impl FnOnce() -> usize) -> (usize, bool) {
+        if self.key == key {
+            return (self.at, true);
+        }
+        let at = look();
+        *self = Self { key, at };
+        (at, false)
+    }
+}
+
+/// Lookups in the refresh batches since the last call, and those the
+/// last lookup answered (the "prep stages" line).
+static BATCH_LOOKUPS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+pub(crate) fn batch_lookups_taken() -> (u64, u64) {
+    (BATCH_LOOKUPS[0].swap(0, Ordering::Relaxed), BATCH_LOOKUPS[1].swap(0, Ordering::Relaxed))
 }
 
 /// What a batch has gathered for one copy.
@@ -14161,15 +14198,19 @@ impl Batch {
         self.refreshes.clear();
         self.index.reuse();
         self.ask_ranges.clear();
+        self.last = LastHit::NONE;
+        BATCH_LOOKUPS[0].fetch_add(std::mem::take(&mut self.lookups), Ordering::Relaxed);
+        BATCH_LOOKUPS[1].fetch_add(std::mem::take(&mut self.hits), Ordering::Relaxed);
     }
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = match self.index.get(&key) {
+        let (index, refreshes) = (&mut self.index, &mut self.refreshes);
+        let (at, hit) = self.last.get(key, || match index.get(&key) {
             Some(&at) => at,
             None => {
-                self.index.insert(key, self.refreshes.len());
-                self.refreshes.push(Gathered {
+                index.insert(key, refreshes.len());
+                refreshes.push(Gathered {
                     shadow: shadow.clone(),
                     from: usize::MAX,
                     to: 0,
@@ -14179,9 +14220,11 @@ impl Batch {
                     #[cfg(feature = "diagnostics")]
                     exact_members: Vec::new(),
                 });
-                self.refreshes.len() - 1
+                refreshes.len() - 1
             }
-        };
+        });
+        self.lookups += 1;
+        self.hits += u64::from(hit);
         &mut self.refreshes[at]
     }
 
@@ -14221,6 +14264,8 @@ impl Batch {
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
         };
+        // The last entry moves into its place.
+        self.last = LastHit::NONE;
         let gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -14284,6 +14329,7 @@ impl Batch {
         }
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.reuse();
+        self.last = LastHit::NONE;
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
         } else {
@@ -18886,5 +18932,35 @@ mod mips_retire_batch_tests {
         assert_eq!(ring.take(256 << 10, 0), None);
         assert_eq!(ring.take(4 << 20, 1), Some(2));
         assert_eq!(ring.take(4 << 20, 1), None);
+    }
+}
+
+#[cfg(test)]
+mod batch_last_hit_tests {
+    use super::LastHit;
+
+    #[test]
+    fn the_last_lookup_answers_a_run_and_any_other_key_is_looked_up() {
+        let mut map: std::collections::HashMap<usize, usize> = Default::default();
+        let mut looked = 0;
+        let mut get = |key: usize, last: &mut LastHit| {
+            last.get(key, || {
+                looked += 1;
+                let n = map.len();
+                *map.entry(key).or_insert(n)
+            })
+        };
+        let mut last = LastHit::NONE;
+        // A run on one key: looked up once.
+        assert_eq!(get(7, &mut last), (0, false));
+        assert_eq!(get(7, &mut last), (0, true));
+        assert_eq!(get(7, &mut last), (0, true));
+        // Another key, then back: each looked up, the value as the map has it.
+        assert_eq!(get(9, &mut last), (1, false));
+        assert_eq!(get(7, &mut last), (0, false));
+        // Cleared (a flush, a removal): looked up again.
+        last = LastHit::NONE;
+        assert_eq!(get(7, &mut last), (0, false));
+        assert_eq!(looked, 4);
     }
 }
