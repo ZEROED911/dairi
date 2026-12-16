@@ -1001,6 +1001,8 @@ struct Feature {
     /// None for Super Resolution, or whether RR packs roughness with normals.
     packed: Option<bool>,
     last_evaluated: AtomicU64,
+    /// Made ahead ([`early`]) and not yet taken by a frame.
+    early: AtomicBool,
 }
 
 impl Drop for Feature {
@@ -1025,8 +1027,9 @@ struct Context {
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
-    feature: Mutex<FeatureSlot>,
-    rr_feature: Mutex<FeatureSlot>,
+    /// Shared with the thread that makes the features early ([`early`]).
+    feature: Arc<Mutex<FeatureSlot>>,
+    rr_feature: Arc<Mutex<FeatureSlot>>,
     dispatches: AtomicU64,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
@@ -1052,6 +1055,13 @@ fn note_make(us: u64) -> u64 {
 /// Machine B the reset came 788-803 ms before the feature was made and
 /// each was followed by a hitch of 1,214-1,625 ms (launcher1.log
 /// 3232-3238, 3243-3248, 3768-3772); this says the driver's share.
+/// Features made early and taken by a frame, frames that skipped their
+/// upscale while one was made, and ms frames waited for one (the summary's
+/// `dlss_early_*`).
+pub(crate) fn early_counts() -> (u64, u64, u32, u64) {
+    early::counts()
+}
+
 pub(crate) fn feature_make_most_ms() -> u64 {
     MAKE_MOST_US.load(Relaxed).saturating_add(500) / 1000
 }
@@ -1194,12 +1204,15 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
-        feature: Mutex::default(),
-        rr_feature: Mutex::default(),
+        feature: Arc::default(),
+        rr_feature: Arc::default(),
         dispatches: AtomicU64::new(0),
         fsr,
         xess,
     };
+    if upscaler == DLSS {
+        early::start(&ctx);
+    }
     tracing::info!(
         upscaler = name(upscaler),
         flags = format_args!("{:#x}", ctx.flags),
@@ -1389,7 +1402,7 @@ fn quality_fallback(quality: i32) -> Option<i32> {
 /// of `output`.
 fn make_feature(
     ngx: &Ngx,
-    ctx: &Context,
+    ctx_flags: u32,
     list: *mut c_void,
     request: FeatureRequest,
 ) -> Option<Feature> {
@@ -1404,16 +1417,16 @@ fn make_feature(
     }
     let map = Map { params, layout: ngx.layout };
     let mut flags = 0;
-    if ctx.flags & FFX_HDR != 0 {
+    if ctx_flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
     }
-    if ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
+    if ctx_flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
         flags |= DLSS_MV_LOW_RES;
     }
-    if ctx.flags & FFX_MV_JITTERED != 0 {
+    if ctx_flags & FFX_MV_JITTERED != 0 {
         flags |= DLSS_MV_JITTERED;
     }
-    if ctx.flags & FFX_DEPTH_INVERTED != 0 {
+    if ctx_flags & FFX_DEPTH_INVERTED != 0 {
         flags |= DLSS_DEPTH_INVERTED;
     }
     if auto_exposure {
@@ -1496,7 +1509,7 @@ fn make_feature(
                     "DLSS: the driver refused NGX UltraQuality (4); using MaxQuality (2) for this session"
                 );
             }
-            return make_feature(ngx, ctx, list, FeatureRequest { quality: fallback, ..request });
+            return make_feature(ngx, ctx_flags, list, FeatureRequest { quality: fallback, ..request });
         }
         once_failed(if packed.is_some() { "creating Ray Reconstruction feature" } else { "creating the feature" }, result);
         return None;
@@ -1522,6 +1535,7 @@ fn make_feature(
         auto_exposure,
         packed,
         last_evaluated: AtomicU64::new(0),
+        early: AtomicBool::new(false),
     })
 }
 
@@ -1587,12 +1601,16 @@ fn ensure_feature(
             && (f.auto_exposure || !request.auto_exposure)
             && f.packed == request.packed
     }) {
+        if slot.feature.as_ref().is_some_and(|f| f.early.swap(false, Relaxed)) {
+            early::USED.fetch_add(1, Relaxed);
+            tracing::info!(ray_reconstruction = request.packed.is_some(), "DLSS: a frame took the feature made early");
+        }
         return (slot.feature.clone(), false);
     }
     let make = slot.refused != Some(request);
     let feature = if make {
         let _held = lock();
-        make_feature(ngx, ctx, raw, request).map(Arc::new)
+        make_feature(ngx, ctx.flags, raw, request).map(Arc::new)
     } else {
         None
     };
@@ -1802,6 +1820,180 @@ fn direct_bias_mask_usable(desc_w: u64, desc_h: u32, format: i32, render: [u32; 
         && desc_w == u64::from(render[0])
         && desc_h == render[1]
         && matches!(format, 61 | 54 | 41 | 28 | 29 | 87 | 91 | 10)
+}
+
+/// The features made ahead of the first frame that needs them (2.5).
+///
+/// The v2.4 playtest made the Ray Reconstruction feature inside the first
+/// world frame, on the presenting thread, while the PC paged: 8,765 ms,
+/// then the standby Super Resolution feature right behind it (822 ms), and
+/// the frame took 10,458 ms. The title makes its upscaler context about
+/// 90 s before that (at its menus), with the output, the largest render
+/// size and the flags the features need. So the features are made then, on
+/// a thread of their own, at the largest render size, Super Resolution
+/// first (it is also the stand-in while Ray Reconstruction is still being
+/// made: the same switch the cutscenes make), Ray Reconstruction second.
+///
+/// NGX's calls go one at a time ([`lock`]): while one is being made a
+/// frame that would upscale skips the upscale (its output keeps the
+/// picture before) instead of waiting, for at most [`SKIP_MOST`] frames,
+/// each counted and the first said; past that it waits for the making to
+/// end, as before 2.5, and says how long. `DAIRI_DLSS_EARLY=0` turns it off.
+mod early {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// Frames that may skip their upscale while a feature is made.
+    pub(super) const SKIP_MOST: u32 = 30;
+    /// The longest a frame past [`SKIP_MOST`] waits for the making to end.
+    const WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(3);
+
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static SKIPPED: AtomicU32 = AtomicU32::new(0);
+    pub(super) static MADE: AtomicU64 = AtomicU64::new(0);
+    pub(super) static USED: AtomicU64 = AtomicU64::new(0);
+    static WAITED_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn wanted() -> bool {
+        crate::enabled_by_default("DAIRI_DLSS_EARLY")
+    }
+
+    /// Which features to make, in order: `None` for Super Resolution,
+    /// `Some(packed)` for Ray Reconstruction. Super Resolution comes first
+    /// whenever it is made, so a frame that comes while Ray Reconstruction
+    /// is being made has a stand-in; it is made beside Ray Reconstruction
+    /// only where the standby copy would be ([`prewarm_sr`]). The
+    /// converted G-buffer (the playtest's case) packs roughness.
+    pub(super) fn plan(rr: bool, sr_beside_rr: bool) -> Vec<Option<bool>> {
+        match (rr, sr_beside_rr) {
+            (false, _) => vec![None],
+            (true, true) => vec![None, Some(true)],
+            (true, false) => vec![Some(true)],
+        }
+    }
+
+    /// Whether a frame skips its upscale: only while a feature is being
+    /// made, and for at most [`SKIP_MOST`] frames in all.
+    pub(super) fn may_skip(busy: bool, skipped: u32) -> bool {
+        busy && skipped < SKIP_MOST
+    }
+
+    /// From the dispatch: true when this frame skips its upscale. Past the
+    /// skips allowed it waits here for the making to end.
+    pub(super) fn skip_frame() -> bool {
+        if !BUSY.load(Relaxed) {
+            return false;
+        }
+        let skipped = SKIPPED.load(Relaxed);
+        if may_skip(true, skipped) {
+            let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+            if n == 1 {
+                tracing::info!(
+                    most = SKIP_MOST,
+                    "DLSS: a frame came while a feature made early was still being made; it keeps the picture before \
+                     (skipped, counted) instead of waiting"
+                );
+            }
+            return true;
+        }
+        // Bounded: NGX's own calls are under [`lock`] anyway, so past this
+        // the frame goes on and takes its turn there.
+        let started = std::time::Instant::now();
+        while BUSY.load(Relaxed) && started.elapsed() < WAIT_MOST {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let ms = started.elapsed().as_millis() as u64;
+        WAITED_MS.fetch_add(ms, Relaxed);
+        tracing::info!(ms, skipped, "DLSS: waited for a feature made early, past the frames allowed to skip");
+        false
+    }
+
+    /// The summary's `dlss_early_made`, `dlss_early_used`,
+    /// `dlss_early_skipped_frames`, `dlss_early_waited_ms`.
+    pub(crate) fn counts() -> (u64, u64, u32, u64) {
+        (MADE.load(Relaxed), USED.load(Relaxed), SKIPPED.load(Relaxed), WAITED_MS.load(Relaxed))
+    }
+
+    /// From [`create_context`] for a DLSS context.
+    pub(super) fn start(ctx: &Context) {
+        if !wanted() || NGX.get().is_none() || ctx.max_upscale.contains(&0) || ctx.max_render.contains(&0) {
+            return;
+        }
+        if BUSY.swap(true, Relaxed) {
+            return;
+        }
+        let flags = ctx.flags;
+        let (max_render, max_upscale) = (ctx.max_render, ctx.max_upscale);
+        let slots = (ctx.feature.clone(), ctx.rr_feature.clone());
+        let spawned = std::thread::Builder::new().name("larp-dlss-early".into()).spawn(move || {
+            make_all(flags, max_render, max_upscale, &slots.0, &slots.1);
+            BUSY.store(false, Relaxed);
+        });
+        if spawned.is_err() {
+            BUSY.store(false, Relaxed);
+        }
+    }
+
+    fn make_all(
+        flags: u32,
+        max_render: [u32; 2],
+        max_upscale: [u32; 2],
+        sr: &Mutex<FeatureSlot>,
+        rr: &Mutex<FeatureSlot>,
+    ) {
+        let (Some(ngx), Some(host)) = (NGX.get(), crate::host::host()) else { return };
+        let native_output = BUDGETED_OUTPUT.get().copied().filter(|_| f32::from_bits(selection() as u32) == 1.0);
+        let auto_exposure = flags & FFX_AUTO_EXPOSURE != 0;
+        let base = feature_request(crate::console::current(), native_output, max_render, max_render, max_upscale, auto_exposure);
+        let rr_on = crate::rr::ready();
+        for packed in plan(rr_on, !rr_on || prewarm_sr()) {
+            let slot = if packed.is_some() { rr } else { sr };
+            let request = FeatureRequest { packed, ..base };
+            if covered(slot, request) {
+                continue;
+            }
+            let Some(feature) = make_on_own_list(ngx, host, flags, request) else { continue };
+            MADE.fetch_add(1, Relaxed);
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.feature.is_none() {
+                slot.feature = Some(Arc::new(feature));
+            }
+        }
+    }
+
+    fn covered(slot: &Mutex<FeatureSlot>, request: FeatureRequest) -> bool {
+        let slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.feature.as_ref().is_some_and(|f| f.output == request.output && f.quality == request.quality && f.packed == request.packed)
+    }
+
+    /// Makes one feature on a list of ours, runs it on the graphics queue
+    /// and waits for it there, so the title's frames that use it come after.
+    fn make_on_own_list(ngx: &Ngx, host: &crate::host::Host, flags: u32, request: FeatureRequest) -> Option<Feature> {
+        // SAFETY: plain object creation; the list is ours until it has run.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+            let feature = {
+                let _held = lock();
+                make_feature(ngx, flags, list.as_raw(), request)
+            };
+            list.Close().ok()?;
+            if let Err(error) = host.run_own(&list, &fence, 1) {
+                tracing::warn!(%error, "DLSS: the list of a feature made early did not run");
+                return feature;
+            }
+            // A null event: the call returns once the fence has reached 1.
+            let _ = fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default());
+            if let Some(feature) = &feature {
+                feature.early.store(true, Relaxed);
+                tracing::info!(ray_reconstruction = request.packed.is_some(), "DLSS: feature made early, before the first frame that needs it");
+            }
+            feature
+        }
+    }
 }
 
 mod bias_mask {
@@ -2285,6 +2477,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return code;
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    if early::skip_frame() {
+        return FFX_ERROR;
+    }
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
@@ -2624,6 +2819,18 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn early_features_come_super_resolution_first_and_skips_are_bounded() {
+        assert_eq!(super::early::plan(false, true), vec![None]);
+        assert_eq!(super::early::plan(false, false), vec![None]);
+        assert_eq!(super::early::plan(true, true), vec![None, Some(true)]);
+        assert_eq!(super::early::plan(true, false), vec![Some(true)]);
+        assert!(!super::early::may_skip(false, 0));
+        assert!(super::early::may_skip(true, 0));
+        assert!(super::early::may_skip(true, super::early::SKIP_MOST - 1));
+        assert!(!super::early::may_skip(true, super::early::SKIP_MOST));
+    }
+
     #[test]
     fn the_longest_feature_make_is_kept_and_said_in_whole_ms() {
         // The tests of this module make no feature: only these notes.
