@@ -69,6 +69,7 @@ export interface LaunchOptions {
   firstPersonFov: number | null
   customUpscalerScale: number | null
   customEnv: string
+  perfOverQuality: boolean
 }
 
 export type BackdropMode = 'classic' | 'carbon' | 'custom'
@@ -148,6 +149,19 @@ export interface AutoTuneResult {
   settings: Record<string, string>
   reasons: string[]
   summary: string
+}
+
+export interface TuneReason {
+  code: 'none' | 'uneven' | 'latency' | 'fg_auto' | 'boost' | 'crowd' | 'upscaler' | 'even'
+  args: string[]
+}
+
+/** "Tune from Last Session": settings.ini changes and why. */
+export interface SessionTune {
+  found: boolean
+  settings: Record<string, string>
+  reasons: TuneReason[]
+  reason: string
 }
 
 export interface SessionAnalysis {

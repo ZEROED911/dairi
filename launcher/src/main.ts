@@ -29,6 +29,9 @@ import {
   settingsTabs,
   sprintModeOptions,
   upscalingTabFields,
+  perfPresets,
+  activePerfPreset,
+  type PerfPreset,
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
@@ -51,6 +54,8 @@ import {
 import type {
   AutoCenterMode,
   AutoTuneResult,
+  SessionTune,
+  TuneReason,
   BackdropMode,
   BenchmarkHistory,
   Bindings,
@@ -152,6 +157,7 @@ let storageBusy = false
 let streamingHealth: StreamingHealth | null = null
 let healthBusy = false
 let autoTuneResult: AutoTuneResult | null = null
+let sessionTune: SessionTune | null = null
 let sessionAnalysis: SessionAnalysis | null = null
 let sessionBusy = false
 let customBackdropDataUri: string | null = null
@@ -1402,6 +1408,16 @@ function renderQuickGraphicsInner(): string {
             t('Highest frame rate the game runs at.'),
             renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
           )}
+          ${row(
+            t('Match what the PC holds'),
+            t(friendlyDescriptions.frame_rate_match),
+            renderSegmentedHtml('setting', 'frame_rate_match', settingValue('frame_rate_match'), segmentedTitleControls.frame_rate_match),
+          )}
+          ${row(
+            t('Image boost when the card is idle'),
+            t(friendlyDescriptions.image_boost),
+            renderSegmentedHtml('setting', 'image_boost', settingValue('image_boost'), segmentedTitleControls.image_boost),
+          )}
         </div>
       </article>
 
@@ -1631,6 +1647,15 @@ function renderQuickActionsBar(): string {
       <div class="quick-actions-group">
         <button type="button" class="btn sm primary" data-action="auto-tune-pc">${icons.spark}<span>${tx('Auto-Tune for My PC')}</span></button>
         <button type="button" class="btn sm" data-action="analyze-session"${sessionBusy ? ' disabled' : ''}>${icons.info}<span>${tx('Analyze Last Session')}</span></button>
+        <button type="button" class="btn sm" data-action="tune-session" title="${tx('Changes only what keeps the picture as it is, unless Performance over quality is ticked.')}"${sessionBusy ? ' disabled' : ''}>${icons.spark}<span>${tx('Tune from Last Session')}</span></button>
+        <label class="switch" title="${tx('Lets Auto-Tune lower the picture for frames. Off by default.')}">
+          <input type="checkbox" data-option="perfOverQuality"${config.launch.perfOverQuality ? ' checked' : ''}>
+          <span class="switch-track"></span>
+          <span>${tx('Performance over quality')}</span>
+        </label>
+      </div>
+      <div class="quick-actions-group" role="group" aria-label="${tx('Performance preset')}">
+        ${renderPerfPresetButtons()}
       </div>
       <div class="quick-actions-group">
         <button type="button" class="btn sm ghost" data-open-quick="logs">${icons.folder}<span>${tx('Logs')}</span></button>
@@ -1643,6 +1668,65 @@ function renderQuickActionsBar(): string {
         <button type="button" class="btn sm" data-action="import-profile">${icons.download}<span>${tx('Import Profile')}</span></button>
         <button type="button" class="btn sm" data-action="restore-last-good" title="${tx('Restores the settings from your last clean play session of 2+ minutes.')}"${lastGood.available ? '' : ' disabled'}>${icons.revert}<span>${tx('Restore Last Good Config')}</span></button>
       </div>
+    </section>`
+}
+
+const perfPresetLabels: Record<PerfPreset, [string, string]> = {
+  steady: ['Steady', 'Even frames first: frame-rate match and Reflex on, no frame generation.'],
+  balanced: ['Balanced', 'The defaults.'],
+  'max-fps': ['Max fps', 'Frame generation auto, Reflex boost, image boost off.'],
+}
+
+function renderPerfPresetButtons(): string {
+  const active = activePerfPreset(key => values[key])
+  return (Object.keys(perfPresets) as PerfPreset[])
+    .map(id => {
+      const [label, about] = perfPresetLabels[id]
+      return `<button type="button" class="btn sm${active === id ? ' primary' : ' ghost'}" data-action="perf-preset-${id}" aria-pressed="${active === id}" title="${tx(about)}">${tx(label)}</button>`
+    })
+    .join('')
+}
+
+function applyPerfPreset(id: PerfPreset): void {
+  for (const [key, value] of Object.entries(perfPresets[id])) {
+    pendingSettingWrites[key] = value
+    values[key] = value
+  }
+  void flushSettingWrites(t(perfPresetLabels[id][0]))
+  renderPane()
+}
+
+function tuneReasonText(r: TuneReason): string {
+  const a = r.args
+  switch (r.code) {
+    case 'none':
+      return t('No finished session in the log yet: play a few minutes first')
+    case 'uneven':
+      return t('Uneven frames (1% low {0} of {1} fps, {2} severe hitches a minute): frame-rate match on', a[0], a[1], a[2])
+    case 'latency':
+      return t('Input lag {0} ms: Reflex on', a[0])
+    case 'fg_auto':
+      return t('A steady {0} fps base: frame generation auto', a[0])
+    case 'boost':
+      return t('The processor held the frames and the card had room: image boost on')
+    case 'crowd':
+      return t('{0} fps, processor-bound: crowds at 75%', a[0])
+    case 'upscaler':
+      return t('{0} fps, card-bound: upscaler {1}', a[0], t(a[1].replace(/\b\w/g, c => c.toUpperCase())))
+    case 'even':
+      return t('Nothing to change: the last session ran evenly enough (1% low {0} of {1} fps)', a[0], a[1])
+  }
+}
+
+function renderSessionTuneBanner(): string {
+  if (!sessionTune) return ''
+  return `
+    <section class="bench-card is-compact" aria-label="${tx('Tune from Last Session')}">
+      <div class="glass-card-head">
+        <h2 class="glass-card-title">${tx('Tune from Last Session')}</h2>
+        <button type="button" class="btn sm ghost" data-action="dismiss-session-tune" aria-label="${tx('Dismiss')}">${icons.close}</button>
+      </div>
+      <p class="bench-meta-line">${esc(sessionTune.reasons.map(tuneReasonText).join(' · '))}</p>
     </section>`
 }
 
@@ -1835,6 +1919,7 @@ function renderPlay(): string {
 
       ${renderQuickActionsBar()}
       ${renderAutoTuneBanner()}
+      ${renderSessionTuneBanner()}
       ${renderSessionAnalysisSection(false)}
       ${renderModConflictsBanner(false)}
 
@@ -4872,6 +4957,18 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'analyze-session':
       await runAnalyzeLastSession()
       break
+    case 'tune-session':
+      await runTuneFromLastSession()
+      break
+    case 'dismiss-session-tune':
+      sessionTune = null
+      renderPane()
+      break
+    case 'perf-preset-steady':
+    case 'perf-preset-balanced':
+    case 'perf-preset-max-fps':
+      applyPerfPreset(name.slice('perf-preset-'.length) as PerfPreset)
+      break
   }
 }
 
@@ -5952,6 +6049,26 @@ async function runAutoTuneForPc(): Promise<void> {
     renderPane()
   } catch (error) {
     setNotice(error, true)
+  }
+}
+
+async function runTuneFromLastSession(): Promise<void> {
+  sessionBusy = true
+  renderPane()
+  try {
+    const result = await invoke<SessionTune>('tune_from_last_session', { config })
+    sessionTune = result
+    const changes = Object.entries(result.settings ?? {})
+    for (const [key, value] of changes) {
+      pendingSettingWrites[key] = value
+      values[key] = value
+    }
+    if (changes.length) void flushSettingWrites(t('Tune from Last Session'))
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    sessionBusy = false
+    renderPane()
   }
 }
 

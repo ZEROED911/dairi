@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import ts from 'typescript'
-import { allowsNative, renderDimensions, segmentedTitleControls, advancedGroups, runtimeHighlights, graphicsTabFields, friendlyDescriptions } from '../src/controls.ts'
+import { allowsNative, renderDimensions, segmentedTitleControls, advancedGroups, runtimeHighlights, graphicsTabFields, friendlyDescriptions, perfPresets, activePerfPreset } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 
 // Resolve the extensionless imports that Vite normally handles.
@@ -53,6 +53,20 @@ test('Frame Warp is on the Graphics tab as Off / On (Experimental) and saves the
   assert.equal(options[1].value, 'on')
   assert.match(friendlyDescriptions.frame_warp, /nvngx_latewarp\.dll/)
   assert.match(read('../../crates/larp-game/src/settings.rs'), /key: "frame_warp"[\s\S]*?choices: &\[c\("off", 0\.0\), c\("on", 1\.0\)\]/)
+})
+
+test('performance presets touch performance knobs only, and an unset settings.ini is Balanced', () => {
+  const knobs = new Set(['frame_rate_match', 'frame_generation', 'reflex', 'image_boost'])
+  for (const preset of Object.values(perfPresets)) {
+    for (const [key, value] of Object.entries(preset)) {
+      assert.ok(knobs.has(key), key)
+      assert.ok(segmentedTitleControls[key].some(opt => opt.value === value || opt.matches?.includes(value)), `${key}=${value}`)
+    }
+  }
+  assert.equal(activePerfPreset(() => undefined), 'balanced')
+  assert.equal(activePerfPreset(key => ({ frame_rate_match: 'off', image_boost: 'on' })[key]), 'balanced')
+  for (const id of Object.keys(perfPresets)) assert.equal(activePerfPreset(key => perfPresets[id][key]), id)
+  assert.equal(activePerfPreset(key => (key === 'reflex' ? 'off' : undefined)), null)
 })
 
 test('Series S native mode matches supported DLSS output sizes', () => {
