@@ -170,12 +170,15 @@ fn dairi_env_alias(var: &str) -> Option<String> {
 
 /// The environment's value for `s`, if a `DAIRI_*` or legacy `LARP_*` variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
+    env_from(s, |name| std::env::var(name).ok())
+}
+
+/// [`env`], with the variables read through `var`.
+fn env_from(s: &Setting, var_of: impl Fn(&str) -> Option<String>) -> Option<(String, f64)> {
     let var = s.env?;
-    let (used_var, text) = match dairi_env_alias(var)
-        .and_then(|dairi| std::env::var(&dairi).ok().map(|v| (dairi, v)))
-    {
+    let (used_var, text) = match dairi_env_alias(var).and_then(|dairi| var_of(&dairi).map(|v| (dairi, v))) {
         Some(found) => found,
-        None => (var.to_owned(), std::env::var(var).ok()?),
+        None => (var.to_owned(), var_of(var)?),
     };
     let value = match s.target {
         Target::UpscalerScale => text
@@ -1164,6 +1167,38 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every `env: Some("LARP_…")` of the table is read: through its
+    /// `DAIRI_…` name and the legacy one, some value of the option's is
+    /// taken, and the value reaches the title's block or [`ours`]. A name
+    /// no value of which is taken would be read nowhere.
+    #[test]
+    fn every_settings_variable_is_read() {
+        let mut names = std::collections::HashSet::new();
+        for def in SETTINGS {
+            let Some(var) = def.env else { continue };
+            assert!(var.starts_with("LARP_"), "{}: {var}", def.key);
+            assert!(names.insert(var), "{var} names two options");
+            let mut texts: Vec<String> = def.choices.iter().map(|c| c.text.to_owned()).collect();
+            texts.extend(def.choices.iter().map(|c| format!("{}", c.value)));
+            texts.extend(["0", "1", "off", "on", "1.0"].map(str::to_owned));
+            for name in [dairi_env_alias(var).unwrap(), var.to_owned()] {
+                let taken = texts
+                    .iter()
+                    .find_map(|t| env_from(def, |asked| (asked == name).then(|| t.clone())));
+                assert!(taken.is_some(), "{} ({name}): no value is taken; the variable is read nowhere", def.key);
+            }
+            // Where the value goes: the title's block for its fields, the
+            // launch for the output size, and [`ours`] for the rest.
+            match def.target {
+                Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => assert!(def.target.in_block() || def.at_launch(), "{}", def.key),
+                _ => {}
+            }
+        }
+        assert!(names.contains("LARP_HDR") && names.contains("LARP_UPSCALER") && names.contains("LARP_REFLEX"));
+        assert!(names.contains("LARP_TEXTURE_DETAIL") && names.contains("LARP_CROWD_DENSITY"));
+        assert!(names.contains("LARP_FRAME_RATE_MATCH") && names.contains("LARP_IMAGE_BOOST"));
+    }
 
     #[test]
     fn game_default_is_a_display_label_only_for_the_upscaler() {
