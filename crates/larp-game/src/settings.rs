@@ -54,6 +54,8 @@ pub enum Target {
     FrameGenerator,
     /// The image boost (`larp_gpu::imageboost`): 0 off, 1 on (default).
     ImageBoost,
+    /// The frame-rate match (`larp_gpu::fpsmatch`): 0 off (default), 1 on.
+    FrameRateMatch,
     /// The title's frame rate under which frame generation pauses
     /// (`larp_gpu::dlssfg::ask_min_base_fps`): 0 never.
     FrameGenerationMinBaseFps,
@@ -103,6 +105,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::FrameGenerationMinBaseFps => Some("40"),
             Target::ImageBoost => Some("on"),
+            Target::FrameRateMatch => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("default"),
@@ -129,6 +132,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::FrameGenerationMinBaseFps
             | Target::ImageBoost
+            | Target::FrameRateMatch
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -540,6 +544,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("30", 30.0), c("40", 40.0), c("50", 50.0), c("60", 60.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION_MIN_BASE_FPS"),
+    },
+    Setting {
+        key: "frame_rate_match",
+        page: Page::Picture,
+        label: "Match what the PC holds",
+        about: "A frame-rate cap that follows what this PC holds: every 5 s it measures the frame rate the slowest tenth of frames ran at, and the cap moves to it (down when the PC falls short, up a little when it keeps up), never over the frame-rate cap. Even frames in place of fast ones with slow ones between; the picture is untouched. Off by default.",
+        target: Target::FrameRateMatch,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_RATE_MATCH"),
     },
     Setting {
         key: "image_boost",

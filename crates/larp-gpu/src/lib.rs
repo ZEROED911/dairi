@@ -95,6 +95,7 @@ mod finals;
 pub mod cardzones;
 mod cardline;
 pub mod imageboost;
+pub mod fpsmatch;
 mod fillclose;
 mod formatviews;
 mod halves;

@@ -1961,6 +1961,8 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("card_cpu_saved_ms", crate::cardline::saved_ms_total()),
         ("image_boost_ups", crate::imageboost::summary()[0]),
         ("image_boost_downs", crate::imageboost::summary()[1]),
+        ("frame_match_changes", crate::fpsmatch::summary()[0]),
+        ("frame_match_cap_least", crate::fpsmatch::summary()[1]),
     ]
 }
 
@@ -15273,6 +15275,7 @@ impl Meter {
             let started_up = !crate::pipeline::startup_active();
             if started_up {
                 note_frame_time(u64::from(dt_us));
+                crate::fpsmatch::note(u64::from(dt_us));
             }
             if u64::from(dt_us) >= SEVERE_HITCH_US && started_up {
                 SEVERE_HITCHES.fetch_add(1, Ordering::Relaxed);
@@ -15694,6 +15697,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardline::report(busy);
+            crate::fpsmatch::report();
             crate::cardzones::report();
             crate::submitzones::report();
             let every = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -18868,7 +18872,9 @@ mod mips_retire_batch_tests {
                 "card_frame_us_most",
                 "card_cpu_saved_ms",
                 "image_boost_ups",
-                "image_boost_downs"
+                "image_boost_downs",
+                "frame_match_changes",
+                "frame_match_cap_least"
             ]
         );
         let s = super::SessionStats::new();

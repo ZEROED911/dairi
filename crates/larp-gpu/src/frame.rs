@@ -79,6 +79,46 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 static PERSISTENT_FPS_US: AtomicU64 = AtomicU64::new(0);
 /// Last frame interval explicitly requested by the title via `SetFrameIntervalX`.
 static TITLE_ASKED_US: AtomicU64 = AtomicU64::new(0);
+/// The frame-rate match's cap ([`crate::fpsmatch`]), as an interval in
+/// microseconds (0: none): never shorter than the player's.
+static MATCH_US: AtomicU64 = AtomicU64::new(0);
+
+/// The cap in force: the player's, or the match's where it is lower.
+fn cap_us() -> u64 {
+    let persistent = PERSISTENT_FPS_US.load(Ordering::Acquire);
+    match MATCH_US.load(Ordering::Acquire) {
+        0 => persistent,
+        matched => matched.max(persistent),
+    }
+}
+
+/// The frame rate the match may rise to: the player's cap, else the
+/// title's own interval (a sixtieth before it asks one).
+pub(crate) fn ceiling_fps() -> u32 {
+    let us = match PERSISTENT_FPS_US.load(Ordering::Acquire) {
+        0 => match TITLE_ASKED_US.load(Ordering::Relaxed) {
+            0 => SIXTIETH.as_micros() as u64,
+            asked => asked,
+        },
+        persistent => persistent,
+    };
+    (1_000_000 / us.max(1)) as u32
+}
+
+/// The frame-rate match sets its cap (`None`: clears it); the clock is set
+/// where its interval changes.
+pub(crate) fn match_cap(fps: Option<u32>) {
+    let us = fps.filter(|&f| f > 0).map_or(0, |f| (1_000_000u64 + u64::from(f) / 2) / u64::from(f));
+    MATCH_US.store(us, Ordering::Release);
+    let title_us = match TITLE_ASKED_US.load(Ordering::Relaxed) {
+        0 => SIXTIETH.as_micros() as u64,
+        t => t,
+    };
+    let interval = interval_for(title_us, cap_us(), check_unstick_state().0);
+    if interval != clock_interval() {
+        set_clock_interval(interval);
+    }
+}
 
 #[derive(Clone, Copy)]
 enum MissionUnstickMode {
@@ -90,7 +130,7 @@ enum MissionUnstickMode {
 static UNSTICK: Mutex<MissionUnstickMode> = Mutex::new(MissionUnstickMode::Off);
 
 fn restored_interval() -> Duration {
-    let persistent = PERSISTENT_FPS_US.load(Ordering::Acquire);
+    let persistent = cap_us();
     if persistent != 0 {
         return Duration::from_micros(persistent);
     }
@@ -210,7 +250,7 @@ fn effective_interval_us(asked_us: u32) -> Duration {
         us => u64::from(us),
     };
     TITLE_ASKED_US.store(title_us, Ordering::Relaxed);
-    interval_for(title_us, PERSISTENT_FPS_US.load(Ordering::Acquire), check_unstick_state().0)
+    interval_for(title_us, cap_us(), check_unstick_state().0)
 }
 
 /// The clock's interval for the title's own `title_us`, the persistent cap
@@ -259,7 +299,7 @@ pub(crate) extern "system" fn set_interval(
     // The boot race: the settings' cap stored and set between the read
     // above and this set would be left under the title's 60 Hz.
     let title_us = TITLE_ASKED_US.load(Ordering::Relaxed);
-    let cap_us = PERSISTENT_FPS_US.load(Ordering::Acquire);
+    let cap_us = cap_us();
     if let Some(again) = crossed(interval, title_us, cap_us, check_unstick_state().0) {
         set_clock_interval(again);
         let times = CAP_SET_AGAIN.fetch_add(1, Ordering::Relaxed) + 1;
