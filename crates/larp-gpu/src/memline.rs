@@ -19,6 +19,15 @@
 //!   named from their own counts, and what is left is said as
 //!   `host_other_mb`.
 //!
+//! The 2.4 playtest left 5.3 GB as `host_other_mb`. Three facts of the
+//! host's share now come with it, each counted on its own (they overlap
+//! the named parts, so they are not subtracted): `host_modules_mb`, the
+//! modules' copied and copy-on-write pages; `host_heaps_mb`, what the
+//! process's Windows heaps have committed (the C runtimes' and the
+//! driver's small allocations; `HeapSummary`, one call a heap); and
+//! `host_large_mb` over `host_large_count`, the host's reservations with
+//! [`LARGE`] or more committed (the driver's own blocks are of this kind).
+//!
 //! The owners come from one walk of the address space ([`walk`]): every
 //! private committed region, by the reservation it lies in. A walk takes a
 //! `VirtualQuery` per region, so it is done once every
@@ -173,11 +182,28 @@ pub fn on_heap_test(test: fn(usize) -> bool) {
 }
 
 /// The private committed bytes of the address space by [`Owner`], and
-/// their sum.
+/// their sum; of the host's, the modules' charged pages and the
+/// reservations with [`LARGE`] or more committed (their bytes, their count).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Walked {
     pub(crate) by: [u64; OWNERS],
     pub(crate) total: u64,
+    pub(crate) modules: u64,
+    pub(crate) large: u64,
+    pub(crate) large_count: u64,
+}
+
+/// A host reservation with this much committed counts as large.
+pub(crate) const LARGE: u64 = 64 << 20;
+
+impl Walked {
+    /// One host reservation's committed private bytes, done.
+    fn host_reservation(&mut self, bytes: u64) {
+        if bytes >= LARGE {
+            self.large += bytes;
+            self.large_count += 1;
+        }
+    }
 }
 
 /// Walks the address space once: every committed private region, given
@@ -194,6 +220,8 @@ pub(crate) fn walk(owner: impl Fn(usize, usize) -> Owner, heap: impl Fn(usize) -
     let mut at = 0usize;
     // (One reservation's owner is asked once, for its first region.)
     let mut last: Option<(usize, Owner)> = None;
+    // The host reservation being walked and its private bytes so far.
+    let mut host: (usize, u64) = (usize::MAX, 0);
     loop {
         // SAFETY: plain data; `VirtualQuery` fills it.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -216,19 +244,51 @@ pub(crate) fn walk(owner: impl Fn(usize, usize) -> Owner, heap: impl Fn(usize) -
             let who = if who == Owner::Host && heap(base) { Owner::Heap } else { who };
             walked.by[who as usize] += len as u64;
             walked.total += len as u64;
+            if who == Owner::Host {
+                if host.0 != reservation {
+                    walked.host_reservation(host.1);
+                    host = (reservation, 0);
+                }
+                host.1 += len as u64;
+            }
         } else if info.State == MEM_COMMIT && charged_view(info.Type, info.Protect) {
             // A mapped image's or view's pages that a write would copy, or
             // that were copied: the system charges them to the process's
             // private bytes too (they are the host's modules).
             walked.by[Owner::Host as usize] += len as u64;
             walked.total += len as u64;
+            walked.modules += len as u64;
         }
         match base.checked_add(len) {
             Some(next) if next > at => at = next,
             _ => break,
         }
     }
+    walked.host_reservation(host.1);
     walked
+}
+
+/// What the process's Windows heaps have committed, in bytes (0 where the
+/// system answers nothing).
+pub(crate) fn heaps_committed() -> u64 {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Memory::{GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
+    let mut heaps: Vec<HANDLE> = vec![std::ptr::null_mut(); 64];
+    // SAFETY: a buffer of the length passed; the system says how many there are.
+    let mut n = unsafe { GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) } as usize;
+    if n > heaps.len() {
+        heaps.resize(n, std::ptr::null_mut());
+        // SAFETY: as above, with room for all.
+        n = unsafe { GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) } as usize;
+    }
+    heaps[..n.min(heaps.len())]
+        .iter()
+        .map(|&h| {
+            let mut sum = HEAP_SUMMARY { cb: size_of::<HEAP_SUMMARY>() as u32, ..Default::default() };
+            // SAFETY: a heap of this process the system just listed; `cb` set.
+            if unsafe { HeapSummary(h, 0, &mut sum) } != 0 { sum.cbCommitted as u64 } else { 0 }
+        })
+        .sum()
 }
 
 /// Whether the process's private bytes are charged for a committed region
@@ -276,6 +336,8 @@ pub(crate) struct Named {
     pub(crate) pipelines: u64,
     pub(crate) dstorage: u64,
     pub(crate) pc_pools: u64,
+    /// The process's Windows heaps' committed bytes ([`heaps_committed`]).
+    pub(crate) heaps: u64,
 }
 
 impl Named {
@@ -285,6 +347,7 @@ impl Named {
             pipelines: crate::pipeline::kept_bytes(),
             dstorage: DSTORAGE_BYTES.get().map_or(0, |f| f()),
             pc_pools: crate::hostmem::now().placed(crate::hostmem::Place::Pc),
+            heaps: heaps_committed(),
         }
     }
 
@@ -345,7 +408,8 @@ pub(crate) fn line(
         let host = w.by[Owner::Host as usize];
         text.push_str(&format!(
             " walked_private_mb={} title_mb={} arena_mb={} heap_mb={} dstorage_mb={} host_mb={} card_mb={} \
-             pipelines_mb={} pc_pools_mb={} host_other_mb={}",
+             pipelines_mb={} pc_pools_mb={} host_other_mb={} host_modules_mb={} host_heaps_mb={} host_large_mb={} \
+             host_large_count={}",
             mb(w.total),
             mb(w.by[Owner::Title as usize]),
             mb(w.by[Owner::Arena as usize]),
@@ -356,6 +420,10 @@ pub(crate) fn line(
             mb(n.pipelines),
             mb(n.pc_pools),
             mb(n.host_other(host)),
+            mb(w.modules),
+            mb(n.heaps),
+            mb(w.large),
+            w.large_count,
         ));
     }
     text
@@ -451,6 +519,8 @@ mod tests {
         unsafe { VirtualFree(mine as *mut _, 0, MEM_RELEASE) };
         // Every committed byte of it is the title's, and nothing else is.
         assert_eq!(walked.by[Owner::Title as usize], LEN as u64);
+        // The host's large reservations and modules are within its share.
+        assert!(walked.large + walked.modules <= walked.by[Owner::Host as usize]);
         assert_eq!(walked.by[Owner::Arena as usize], 0);
         assert_eq!(walked.by.iter().sum::<u64>(), walked.total);
         // The parts add up to the system's private bytes within 10%.
@@ -524,6 +594,30 @@ mod tests {
     }
 
     #[test]
+    fn a_large_host_reservation_is_counted_once_with_all_its_regions() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        const LEN: usize = 96 << 20;
+        // SAFETY: a fresh allocation of the system's choice.
+        let mine = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(mine, 0);
+        // Two regions (another protection in the middle half), one reservation.
+        let mut old = 0;
+        // SAFETY: pages of the reservation above.
+        unsafe { VirtualProtect((mine + LEN / 4) as *const _, LEN / 2, PAGE_READONLY, &mut old) };
+        let only = |base: usize, _: usize| if base == mine { Owner::Host } else { Owner::Title };
+        let walked = walk(only, |_| false);
+        let heaps = heaps_committed();
+        // SAFETY: the reservation made above, released once.
+        unsafe { VirtualFree(mine as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(walked.by[Owner::Host as usize] - walked.modules, LEN as u64);
+        assert_eq!((walked.large, walked.large_count), (LEN as u64, 1));
+        // The test process has a heap with something in it.
+        assert!(heaps > 0);
+    }
+
+    #[test]
     fn this_process_hard_faults_are_known() {
         // The real call: this test process is in the system's list.
         assert!(hard_faults().is_some());
@@ -533,14 +627,21 @@ mod tests {
     fn the_line_says_rates_and_names_what_the_host_holds() {
         let before = Sample { private: 20 << 30, working_set: 10 << 30, faults: 1_000, avail_commit: 4 << 30, avail_phys: 2 << 30 };
         let now = Sample { faults: 6_000, ..before };
-        let walked = Walked { by: [2 << 30, 512 << 20, 15 << 30, 2 << 30], total: (19 << 30) + (512 << 20) };
-        let named = Named { card: 4 << 30, pipelines: 6 << 30, dstorage: 1 << 30, pc_pools: 2 << 30 };
+        let walked = Walked {
+            by: [2 << 30, 512 << 20, 15 << 30, 2 << 30],
+            total: (19 << 30) + (512 << 20),
+            modules: 300 << 20,
+            large: 9 << 30,
+            large_count: 40,
+        };
+        let named = Named { card: 4 << 30, pipelines: 6 << 30, dstorage: 1 << 30, pc_pools: 2 << 30, heaps: 700 << 20 };
         let text = line(&now, &before, 5.0, Some(500), Some((&walked, &named)));
         assert_eq!(
             text,
             "memory: private_mb=20480 working_set_mb=10240 avail_commit_mb=4096 avail_phys_mb=2048 faults_per_s=1000 \
              hard_faults_per_s=100 walked_private_mb=19968 title_mb=2048 arena_mb=512 heap_mb=2048 dstorage_mb=1024 \
-             host_mb=15360 card_mb=4096 pipelines_mb=6144 pc_pools_mb=2048 host_other_mb=3072"
+             host_mb=15360 card_mb=4096 pipelines_mb=6144 pc_pools_mb=2048 host_other_mb=3072 host_modules_mb=300 \
+             host_heaps_mb=700 host_large_mb=9216 host_large_count=40"
         );
         // Without a walk, no owners; without hard faults, said so.
         let text = line(&now, &before, 5.0, None, None);
