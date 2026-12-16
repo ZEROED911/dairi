@@ -2811,6 +2811,7 @@ fn workers() -> bool {
                 .name(format!("larp-pipelines-{i}"))
                 .spawn(move || {
                     crate::host::disable_thread_power_throttling();
+                    crate::governor::register(crate::governor::Class::Background);
                     // Its blobs wait for room in the writers' queue; a
                     // title thread's do not (`super::blobs::queue`).
                     super::blobs::waits_for_room();

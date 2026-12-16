@@ -1927,6 +1927,7 @@ mod early {
         let (max_render, max_upscale) = (ctx.max_render, ctx.max_upscale);
         let slots = (ctx.feature.clone(), ctx.rr_feature.clone());
         let spawned = std::thread::Builder::new().name("larp-dlss-early".into()).spawn(move || {
+            crate::governor::register(crate::governor::Class::Background);
             make_all(flags, max_render, max_upscale, &slots.0, &slots.1);
             BUSY.store(false, Relaxed);
         });

@@ -1174,6 +1174,12 @@ pub extern "system" fn CreateThread(
     let bind_before_start = bound_to().is_some();
     let host_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
     let thread = create(attributes, stack, start, parameter, host_flags, id);
+    if !thread.is_null() {
+        // Frame-critical to the CPU governor, and named \"title\" in the
+        // hitch lines when the title gives it no name.
+        let thread_id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+        larp_gpu::governor::note_title_thread(thread_id);
+    }
     if thread.is_null() {
         if let Some(wrapped) = wrapped {
             // SAFETY: Windows did not create a thread to take ownership.

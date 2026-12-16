@@ -1104,6 +1104,12 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
 /// it wrote), the lists of that submission, and since when ([`now_us`]).
 static SUBMITTING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Whether the submitting thread is preparing a submission now (the CPU
+/// governor's "the frame is being prepared", `crate::governor`).
+pub(crate) fn preparing() -> bool {
+    SUBMITTING[0].load(Ordering::Relaxed) == 1
+}
+
 fn submitting(phase: u64, lists: usize) {
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);
@@ -1942,6 +1948,10 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("pressure_given_mb", crate::pressure::summary()[1] >> 20),
         ("cpu_private_mb_most", crate::pressure::summary()[2] >> 20),
         ("ws_floor_mb_most", crate::wsfloor::most() >> 20),
+        ("governor_yields", crate::governor::summary()[0]),
+        ("governor_yield_most_us", crate::governor::summary()[1]),
+        ("governor_background_cpu_ms", crate::governor::summary()[2]),
+        ("governor_frame_cpu_ms", crate::governor::summary()[3]),
     ]
 }
 
@@ -18758,7 +18768,11 @@ mod mips_retire_batch_tests {
                 "pressure_lines",
                 "pressure_given_mb",
                 "cpu_private_mb_most",
-                "ws_floor_mb_most"
+                "ws_floor_mb_most",
+                "governor_yields",
+                "governor_yield_most_us",
+                "governor_background_cpu_ms",
+                "governor_frame_cpu_ms"
             ]
         );
         let s = super::SessionStats::new();

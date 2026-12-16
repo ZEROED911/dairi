@@ -296,7 +296,14 @@ fn retire_uploads(heaps: Vec<Heap>) {
     let worker = REAPER.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("larp-upload-release".into())
-            .spawn(move || rx.into_iter().for_each(release_all)).ok().map(|_| tx)
+            .spawn(move || {
+                // Measured only: never paced, its queue of one runs inline
+                // on the title's thread when full.
+                crate::governor::register(crate::governor::Class::Background);
+                rx.into_iter().for_each(release_all)
+            })
+            .ok()
+            .map(|_| tx)
     });
     match worker {
         Some(tx) => match tx.try_send(heaps) {

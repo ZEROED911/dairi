@@ -1,0 +1,319 @@
+//! Which threads the processors go to while a frame is prepared.
+//!
+//! The v2.4 playtest was held back by the CPU on a PC 92% busy: its hitches
+//! found up to 25 threads ready to run and none running ("who held it":
+//! `ready_most=25`), and the busiest threads had no name. Raising the
+//! frame's threads above the rest only moves the queue: the threads that
+//! wait for them (the title's job workers) fall behind instead. What helps is
+//! fewer of our own threads asking for a processor at the moment the frame
+//! needs them all.
+//!
+//! * Every thread says what it is ([`register`]): frame-critical (the
+//!   title's threads, made through the layer's `CreateThread`, and ours that
+//!   the frame waits on), near-frame (ours that the next frame needs soon:
+//!   the list workers) and background (streaming ahead, pipelines built
+//!   ahead, upload release).
+//! * A thread of its own (`larp-governor`) reads, ten times a second, how
+//!   many processors are idle (the system's idle time), and once a second
+//!   how many processors the frame-critical threads used ([`demand`], their
+//!   processor time over the second, rounded up), and the background ones.
+//! * A background worker, between two pieces of work, asks [`pace`]: while
+//!   the submission is being prepared and fewer processors are idle than
+//!   the frame-critical threads use, or the worker is past
+//!   [`workers_for`] (the PC's processors less the frame's demand), it waits
+//!   until the preparing ends, at most [`YIELD_MOST`]. Work the title waits
+//!   for never comes here (a blocked read, a pipeline a draw needs).
+//! * Every five seconds a line says the background's and the frame's
+//!   processor ms, the yields and the longest one.
+//!
+//! `DAIRI_GOVERNOR=0` turns the waits off (the measure and the line stay).
+
+use std::cell::Cell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+/// What a thread is to the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Class {
+    /// The frame waits for it: the title's threads, the submitting thread.
+    FrameCritical,
+    /// The next frame needs it soon: the list workers.
+    NearFrame,
+    /// Work ahead of need: streaming ahead, pipelines built ahead.
+    Background,
+}
+
+/// The longest one wait of a background worker.
+pub const YIELD_MOST: Duration = Duration::from_millis(4);
+
+/// Threads registered at most; past it a thread is not measured.
+const MOST: usize = 1024;
+
+/// Between two readings of idle processors.
+const LOOK: Duration = Duration::from_millis(100);
+
+static REGISTRY: Mutex<Vec<(u32, Class)>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static MINE: Cell<Option<Class>> = const { Cell::new(None) };
+}
+
+/// Processors idle in the last [`LOOK`], tenths.
+static FREE_TENTHS: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Processors the frame-critical threads used in the last second, rounded up.
+static DEMAND: AtomicU32 = AtomicU32::new(0);
+/// Yields, their microseconds, the longest one; for the five-second line
+/// (taken) and the session (kept).
+static YIELDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SESSION: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+fn wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_GOVERNOR"))
+}
+
+fn cpus() -> u32 {
+    std::thread::available_parallelism().map_or(4, |n| n.get() as u32)
+}
+
+/// Registers the calling thread, once (a second call changes its class).
+pub fn register(class: Class) {
+    MINE.with(|m| m.set(Some(class)));
+    // SAFETY: a plain query of the calling thread.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    put(id, class);
+    start();
+}
+
+/// A thread the title's image made (the layer's `CreateThread`): frame-critical.
+pub fn note_title_thread(id: u32) {
+    if id != 0 {
+        put(id, Class::FrameCritical);
+        TITLE.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        start();
+    }
+}
+
+static TITLE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Whether the title's image made the thread (for the hitch lines' names).
+pub(crate) fn is_title_thread(id: u32) -> bool {
+    TITLE.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+}
+
+fn put(id: u32, class: Class) {
+    let mut r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = r.iter_mut().find(|e| e.0 == id) {
+        entry.1 = class;
+    } else if r.len() < MOST {
+        r.push((id, class));
+    }
+}
+
+/// How many workers a pool of `configured` may run while a frame is
+/// prepared: the PC's processors less those the frame used, at least one.
+pub fn workers_for(cpus: u32, demand: u32, configured: usize) -> usize {
+    (cpus.saturating_sub(demand) as usize).clamp(1, configured.max(1))
+}
+
+/// The same, as measured now.
+pub fn allowed_workers(configured: usize) -> usize {
+    workers_for(cpus(), DEMAND.load(Relaxed), configured)
+}
+
+/// Whether a background worker waits: only while the submission is being
+/// prepared, and then if it is past the workers allowed or fewer
+/// processors are idle than the frame-critical threads use.
+pub fn should_yield(preparing: bool, free_tenths: u32, demand: u32, worker: usize, allowed: usize) -> bool {
+    preparing && (worker >= allowed || free_tenths < demand.saturating_mul(10))
+}
+
+/// From a background worker between two pieces of work: `worker` is its
+/// place in its pool of `configured`. Waits while [`should_yield`] holds,
+/// at most [`YIELD_MOST`]; counted.
+pub fn pace(worker: usize, configured: usize) {
+    if !wanted() || !crate::host::preparing() {
+        return;
+    }
+    let ask = || {
+        should_yield(
+            crate::host::preparing(),
+            FREE_TENTHS.load(Relaxed),
+            DEMAND.load(Relaxed),
+            worker,
+            allowed_workers(configured),
+        )
+    };
+    if !ask() {
+        return;
+    }
+    let began = Instant::now();
+    while began.elapsed() < YIELD_MOST && ask() {
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    let us = began.elapsed().as_micros() as u64;
+    YIELDS[0].fetch_add(1, Relaxed);
+    YIELDS[1].fetch_add(us, Relaxed);
+    YIELDS[2].fetch_max(us, Relaxed);
+    SESSION[0].fetch_add(1, Relaxed);
+    SESSION[1].fetch_max(us, Relaxed);
+}
+
+/// The summary's `governor_yields`, `governor_yield_most_us`,
+/// `governor_background_cpu_ms`, `governor_frame_cpu_ms`.
+pub(crate) fn summary() -> [u64; 4] {
+    std::array::from_fn(|i| SESSION[i].load(Relaxed))
+}
+
+fn start() {
+    if STARTED.swap(true, Relaxed) {
+        return;
+    }
+    if std::thread::Builder::new().name("larp-governor".into()).spawn(run).is_err() {
+        STARTED.store(false, Relaxed);
+    }
+}
+
+/// A thread's processor time so far, in microseconds (0 if it is gone).
+fn cpu_us(id: u32) -> u64 {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a handle opened and closed here; plain queries.
+    unsafe {
+        let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id);
+        if handle.is_null() {
+            return 0;
+        }
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut a, mut b, mut kernel, mut user) = (zero, zero, zero, zero);
+        let ok = GetThreadTimes(handle, &mut a, &mut b, &mut kernel, &mut user) != 0;
+        CloseHandle(handle);
+        if !ok {
+            return 0;
+        }
+        let t = |f: FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+        (t(kernel) + t(user)) / 10
+    }
+}
+
+/// The system's idle and wall time so far, 100 ns.
+fn idle_now() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut idle, mut kernel, mut user) = (zero, zero, zero);
+    // SAFETY: plain queries into locals.
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0;
+    ok.then(|| u64::from(idle.dwHighDateTime) << 32 | u64::from(idle.dwLowDateTime))
+}
+
+/// Processors that `used_us` of processor time over `wall_us` kept busy,
+/// rounded up.
+pub fn demand_of(used_us: u64, wall_us: u64) -> u32 {
+    if wall_us == 0 { 0 } else { used_us.div_ceil(wall_us) as u32 }
+}
+
+fn run() {
+    let mut last: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut idle_before = idle_now();
+    let mut look_at = Instant::now();
+    let mut second = Instant::now();
+    let mut five = Instant::now();
+    let mut by_class_5s = [0u64; 3];
+    loop {
+        std::thread::sleep(LOOK);
+        if let (Some(before), Some(now)) = (idle_before, idle_now()) {
+            let wall = look_at.elapsed().as_nanos() as u64 / 100;
+            if wall > 0 {
+                FREE_TENTHS.store((now.saturating_sub(before) * 10 / wall) as u32, Relaxed);
+            }
+            idle_before = Some(now);
+        }
+        look_at = Instant::now();
+        if second.elapsed() < Duration::from_secs(1) {
+            continue;
+        }
+        let wall_us = second.elapsed().as_micros() as u64;
+        second = Instant::now();
+        let threads: Vec<(u32, Class)> = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut by_class = [0u64; 3];
+        let mut gone = Vec::new();
+        for (id, class) in threads {
+            let now = cpu_us(id);
+            if now == 0 {
+                gone.push(id);
+                continue;
+            }
+            let before = last.insert(id, now).unwrap_or(now);
+            by_class[class as usize] += now.saturating_sub(before);
+        }
+        if !gone.is_empty() {
+            REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| !gone.contains(&e.0));
+            for id in &gone {
+                last.remove(id);
+            }
+        }
+        DEMAND.store(demand_of(by_class[Class::FrameCritical as usize], wall_us), Relaxed);
+        SESSION[2].fetch_add(by_class[Class::Background as usize] / 1000, Relaxed);
+        SESSION[3].fetch_add(by_class[Class::FrameCritical as usize] / 1000, Relaxed);
+        for k in 0..3 {
+            by_class_5s[k] += by_class[k];
+        }
+        if five.elapsed() >= Duration::from_secs(5) {
+            five = Instant::now();
+            let yields = YIELDS[0].swap(0, Relaxed);
+            let yield_us = YIELDS[1].swap(0, Relaxed);
+            let longest = YIELDS[2].swap(0, Relaxed);
+            tracing::info!(
+                background_cpu_ms = by_class_5s[Class::Background as usize] / 1000,
+                frame_cpu_ms = by_class_5s[Class::FrameCritical as usize] / 1000,
+                near_frame_cpu_ms = by_class_5s[Class::NearFrame as usize] / 1000,
+                demand_cpus = DEMAND.load(Relaxed),
+                free_cpus = format_args!("{:.1}", FREE_TENTHS.load(Relaxed) as f32 / 10.0),
+                yields,
+                yield_ms = format_args!("{:.1}", yield_us as f64 / 1e3),
+                longest_yield_ms = format_args!("{:.1}", longest as f64 / 1e3),
+                on = wanted(),
+                "governor: the last 5 s"
+            );
+            by_class_5s = [0; 3];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workers_follow_the_processors_the_frame_leaves() {
+        // 16 processors, the frame used 6: 10 of a pool of 12 may run.
+        assert_eq!(workers_for(16, 6, 12), 10);
+        // Never more than the pool, never fewer than one.
+        assert_eq!(workers_for(16, 0, 4), 4);
+        assert_eq!(workers_for(8, 12, 4), 1);
+    }
+
+    #[test]
+    fn a_background_worker_waits_only_while_the_frame_is_prepared_and_short_of_processors() {
+        // Not preparing: never.
+        assert!(!should_yield(false, 0, 8, 9, 1));
+        // Preparing, plenty idle, within the allowed: no.
+        assert!(!should_yield(true, 60, 4, 0, 4));
+        // Preparing, 2.5 idle, the frame uses 4: yes.
+        assert!(should_yield(true, 25, 4, 0, 4));
+        // Preparing, past the allowed workers: yes.
+        assert!(should_yield(true, 60, 4, 4, 4));
+    }
+
+    #[test]
+    fn demand_is_processor_time_over_wall_time_rounded_up() {
+        assert_eq!(demand_of(0, 1_000_000), 0);
+        assert_eq!(demand_of(1, 1_000_000), 1);
+        assert_eq!(demand_of(5_500_000, 1_000_000), 6);
+        assert_eq!(demand_of(5, 0), 0);
+    }
+}

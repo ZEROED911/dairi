@@ -713,7 +713,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 let kept = i >= workers - reserved;
                 std::thread::Builder::new()
                     .name(if kept { format!("dstorage {i} blocked") } else { format!("dstorage {i}") })
-                    .spawn(move || work(scheduler, kept))
+                    .spawn(move || work(scheduler, kept, i, workers - reserved))
                     .is_ok()
             })
             .count();
@@ -797,7 +797,14 @@ fn reserved_workers(workers: usize) -> usize {
 
 /// A worker: runs the next read of the most deserving queue; one kept for
 /// blocked reads (`reserved`) runs only those.
-fn work(scheduler: &'static Scheduler, reserved: bool) {
+fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usize) {
+    // A worker kept for blocked reads serves the title's waits; the others
+    // read ahead (`larp_gpu::governor`).
+    larp_gpu::governor::register(if reserved {
+        larp_gpu::governor::Class::FrameCritical
+    } else {
+        larp_gpu::governor::Class::Background
+    });
     // Isolate bulk decompression onto E-cores / secondary L3 domain and
     // BELOW_NORMAL priority (opt-out via `DAIRI_BG_PRIORITY=normal`) so
     // streaming bursts never preempt `larp-relay` or title render threads.
@@ -832,6 +839,11 @@ fn work(scheduler: &'static Scheduler, reserved: bool) {
         // dstorage_urgent_reads_late), so the class alone raised them all.
         if let Some(urgent) = crate::modules::placement::worker_urgency(reserved, Some(job.blocked), false) {
             crate::modules::placement::set_background_urgent(urgent);
+        }
+        // A read ahead of need gives the processors to the frame while it
+        // is prepared and short of them; a blocked read never waits here.
+        if !job.blocked {
+            larp_gpu::governor::pace(index, ahead);
         }
         let waited = job.queued.elapsed();
         stats::started(job.queued);

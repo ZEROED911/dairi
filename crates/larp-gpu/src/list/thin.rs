@@ -1323,6 +1323,7 @@ fn start() {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
+            crate::governor::register(crate::governor::Class::NearFrame);
             if fast_cores {
                 crate::host::frame_thread();
             }

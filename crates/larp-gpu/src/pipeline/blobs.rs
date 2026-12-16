@@ -1037,12 +1037,15 @@ fn send(job: Job) -> bool {
                 // for its pipelines, so the queue they fill is written as
                 // fast; below the title's threads in play
                 // (`super::make::sync_worker_priority`).
+                crate::governor::register(crate::governor::Class::Background);
                 let mut current_bulk = None;
                 super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
                 run_writer(
                     jobs,
                     &CREATED_WANTED,
                     |name, blob, replace| {
+                        // A blob goes to the disk cache: nothing waits for it.
+                        crate::governor::pace(i, count);
                         super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
                         if let Some(dir) = entries() {
                             write(dir, disk_index(dir), &name, &blob, replace);
