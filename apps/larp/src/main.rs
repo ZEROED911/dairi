@@ -225,7 +225,13 @@ enum Command {
     /// Put NVIDIA's shader heap setting into this program's driver profile
     /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
-    Nvprofile,
+    Nvprofile {
+        /// Also set this program's power management mode: `max` (prefer
+        /// maximum performance) or the value to put back (said before as
+        /// `power_before=`).
+        #[arg(long, value_name = "MODE")]
+        power: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -307,7 +313,8 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
-        Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::Nvprofile { power: None } => std::process::exit(larp_hle::nvprofile::command()),
+        Command::Nvprofile { power: Some(power) } => std::process::exit(larp_hle::nvprofile::power_command(&power)),
     }
 }
 

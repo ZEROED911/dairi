@@ -57,6 +57,13 @@ const GET_SETTING: u32 = 0x73BF_8338;
 const SETTING: u32 = 0x001A_BC0F;
 const BIT: u32 = 0x4000_0000;
 
+/// The driver's power management mode (`PREFERRED_PSTATE_ID`,
+/// `NvApiDriverSettings.h`) and its "prefer maximum performance" value
+/// (`PREFERRED_PSTATE_PREFER_MAX`); the launcher's "Maximum performance"
+/// asks for it ([`power_command`]).
+const POWER_SETTING: u32 = 0x1057_EB71;
+pub const POWER_PREFER_MAX: u32 = 1;
+
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
 
@@ -154,6 +161,8 @@ pub struct Done {
     /// The setting's value in the profile before, and now.
     pub before: u32,
     pub now: u32,
+    /// The power management mode before and now, where it was asked for.
+    pub power: Option<(u32, u32)>,
 }
 
 /// Why [`write`] did not finish: the step, and NVAPI's status where a call
@@ -254,7 +263,7 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
 
 /// Has the bit in the setting of this program's profile (the module's
 /// comment), through `api`.
-fn write(api: &Api) -> Result<Done, Refused> {
+fn write(api: &Api, power: Power) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
     let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
@@ -321,11 +330,62 @@ fn write(api: &Api) -> Result<Done, Refused> {
         // SAFETY: the session, the profile and the setting.
         ok(unsafe { (api.set_setting)(session.handle, profile, &mut *setting) }, "NvAPI_DRS_SetSetting")?;
     }
-    if added || now != before {
+    let power = match power {
+        Power::Keep => None,
+        Power::Set(wanted) => {
+            let mut setting = zeroed::<Setting>();
+            setting.version = crate::reflex::version::<Setting>();
+            // SAFETY: the session, the profile and an out structure.
+            let status = unsafe { (api.get_setting)(session.handle, profile, POWER_SETTING, &mut *setting) };
+            let had = match status {
+                0 if setting.kind == 0 => setting.current.dword,
+                0 => return Err(format!("the power setting is of type {}, not a DWORD", setting.kind).into()),
+                // Not in the profile nor inherited: the driver's default,
+                // `PREFERRED_PSTATE_OPTIMAL_POWER`.
+                SETTING_NOT_FOUND => 5,
+                _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting (power): status {status}"), status }),
+            };
+            if had != wanted {
+                let mut setting = zeroed::<Setting>();
+                setting.version = crate::reflex::version::<Setting>();
+                setting.id = POWER_SETTING;
+                setting.current.dword = wanted;
+                // SAFETY: the session, the profile and the setting.
+                ok(unsafe { (api.set_setting)(session.handle, profile, &mut *setting) }, "NvAPI_DRS_SetSetting (power)")?;
+            }
+            Some((had, wanted))
+        }
+    };
+    if added || now != before || power.is_some_and(|(had, wanted)| had != wanted) {
         // SAFETY: the session.
         ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
     }
-    Ok(Done { added, before, now })
+    Ok(Done { added, before, now, power })
+}
+
+/// What [`write`] does with the power management mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    /// Leaves it.
+    Keep,
+    /// Sets this value in the program's profile.
+    Set(u32),
+}
+
+/// `--power` of `larp nvprofile`: `max` ([`POWER_PREFER_MAX`]), or the
+/// value to put back (`0x5`, decimal or hex), as said before by
+/// `power_before=`.
+pub fn parse_power(text: &str) -> Option<Power> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("max") {
+        return Some(Power::Set(POWER_PREFER_MAX));
+    }
+    let value = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+        None => text.parse().ok()?,
+    };
+    // NVAPI's values are 0 to 5.
+    (value <= 5).then_some(Power::Set(value))
 }
 
 /// What [`ensure`] found or did.
@@ -344,6 +404,10 @@ pub enum Outcome {
 /// Has the bit in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
+    ensure_with(Power::Keep)
+}
+
+fn ensure_with(power: Power) -> Outcome {
     if crate::host::on_wine() {
         return Outcome::NotHere("under Wine, whose driver has no settings database".to_owned());
     }
@@ -351,8 +415,13 @@ pub fn ensure() -> Outcome {
         Ok(api) => api,
         Err(why) => return Outcome::NotHere(why),
     };
-    match write(&api) {
-        Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
+    match write(&api, power) {
+        Ok(Done { added: false, before, now, power }) if before == now && power.is_none_or(|(had, wanted)| had == wanted) => {
+            if let Some((had, _)) = power {
+                println!("power_before={had:#x}");
+            }
+            Outcome::Set(now)
+        }
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
     }
@@ -368,7 +437,7 @@ pub(crate) fn apply() {
         Outcome::Set(now) => {
             tracing::info!(%setting, value = format_args!("{now:#010x}"), "NVIDIA driver profile: the shader heap setting is set");
         }
-        Outcome::Written(Done { added, before, now }) => tracing::info!(
+        Outcome::Written(Done { added, before, now, .. }) => tracing::info!(
             %setting,
             before = format_args!("{before:#010x}"),
             now = format_args!("{now:#010x}"),
@@ -399,8 +468,27 @@ pub(crate) fn apply() {
 /// write needs administrator rights, 3 nothing to do here (no NVIDIA
 /// driver settings).
 pub fn command() -> i32 {
+    command_with(Power::Keep)
+}
+
+/// `larp nvprofile --power <max|value>`: [`command`], and the power
+/// management mode of this program's profile set too. The value it had is
+/// said first on its own line, `power_before=0x5`, for the launcher to put
+/// back ([`parse_power`]). Only this program's profile is changed: the
+/// mode holds while this program runs, and the rest of the PC keeps its own.
+pub fn power_command(power: &str) -> i32 {
+    match parse_power(power) {
+        Some(power) => command_with(power),
+        None => {
+            println!("NVIDIA driver profile: --power takes max or a value from 0 to 5, not {power:?}");
+            1
+        }
+    }
+}
+
+fn command_with(power: Power) -> i32 {
     let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
-    match ensure() {
+    match ensure_with(power) {
         Outcome::NotHere(why) => {
             println!("NVIDIA driver profile: nothing to set here ({why})");
             3
@@ -409,7 +497,11 @@ pub fn command() -> i32 {
             println!("NVIDIA driver profile: the shader heap setting is set for {path} ({SETTING:#010x} = {now:#010x})");
             0
         }
-        Outcome::Written(Done { added, before, now }) => {
+        Outcome::Written(Done { added, before, now, power }) => {
+            if let Some((had, wanted)) = power {
+                println!("power_before={had:#x}");
+                println!("NVIDIA driver profile: power management mode for {path}: {had:#x} -> {wanted:#x}");
+            }
             let profile = if added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
             println!(
                 "NVIDIA driver profile: the shader heap setting written for {path}{profile} ({SETTING:#010x}: \
@@ -426,5 +518,20 @@ pub fn command() -> i32 {
                 1
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Power, parse_power};
+
+    #[test]
+    fn the_power_argument_is_max_or_a_value_to_put_back() {
+        assert_eq!(parse_power("max"), Some(Power::Set(1)));
+        assert_eq!(parse_power(" MAX "), Some(Power::Set(1)));
+        assert_eq!(parse_power("0x5"), Some(Power::Set(5)));
+        assert_eq!(parse_power("0"), Some(Power::Set(0)));
+        assert_eq!(parse_power("6"), None);
+        assert_eq!(parse_power("fast"), None);
     }
 }
