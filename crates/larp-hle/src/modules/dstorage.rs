@@ -40,6 +40,7 @@ mod inflate_cache;
 mod scratch;
 mod stats;
 mod store;
+mod waits;
 
 use stats::{Phase, Served, Stamp};
 
@@ -375,6 +376,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
         // kept for such reads may start one. Taken under the lock, so a
         // worker that looked before the flag was set is waiting already.
         let lanes = scheduler.lock();
+        waits::asked(lanes.moved_up(this, index));
         scheduler.wake(&lanes);
     }
     result
@@ -473,9 +475,16 @@ struct Lanes {
     next_id: u64,
     /// Submission order over all queues.
     next_seq: u64,
-    /// Bytes of staging held by running requests, and the limit.
+    /// Bytes of staging held by running requests, and the limit for the
+    /// reads the title is blocked on.
     staged: u64,
     staging: u64,
+    /// Of `staged`, the bytes held by reads ahead of need, and their own
+    /// limit (half the staging buffer): a burst of reads ahead never
+    /// leaves a blocked read waiting for staging space, which blocked reads
+    /// have a full buffer's worth of to themselves.
+    staged_ahead: u64,
+    ahead_staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
@@ -489,7 +498,16 @@ struct Lanes {
     /// A lane whose oldest read waited this long offers it next, newest
     /// first or not ([`Lane::next_read`]).
     oldest_first_after: std::time::Duration,
+    /// A blocked read that waited this long goes before the other blocked
+    /// reads ([`BLOCKED_AGED`]).
+    blocked_aged: std::time::Duration,
 }
+
+/// A read the title is blocked on that has waited this long goes before
+/// every other blocked read, oldest first: the summary counts a read this
+/// late (`larp_gpu::note_dstorage_read`). Younger blocked reads go those of
+/// the status nearest done first ([`Lane::blocked_left`]).
+const BLOCKED_AGED: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// A read no status the title waits on covers, older than this, goes
 /// before newer ones of its queue: the summary's queue wait target is a
@@ -620,28 +638,39 @@ fn slots_override(value: Option<&str>) -> Option<usize> {
     larp_gpu::env_value_unquoted(value?).parse::<usize>().ok().filter(|n| (1..=16).contains(n))
 }
 
-/// A counting gate over the decodes ([`decode_slots`]).
+/// A counting gate over the decodes ([`decode_slots`]): a decode for a
+/// read the title is blocked on takes the next free slot before any read
+/// ahead waiting for one.
 struct Slots {
-    free: Mutex<usize>,
+    /// Free slots, and decodes for blocked reads waiting for one.
+    free: Mutex<(usize, usize)>,
     freed: Condvar,
 }
 
 impl Slots {
     const fn new(n: usize) -> Self {
-        Slots { free: Mutex::new(n), freed: Condvar::new() }
+        Slots { free: Mutex::new((n, 0)), freed: Condvar::new() }
     }
 
-    fn take(&self) -> SlotHeld<'_> {
+    /// Whether a decode may take a slot now: one is free, and a read ahead
+    /// leaves it to any blocked read waiting.
+    fn may_take(free: usize, blocked_waiting: usize, blocked: bool) -> bool {
+        free > 0 && (blocked || blocked_waiting == 0)
+    }
+
+    fn take(&self, blocked: bool) -> SlotHeld<'_> {
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        if *free == 0 {
+        if !Self::may_take(free.0, free.1, blocked) {
             // A decode waits for a slot: counted for the session summary.
             let waiting = std::time::Instant::now();
-            while *free == 0 {
+            free.1 += usize::from(blocked);
+            while !Self::may_take(free.0, free.1, blocked) {
                 free = self.freed.wait(free).unwrap_or_else(|e| e.into_inner());
             }
+            free.1 -= usize::from(blocked);
             larp_gpu::note_dstorage_slot_wait(waiting.elapsed());
         }
-        *free -= 1;
+        free.0 -= 1;
         SlotHeld(self)
     }
 }
@@ -651,9 +680,17 @@ struct SlotHeld<'a>(&'a Slots);
 
 impl Drop for SlotHeld<'_> {
     fn drop(&mut self) {
-        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        self.0.freed.notify_one();
+        self.0.free.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
+        // Blocked decodes and reads ahead wait on the one condition: all
+        // look, the blocked one takes it.
+        self.0.freed.notify_all();
     }
+}
+
+thread_local! {
+    /// Whether this worker's read is one the title is blocked on, for its
+    /// decode slot ([`Slots::take`]).
+    static DECODING_BLOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The decode slots, sized when the workers start ([`scheduler`]); until
@@ -662,7 +699,7 @@ static DECODE: OnceLock<Slots> = OnceLock::new();
 
 /// Holds a decode slot for an inflate or an unpack ([`decode_slots`]).
 fn decode_slot() -> Option<SlotHeld<'static>> {
-    DECODE.get().map(Slots::take)
+    DECODE.get().map(|slots| slots.take(DECODING_BLOCKED.get()))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -679,12 +716,15 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    staged_ahead: 0,
+                    ahead_staging: STAGING / 2,
                     starved: false,
                     blocked: None,
                     clock: [0; 4],
                     now: 0,
                     lane_now: [0; 4],
                     oldest_first_after: OLDEST_FIRST_AFTER,
+                    blocked_aged: BLOCKED_AGED,
                 }),
                 work: Condvar::new(),
                 blocked_work: Condvar::new(),
@@ -734,6 +774,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         } else {
             tracing::info!(workers = started, kept_for_blocked_reads = reserved, decode_slots = slots, "dstorage: workers");
         }
+        larp_gpu::on_every_report(waits::report);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -829,6 +870,7 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
         };
         // More to start: the next idle worker takes it.
         scheduler.wake(&lanes);
+        let asks = waits::asks();
         drop(lanes);
         // A read the title is blocked on runs above the title's NORMAL
         // threads while one of a bounded number of places is free, else at
@@ -843,9 +885,24 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
         // A read ahead of need gives the processors to the frame while it
         // is prepared and short of them; a blocked read never waits here.
         if !job.blocked {
-            larp_gpu::governor::pace(index, ahead);
+            larp_gpu::governor::pace_until(index, ahead, || waits::asks() != asks);
+        }
+        // The title began to wait on a status since this read was taken:
+        // if it is one of the reads before it, it is a blocked read now,
+        // promoted in place (its decode slot and priority too).
+        if !job.blocked && waits::asks() != asks {
+            let mut lanes = scheduler.lock();
+            if lanes.promote(&mut job) {
+                waits::promoted_running();
+                drop(lanes);
+                if let Some(urgent) = crate::modules::placement::worker_urgency(reserved, Some(true), false) {
+                    crate::modules::placement::set_background_urgent(urgent);
+                }
+            }
         }
         let waited = job.queued.elapsed();
+        waits::queued(job.blocked, waited);
+        DECODING_BLOCKED.set(job.blocked);
         stats::started(job.queued);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let result = execute(&job.request, job.into.as_ref());
@@ -948,22 +1005,49 @@ impl Lanes {
         }
 
         let clock = self.clock;
-        let staged = self.staged;
-        let staging = self.staging;
-        // On equal virtual time the higher class goes first.
-        let key = |l: &Lane, seq: u64, waits: bool| (!waits, clock[l.class], std::cmp::Reverse(l.class), l.clock, seq);
-        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+        let aged = self.blocked_aged;
+        let (staged, ahead) = (self.staged, self.staged_ahead);
+        let (staging, ahead_staging) = (self.staging, self.ahead_staging);
+        // Reads the title is blocked on first. Among them, one that has
+        // waited BLOCKED_AGED goes first, the oldest; else the read of the
+        // queue with the fewest reads left before the status the title
+        // waits on, so a status lands as soon as it can instead of every
+        // waited status creeping forward together (the weighted round robin
+        // spread the workers over all of them, and each waited the longest).
+        // The reads ahead go by the weighted round robin, on equal virtual
+        // time the higher class first.
+        let key = |l: &Lane, seq: u64, at: usize, waits: bool| {
+            let (young, order) = if !waits {
+                (false, 0)
+            } else {
+                let age = l.reads[at].2.elapsed();
+                if age >= aged {
+                    (false, u64::MAX - u64::try_from(age.as_micros()).unwrap_or(u64::MAX))
+                } else {
+                    (true, l.blocked_left() as u64)
+                }
+            };
+            (!waits, young, order, clock[l.class], std::cmp::Reverse(l.class), l.clock, seq)
+        };
+        let fits = |bytes: u64, waits: bool| {
+            if waits {
+                let held = staged - ahead;
+                held == 0 || held.saturating_add(bytes) <= staging
+            } else {
+                staged == 0 || (ahead.saturating_add(bytes) <= ahead_staging && staged.saturating_add(bytes) <= staging)
+            }
+        };
 
-        let (_, winner_id, winner_seq, winner_staging) = self
+        let (_, winner_id, winner_seq, winner_staging, winner_waits) = self
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
                 let (seq, at, waits) = l.next_read(after)?;
-                (waits || !reserved).then(|| (key(l, seq, waits), id, seq, staging_bytes(&l.reads[at].1)))
+                (waits || !reserved).then(|| (key(l, seq, at, waits), id, seq, staging_bytes(&l.reads[at].1), waits))
             })
-            .min_by_key(|&(k, _, _, _)| k)?;
+            .min_by_key(|e| e.0)?;
 
-        let id = if fits(winner_staging) {
+        let id = if fits(winner_staging, winner_waits) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
             }
@@ -982,20 +1066,24 @@ impl Lanes {
             if bypasses >= MAX_HOL_BYPASS {
                 self.starved = true;
                 stats::refused();
+                waits::refused(winner_waits);
                 return None;
             }
+            // A read ahead never passes a blocked read waiting for space.
             let Some(bypass_id) = self
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
                     let (seq, at, waits) = l.next_read(after)?;
-                    ((waits || !reserved) && fits(staging_bytes(&l.reads[at].1))).then_some((key(l, seq, waits), id))
+                    ((waits || !reserved) && (waits || !winner_waits) && fits(staging_bytes(&l.reads[at].1), waits))
+                        .then_some((key(l, seq, at, waits), id))
                 })
-                .min_by_key(|&(k, _)| k)
+                .min_by_key(|e| e.0)
                 .map(|(_, id)| id)
             else {
                 self.starved = true;
                 stats::refused();
+                waits::refused(winner_waits);
                 return None;
             };
             if let Some(blocked) = &mut self.blocked {
@@ -1010,6 +1098,9 @@ impl Lanes {
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
+        if !blocked {
+            self.staged_ahead += staging;
+        }
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -1028,7 +1119,54 @@ impl Lanes {
     }
 
     fn release_staging(&mut self, job: &mut Job) {
-        self.staged -= std::mem::take(&mut job.staging);
+        let bytes = std::mem::take(&mut job.staging);
+        self.give_back(bytes, job.blocked);
+    }
+
+    fn give_back(&mut self, bytes: u64, blocked: bool) {
+        self.staged -= bytes;
+        if !blocked {
+            self.staged_ahead -= bytes;
+        }
+    }
+
+    /// A read ahead a worker holds, not yet reading, that the title now
+    /// waits on becomes a blocked read in place: its staging moves to the
+    /// blocked reads' share. Whether it did.
+    fn promote(&mut self, job: &mut Job) -> bool {
+        if job.blocked {
+            return false;
+        }
+        let waited = self
+            .lanes
+            .get(&job.lane)
+            .and_then(Lane::blocked_before)
+            .is_some_and(|before| job.seq < before);
+        if waited {
+            job.blocked = true;
+            self.staged_ahead -= job.staging;
+        }
+        waited
+    }
+
+    /// Reads not started that the title's first ask of `index` of `array`
+    /// moved up: those before that status and after any status asked
+    /// before it.
+    fn moved_up(&self, array: Array, index: u32) -> usize {
+        for lane in self.lanes.values() {
+            let Some(&(seq, _)) = lane.statuses.iter().find(|(_, s)| s.array == array && s.index == index) else {
+                continue;
+            };
+            let since = lane
+                .statuses
+                .iter()
+                .filter(|(earlier, s)| *earlier < seq && s.waited())
+                .map(|&(earlier, _)| earlier)
+                .max()
+                .unwrap_or(0);
+            return lane.reads.partition_point(|r| r.0 < seq) - lane.reads.partition_point(|r| r.0 < since);
+        }
+        0
     }
 
     fn finish_with_signals(
@@ -1037,7 +1175,7 @@ impl Lanes {
         result: Result<(), HRESULT>,
         ready_signals: &mut Vec<FenceSignal>,
     ) {
-        self.staged -= job.staging;
+        self.give_back(job.staging, job.blocked);
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -1158,6 +1296,12 @@ impl Lane {
     /// last status entry the title asked for while pending.
     fn blocked_before(&self) -> Option<u64> {
         self.statuses.iter().rev().find(|(_, s)| s.waited()).map(|&(seq, _)| seq)
+    }
+
+    /// Reads not started before the status the title waits on (`reads`
+    /// stays in sequence order: reads leave from either end only).
+    fn blocked_left(&self) -> usize {
+        self.blocked_before().map_or(0, |before| self.reads.partition_point(|r| r.0 < before))
     }
 
     /// The read this lane offers next: its sequence number, its index in
@@ -2233,10 +2377,10 @@ mod queue_tests {
         assert_eq!(decode_slots(0, None), 1);
         // The gate built from it never makes a worker wait.
         let gate = Slots::new(decode_slots(12, None));
-        let held: Vec<_> = (0..12).map(|_| gate.take()).collect();
-        assert_eq!(*gate.free.lock().unwrap(), 0);
+        let held: Vec<_> = (0..12).map(|i| gate.take(i % 2 == 0)).collect();
+        assert_eq!(gate.free.lock().unwrap().0, 0);
         drop(held);
-        assert_eq!(*gate.free.lock().unwrap(), 12);
+        assert_eq!(gate.free.lock().unwrap().0, 12);
     }
 
     #[test]
@@ -2262,10 +2406,10 @@ mod queue_tests {
         let running: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
         let most: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
         let threads: Vec<_> = (0..12)
-            .map(|_| {
+            .map(|t| {
                 std::thread::spawn(move || {
                     for _ in 0..20 {
-                        let _held = slots.take();
+                        let _held = slots.take(t % 3 == 0);
                         let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                         most.fetch_max(now, Ordering::SeqCst);
                         std::thread::yield_now();
@@ -2278,7 +2422,7 @@ mod queue_tests {
             t.join().expect("a decoding thread");
         }
         assert!(most.load(Ordering::SeqCst) <= 3);
-        assert_eq!(*slots.free.lock().unwrap(), 3, "every slot given back");
+        assert_eq!(*slots.free.lock().unwrap(), (3, 0), "every slot given back, no blocked decode left waiting");
     }
 
     #[test]
@@ -2314,6 +2458,10 @@ mod queue_tests {
             next_seq: 0,
             staged: 0,
             staging,
+            // The reads ahead may take the whole buffer, as these tests of
+            // staging were written for.
+            staged_ahead: 0,
+            ahead_staging: staging,
             starved: false,
             blocked: None,
             clock: [0; 4],
@@ -2321,6 +2469,7 @@ mod queue_tests {
             lane_now: [0; 4],
             // Oldest first, as these tests of staging were written for.
             oldest_first_after: std::time::Duration::ZERO,
+            blocked_aged: BLOCKED_AGED,
         }
     }
 
@@ -2593,6 +2742,138 @@ mod queue_tests {
         // Nothing left: nobody is woken.
         assert_eq!(lanes.wanted(), (false, false));
         release(array);
+    }
+
+    /// Two queues the title waits on: one with three reads before its
+    /// status, one with one.
+    fn two_waited_queues() -> (Lanes, Array) {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(1, 16));
+        lanes.lanes.insert(2, Lane::new(1, 16));
+        let array = test_array(2);
+        for _ in 0..3 {
+            push_read(&mut lanes, 1, 4096);
+        }
+        push_status(&mut lanes, 1, array, 0);
+        push_read(&mut lanes, 2, 4096);
+        push_status(&mut lanes, 2, array, 1);
+        assert_eq!(status_result(array, 0), E_PENDING);
+        assert_eq!(status_result(array, 1), E_PENDING);
+        assert_eq!(lanes.moved_up(array, 0), 3);
+        assert_eq!(lanes.moved_up(array, 1), 1);
+        (lanes, array)
+    }
+
+    #[test]
+    fn of_the_blocked_reads_the_status_nearest_done_goes_first_unless_one_is_late() {
+        let (mut lanes, array) = two_waited_queues();
+        assert_eq!((lanes.lanes[&1].blocked_left(), lanes.lanes[&2].blocked_left()), (3, 1));
+        // The one read before queue 2's status first: it lands at once,
+        // instead of both statuses creeping forward a read at a time.
+        let first = lanes.start().expect("a blocked read");
+        assert_eq!((first.lane, first.blocked), (2, true));
+        lanes.finish(&first, Ok(()));
+        assert!(is_complete(array, 1));
+        for _ in 0..3 {
+            let next = lanes.start().expect("queue 1's reads");
+            assert_eq!((next.lane, next.blocked), (1, true));
+            lanes.finish(&next, Ok(()));
+        }
+        assert!(is_complete(array, 0));
+        release(array);
+
+        // Past the age bound the oldest blocked read goes first, however
+        // many its status still waits for.
+        let (mut lanes, array) = two_waited_queues();
+        lanes.blocked_aged = std::time::Duration::ZERO;
+        let oldest = lanes.start().expect("a blocked read");
+        assert_eq!((oldest.lane, oldest.seq), (1, 0));
+        lanes.finish(&oldest, Ok(()));
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        release(array);
+    }
+
+    #[test]
+    fn reads_ahead_hold_half_the_staging_and_never_pass_a_blocked_read_waiting_for_it() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.ahead_staging = 8 << 20;
+        lanes.lanes.insert(1, Lane::new(1, 16));
+        lanes.lanes.insert(2, Lane::new(1, 16));
+        // Reads ahead: 6 MiB starts, another 6 MiB would pass half.
+        push_read(&mut lanes, 2, 6 << 20);
+        push_read(&mut lanes, 2, 6 << 20);
+        let ahead = lanes.start().expect("6 MiB ahead fits");
+        assert!(!ahead.blocked);
+        assert_eq!((lanes.staged, lanes.staged_ahead), (6 << 20, 6 << 20));
+        assert!(lanes.start().is_none(), "past half the staging for reads ahead");
+        // A blocked 14 MiB read has the buffer's worth of its own.
+        let array = test_array(1);
+        push_read(&mut lanes, 1, 14 << 20);
+        push_status(&mut lanes, 1, array, 0);
+        assert_eq!(status_result(array, 0), E_PENDING);
+        let mut blocked = lanes.start().expect("the blocked read beside the reads ahead");
+        assert_eq!((blocked.lane, blocked.blocked), (1, true));
+        assert_eq!((lanes.staged, lanes.staged_ahead), (20 << 20, 6 << 20));
+        // A second blocked read that does not fit beside it waits, and no
+        // read ahead passes it in the meantime.
+        let second = test_array(1);
+        push_read(&mut lanes, 1, 4 << 20);
+        push_status(&mut lanes, 1, second, 0);
+        assert_eq!(status_result(second, 0), E_PENDING);
+        lanes.finish(&ahead, Ok(()));
+        push_read(&mut lanes, 2, 1 << 20);
+        assert!(lanes.start().is_none(), "a read ahead passed a blocked read waiting for space");
+        lanes.release_staging(&mut blocked);
+        assert_eq!((lanes.staged, lanes.staged_ahead), (0, 0));
+        let next = lanes.start().expect("the blocked read once space is back");
+        assert_eq!((next.lane, next.blocked), (1, true));
+        lanes.finish(&blocked, Ok(()));
+        lanes.finish(&next, Ok(()));
+        while let Some(job) = lanes.start() {
+            assert!(!job.blocked);
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!((lanes.staged, lanes.staged_ahead), (0, 0));
+        release(array);
+        release(second);
+    }
+
+    #[test]
+    fn a_read_ahead_held_by_a_worker_is_promoted_in_place_when_the_title_waits_on_it() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(1, 16));
+        let array = test_array(1);
+        push_read(&mut lanes, 1, 1 << 20);
+        let mut job = lanes.start().expect("a read ahead");
+        assert!(!job.blocked);
+        assert_eq!(lanes.staged_ahead, 1 << 20);
+        assert!(!lanes.promote(&mut job), "nothing waited on yet");
+        push_status(&mut lanes, 1, array, 0);
+        let asks = waits::asks();
+        assert_eq!(status_result(array, 0), E_PENDING);
+        assert!(waits::asks() > asks, "a first ask is counted");
+        assert!(lanes.promote(&mut job));
+        assert!(job.blocked);
+        assert_eq!((lanes.staged, lanes.staged_ahead), (1 << 20, 0));
+        assert!(!lanes.promote(&mut job), "once");
+        lanes.finish(&job, Ok(()));
+        assert_eq!((lanes.staged, lanes.staged_ahead), (0, 0));
+        assert!(is_complete(array, 0));
+        release(array);
+    }
+
+    #[test]
+    fn a_blocked_decode_takes_the_next_slot_before_reads_ahead() {
+        assert!(Slots::may_take(1, 0, false));
+        assert!(!Slots::may_take(1, 1, false), "a read ahead leaves the slot to a blocked decode");
+        assert!(Slots::may_take(1, 1, true));
+        assert!(!Slots::may_take(0, 0, true));
+        let slots = Slots::new(1);
+        let held = slots.take(true);
+        drop(held);
+        let _again = slots.take(false);
     }
 
     #[test]

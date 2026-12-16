@@ -135,11 +135,17 @@ pub fn should_yield(preparing: bool, free_tenths: u32, demand: u32, worker: usiz
 /// place in its pool of `configured`. Waits while [`should_yield`] holds,
 /// at most [`YIELD_MOST`]; counted.
 pub fn pace(worker: usize, configured: usize) {
+    pace_until(worker, configured, || false);
+}
+
+/// As [`pace`], ending the wait early once `stop` says so (a read ahead the
+/// title has begun to wait on).
+pub fn pace_until(worker: usize, configured: usize, stop: impl Fn() -> bool) {
     if !wanted() || !crate::host::preparing() {
         return;
     }
     let ask = || {
-        should_yield(
+        !stop() && should_yield(
             crate::host::preparing(),
             FREE_TENTHS.load(Relaxed),
             DEMAND.load(Relaxed),
