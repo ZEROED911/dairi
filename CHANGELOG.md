@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.5.1
+
+A fix for the freezes the 2.5.0 playtest showed: 90 freezes of 2.5 to
+6.4 s, one every 37 s, each ending as the memory line was written.
+
+### Fixed
+- **The memory line froze the game.** 2.5.0 added `host_heaps_mb`, read
+  with `HeapSummary` once a walk (every 30 s). That call holds each Windows
+  heap's lock while it walks the heap, so every thread that allocates from
+  it, the title's and the driver's, waited. With 6 GB in the heaps the
+  waits grew from 2.5 s to 6.4 s over the session. The figure is gone from
+  the line; the walk of the address space stays (it was in 2.4.0 too,
+  without freezes).
+- **The CPU governor's waits ran far past 4 ms.** A wait slept half a
+  millisecond at a time, and a sleep lasts at least a timer tick, longer
+  for a below-normal thread on a busy PC: waits reached 28 ms in ordinary
+  play and 99 ms at most. Now no sleep begins that could end past the 4 ms
+  budget.
+
+### To check in the next playtest
+- No `frame interval exceeded threshold` of a second or more lined up
+  with a `memory:` line; `severe_hitches` back near 2.4.0's (23).
+- `governor: the last 5 s` `longest_yield_ms` at 4 or so;
+  `governor_yield_most_us` in the summary near 4000 (a thread's late wake
+  on a full PC can still add a little).
+
 ## 2.5.0
 
 Nine fronts aimed at what the 2.4.0 playtest showed: the 10.5 s freeze
