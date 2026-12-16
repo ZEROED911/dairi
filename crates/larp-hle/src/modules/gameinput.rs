@@ -1070,11 +1070,23 @@ impl Hub {
             input_thread_priority();
             let mut began = Instant::now();
             loop {
-                if POLL_WAKE.wait(POLL) {
+                // Until the regular poll, or until just before the title's
+                // next read ([`padline`]).
+                let (from, at) = (now(), now().saturating_sub(began.elapsed().as_micros() as u64));
+                let (wait, timed) = padline::wait_us(
+                    from,
+                    at,
+                    padline::next_read(),
+                    POLL.as_micros() as u64,
+                    POLL_LEAST.as_micros() as u64,
+                );
+                if POLL_WAKE.wait(Duration::from_micros(wait)) {
                     let spacing = poll_spacing(began.elapsed());
                     if !spacing.is_zero() {
                         std::thread::sleep(spacing);
                     }
+                } else if timed {
+                    padline::timed_poll();
                 }
                 let gap = began.elapsed();
                 began = Instant::now();
