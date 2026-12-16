@@ -1,5 +1,108 @@
 # Changelog
 
+## 2.4.0
+
+Three changes of behaviour aimed at the freezes and the paging the last
+playtest showed, and two launcher checks. The title is not installed on
+the machine this was built on, so **no in-game effect below is
+measured**: each is marked UNMEASURED; what is tested is the policy each
+change follows (unit tests) and that the build and its checks pass.
+
+### Found (from the last playtest's log)
+- **The freezes wait on streaming, and streaming waits for a CPU.** The
+  longest DirectStorage read the title was blocked on took 575 ms, and
+  573 ms of that was waiting for a worker to start it
+  (`dstorage_queue_most_ms`); of 809,101 reads the title was waiting on,
+  581,297 found it already blocked. The reads were not slow; their
+  workers, at NORMAL priority, took turns with up to 37 ready threads of
+  the process.
+- **The faults are not disk reads.** 16,000 to 72,000 page faults a
+  second with `hard_faults_per_s=0` while 4 to 5.6 GB of RAM stayed free.
+  They are either pages Windows took out of the game's working set and
+  handed back on the next touch, or fresh pages being zeroed; no counter
+  in the log tells the two apart. The working-set floor below aims at the
+  first only. The 6.8 s freeze at load-in faulted 483,743 pages (cause
+  `Paging`).
+- Long frames are mostly the title's own time (`unaccounted` 100 to
+  150 ms of 150 to 300 ms frames), held by starvation (39), the
+  presenting thread (51) and paging (9).
+
+### Changes of behaviour
+- **Reads the title is blocked on run above the title's threads.** A
+  DirectStorage worker serving a read that a title thread sleeps on now
+  runs at ABOVE_NORMAL instead of NORMAL, so it starts and decodes ahead
+  of the busy render and translator threads. At most a quarter of the
+  logical processors (two at least; four on 16 threads) are raised at
+  once, so a burst of blocked reads cannot take every core from the
+  frame; past that a blocked read runs at NORMAL as before. A worker
+  that runs out of work gives its place back. Background reads stay
+  BELOW_NORMAL. `DAIRI_BLOCKED_READS=normal` keeps 2.3.0's priorities
+  for blocked reads (NORMAL).
+- **The workers kept for blocked reads wait above the title's threads.**
+  The one worker in six that starts only blocked reads (since 2.2) used
+  to sleep at BELOW_NORMAL like the rest. Woken for a blocked read, it
+  first queued at that priority behind the title's NORMAL threads (up to
+  37 ready) before it could raise itself, which is most likely where
+  the 573 ms waits for a worker went. It now takes its place above the
+  title's threads when it starts and keeps it while idle. That place
+  counts against the same bound, so on a PC with few places the other
+  workers' blocked reads may run at NORMAL. A kept worker that finds no
+  place free waits at NORMAL and tries again with each read.
+- **A read wakes one worker, not all of them.** Every submit and every
+  first ask of a pending status woke the whole pool (12 workers on both
+  playtest PCs). Most found nothing to do and went back to sleep, after
+  taking a turn on an already crowded processor. Now each such event
+  wakes at most one worker, plus one kept for blocked reads when a
+  blocked read waits. A worker that starts a read wakes the next one
+  when more are waiting, so a burst still spreads over the pool.
+  Tested: the priorities, the bound across kept and other workers
+  together (10,000 random starts, reads and idles), that a kept worker
+  stays above while idle, and which workers each state of the queues
+  wakes. In-game effect on the late reads and the freezes: UNMEASURED.
+- **A working-set floor.** With each memory line (every 5 s) the process
+  asks Windows to keep seven eighths of its working set in RAM before
+  others' pages: a soft minimum (Windows still trims below it when the PC
+  itself runs short), at most half the RAM and never more than leaves
+  10 GB to the rest of the PC (16 GB on a 32 GB PC, 6 GB on a 16 GB PC,
+  none on 8 GB). While less than 1 GB of RAM is free the floor steps down by a
+  quarter a line. It commits no memory. New summary count
+  `ws_floor_mb_most`. `DAIRI_WS_FLOOR=0` turns it off. Dropping the
+  floor lowers only the minimum: on the build machine, lowering the
+  maximum back to Windows' default trimmed a 155 MB working set to 18 MB
+  at once, while lowering only the minimum trimmed nothing (both
+  measured with the same calls the runtime makes). Tested: the floor's
+  sizes, caps and step-down, and that it never asks for an empty working
+  set. In-game effect on the soft faults and the paging hitches:
+  UNMEASURED.
+- **The allocator waits a second before giving back freed pages on PCs
+  with 24 GB or more** (200 ms below, as in 2.3.0). A page given back and
+  used again is committed and zeroed again, a fault each time; with RAM
+  to spare the page now waits 1000 ms (the allocator's own default). When
+  free commit runs short the pressure governor of 2.3.0 still gives every
+  free page back at once. Tested: the delay by RAM. In-game effect:
+  UNMEASURED.
+
+### Launcher
+- **Windows power plan** check: Power saver holds the processor's clocks
+  down, and the game's frames wait on the processor; the check warns and
+  offers to switch to Balanced (no administrator prompt). The plan is
+  read by its GUID, so it works in every Windows language.
+- **Windows Game Mode** check: warns when it is turned off and offers to
+  turn it back on (no administrator prompt).
+- Both checks have Arabic text.
+
+### Not done, and why
+- **A lighter hitch watcher**: 2.3.0 already spaces its looks out as a
+  long frame goes on; nothing new in the log to act on.
+- **A general CPU gate for the layer's helper threads**: the texture and
+  mip pools do the work inline on the caller when their queue is full, so
+  a gate there would move the work onto the frame instead of removing it.
+- **A different way of translating and submitting the title's commands**:
+  output equality cannot be shown without playing, and image quality must
+  not change.
+- GPU decompression: the data is zlib; DirectStorage's GPU path decodes
+  GDeflate only (as in 2.3.0).
+
 ## 2.3.0
 
 A build release: seven changes of behaviour in the runtime, each with a
