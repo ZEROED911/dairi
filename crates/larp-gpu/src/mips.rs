@@ -2000,7 +2000,12 @@ fn detile(
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        // Timed: what a piece the card detiles saves the CPU
+        // (`crate::cardline`).
+        let timed = std::time::Instant::now();
+        let detiled = crate::texture::detile_into(&r, bytes, data, &detile_parts);
+        crate::detile_gpu::cpu_timed(timed.elapsed().as_nanos() as u64, detile_parts.len() as u64);
+        if !detiled {
             add(NOT_DETILED, 1);
             continue;
         }

@@ -179,25 +179,48 @@ fn busy_ms(ticks: u64, hz: u64, frames: u64) -> f64 {
     ticks as f64 * 1e3 / hz as f64 / frames as f64
 }
 
+/// The card's busy time over a report ([`busy_take`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Busy {
+    /// Per host queue (graphics, compute): ms a frame and lists a frame.
+    pub(crate) queues: [(f64, f64); 2],
+    /// The wall-clock ms a frame over the same time (0 for the first).
+    pub(crate) frame_ms: f64,
+}
+
+impl Busy {
+    /// Both queues' busy ms a frame: an upper bound of the card's, as the
+    /// two may overlap.
+    pub(crate) fn card_ms(&self) -> f64 {
+        self.queues[0].0 + self.queues[1].0
+    }
+}
+
+/// When [`busy_take`] last took.
+static BUSY_TAKEN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
 /// The card's busy time since the last call, per host queue: ms a frame
 /// and lists a frame (`None` with it off or no frame presented). The
 /// graphics queue's goes to the summary.
-pub(crate) fn busy_take() -> Option<[(f64, f64); 2]> {
+pub(crate) fn busy_take() -> Option<Busy> {
     let frames = BUSY_FRAMES.swap(0, Ordering::Relaxed);
     let taken = [0, 1].map(|q| [0, 1].map(|i| BUSY[q][i].swap(0, Ordering::Relaxed)));
+    let now = std::time::Instant::now();
+    let since = BUSY_TAKEN.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
     if !busy() || frames == 0 {
         return None;
     }
     let host = crate::host::host()?;
-    let out = [0, 1].map(|q| {
+    let queues = [0, 1].map(|q| {
         let hz = host.queue_clock(q).map_or(0, |(_, hz)| hz);
         (busy_ms(taken[q][0], hz, frames), taken[q][1] as f64 / frames as f64)
     });
-    let us = (out[0].0 * 1e3) as u64;
+    let us = (queues[0].0 * 1e3) as u64;
     BUSY_SESSION[0].fetch_add(us, Ordering::Relaxed);
     BUSY_SESSION[1].fetch_add(1, Ordering::Relaxed);
     BUSY_SESSION[2].fetch_max(us, Ordering::Relaxed);
-    Some(out)
+    let frame_ms = since.map_or(0.0, |s| now.duration_since(s).as_secs_f64() * 1e3 / frames as f64);
+    Some(Busy { queues, frame_ms })
 }
 
 /// The summary's `card_frame_us_avg` and `card_frame_us_most`: the card's

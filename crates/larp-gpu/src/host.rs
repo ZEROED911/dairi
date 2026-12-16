@@ -1956,6 +1956,7 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("governor_frame_cpu_ms", crate::governor::summary()[3]),
         ("card_frame_us_avg", crate::cardzones::busy_summary()[0]),
         ("card_frame_us_most", crate::cardzones::busy_summary()[1]),
+        ("card_cpu_saved_ms", crate::cardline::saved_ms_total()),
     ]
 }
 
@@ -15659,9 +15660,11 @@ impl Meter {
             );
             // The card's own clock over the last 5 s (`crate::cardzones::busy`):
             // what "waiting for the card" is not, as late sends never wait.
-            let card = crate::cardzones::busy_take().map_or_else(
+            let busy = crate::cardzones::busy_take();
+            let card = busy.map_or_else(
                 || "off".to_owned(),
-                |[g, c]| {
+                |b| {
+                    let [g, c] = b.queues;
                     format!(
                         "graphics {:.2} ms in {:.1} lists, compute {:.2} ms in {:.1} lists, a frame over 5 s",
                         g.0, g.1, c.0, c.1
@@ -15675,6 +15678,7 @@ impl Meter {
                  busy (its clock): {card}",
                 making = crate::pipeline::making(),
             );
+            crate::cardline::report(busy);
             crate::cardzones::report();
             crate::submitzones::report();
             let every = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -18844,7 +18848,8 @@ mod mips_retire_batch_tests {
                 "governor_background_cpu_ms",
                 "governor_frame_cpu_ms",
                 "card_frame_us_avg",
-                "card_frame_us_most"
+                "card_frame_us_most",
+                "card_cpu_saved_ms"
             ]
         );
         let s = super::SessionStats::new();

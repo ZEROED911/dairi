@@ -112,6 +112,23 @@ const CPU_FORMAT: usize = 10;
 pub(crate) const CPU_FOOTPRINT: usize = 11;
 static DETILES: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
+/// The CPU's detiles of streamed pieces, timed: nanoseconds and pieces
+/// since the start ([`cpu_timed`]).
+static CPU_TIMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The CPU detiled `pieces` streamed pieces in `ns` nanoseconds.
+pub(crate) fn cpu_timed(ns: u64, pieces: u64) {
+    CPU_TIMED[0].fetch_add(ns, Ordering::Relaxed);
+    CPU_TIMED[1].fetch_add(pieces, Ordering::Relaxed);
+}
+
+/// The CPU's measured microseconds a streamed piece so far (`None` before
+/// the first timed one).
+pub(crate) fn cpu_us_a_piece() -> Option<f64> {
+    let [ns, pieces] = [0, 1].map(|i| CPU_TIMED[i].load(Ordering::Relaxed));
+    (pieces > 0).then(|| ns as f64 / 1e3 / pieces as f64)
+}
+
 /// A streamed piece went to compute ([`GPU`]) or the CPU ([`CPU`]).
 pub(crate) fn count(which: usize) {
     DETILES[which].fetch_add(1, Ordering::Relaxed);
