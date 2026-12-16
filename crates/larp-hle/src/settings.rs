@@ -245,7 +245,7 @@ fn env_from(s: &Setting, var_of: impl Fn(&str) -> Option<String>) -> Option<(Str
                 .filter(|v| v.is_finite() && (60.0..=110.0).contains(v))
                 .map(f64::round),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr | Target::ImageBoost | Target::FrameRateMatch => {
+        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr | Target::FrameRateMatch => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -295,7 +295,6 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerationMinBaseFps => larp_gpu::dlssfg::ask_min_base_fps(
             value.map_or(larp_gpu::dlssfg::DEFAULT_MIN_BASE_FPS, |v| v as u32),
         ),
-        Target::ImageBoost => larp_gpu::imageboost::ask(value.is_none_or(|v| v >= 0.5)),
         Target::FrameRateMatch => larp_gpu::fpsmatch::ask(value.is_some_and(|v| v >= 0.5)),
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
@@ -337,7 +336,6 @@ fn ours_status(target: Target) -> String {
         Target::FrameWarp => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
-        Target::ImageBoost => larp_gpu::imageboost::status(),
         Target::FrameRateMatch => larp_gpu::fpsmatch::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
@@ -370,6 +368,16 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// spamming `WARN` lines on every startup.
 fn is_legacy_ignored_key(key: &str) -> bool {
     larp_game::settings::retired(key)
+}
+
+fn player_settings(opts: &[Opt]) -> String {
+    let selected = |target| opts.iter().find(|o| o.def.target == target);
+    let upscaler = selected(Target::Upscaler);
+    let mode = selected(Target::UpscalerScale);
+    let backend = upscaler.and_then(|o| o.written().map(|v| o.number(v))).unwrap_or_else(|| "auto".into());
+    let scale = mode.and_then(Opt::written).unwrap_or(0.5);
+    let label = mode.map_or_else(|| "performance".into(), |o| o.number(scale));
+    format!("player settings: upscaler={backend} mode={label} scale={scale:.4} (ours never change them)")
 }
 
 pub fn load(path: PathBuf) {
@@ -463,6 +471,7 @@ pub fn load(path: PathBuf) {
         o.running = o.wanted;
         ours(o.def.target, o.written());
     }
+    tracing::info!("{}", player_settings(&opts));
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -690,7 +699,6 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::FrameGenerationMinBaseFps
-            | Target::ImageBoost
             | Target::FrameRateMatch
             | Target::TextureDetail
             | Target::FirstPerson
@@ -730,7 +738,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::FrameGenerationMinBaseFps
-            | Target::ImageBoost
             | Target::FrameRateMatch
             | Target::TextureDetail
             | Target::FirstPerson
@@ -1197,7 +1204,22 @@ mod tests {
         }
         assert!(names.contains("LARP_HDR") && names.contains("LARP_UPSCALER") && names.contains("LARP_REFLEX"));
         assert!(names.contains("LARP_TEXTURE_DETAIL") && names.contains("LARP_CROWD_DENSITY"));
-        assert!(names.contains("LARP_FRAME_RATE_MATCH") && names.contains("LARP_IMAGE_BOOST"));
+        assert!(names.contains("LARP_FRAME_RATE_MATCH") && !names.contains("LARP_IMAGE_BOOST"));
+    }
+
+    #[test]
+    fn reported_settings_follow_player_input_and_ignore_retired_controls() {
+        let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt {
+            def, wanted: None, running: None, queued: None, title: None, env: None,
+        }).collect();
+        assert!(player_settings(&opts).contains("mode=performance scale=0.5000"));
+        assert!(!opts.iter().any(|o| o.def.key == "image_boost"));
+        let o = opts.iter_mut().find(|o| o.def.key == "upscaler_mode").unwrap();
+        o.running = o.def.choices.iter().position(|c| c.text == "quality");
+        assert!(player_settings(&opts).contains("mode=quality scale=0.6667"));
+        let o = opts.iter_mut().find(|o| o.def.key == "upscaler_mode").unwrap();
+        o.env = Some(("0.71".to_owned(), 0.71));
+        assert!(player_settings(&opts).contains("scale=0.7100"));
     }
 
     #[test]

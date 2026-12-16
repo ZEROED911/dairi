@@ -52,8 +52,6 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
-    /// The image boost (`larp_gpu::imageboost`): 0 off, 1 on (default).
-    ImageBoost,
     /// The frame-rate match (`larp_gpu::fpsmatch`): 0 off (default), 1 on.
     FrameRateMatch,
     /// The title's frame rate under which frame generation pauses
@@ -104,7 +102,6 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::FrameGenerationMinBaseFps => Some("40"),
-            Target::ImageBoost => Some("on"),
             Target::FrameRateMatch => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
@@ -131,7 +128,6 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::FrameGenerationMinBaseFps
-            | Target::ImageBoost
             | Target::FrameRateMatch
             | Target::TextureDetail
             | Target::FirstPerson
@@ -373,7 +369,7 @@ const fn untested(
 /// drops them when it rewrites the file. Both read this one list (the
 /// launcher includes this file). `neural_rendering` was written by an
 /// earlier launcher and warned at every start (Machine B's log, twice).
-pub const RETIRED_KEYS: &[&str] = &["language", "exposure", "nvapi_cvv", "neural_rendering"];
+pub const RETIRED_KEYS: &[&str] = &["language", "exposure", "nvapi_cvv", "neural_rendering", "image_boost"];
 
 /// Whether `key` is one of [`RETIRED_KEYS`] (any case, spaces trimmed).
 pub fn retired(key: &str) -> bool {
@@ -554,16 +550,6 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE_MATCH"),
-    },
-    Setting {
-        key: "image_boost",
-        page: Page::Picture,
-        label: "Image boost when the card is idle",
-        about: "With DLSS: while the card's own clock shows it idle through most of a frame, the picture renders larger than the upscaler mode you chose, a step at a time up to native (DLAA), and steps back down when the card fills. Never below your choice. Each step re-makes the picture's targets once (a short pause). On by default.",
-        target: Target::ImageBoost,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: Some("LARP_IMAGE_BOOST"),
     },
     Setting {
         key: "reflex",
@@ -894,6 +880,9 @@ mod tests {
             assert!(!super::retired(def.key), "{} is an option and retired", def.key);
         }
         assert!(super::retired("neural_rendering"));
+        assert!(super::retired(" Image_Boost "));
+        assert_eq!(super::Target::FrameGeneration.layer_default(), Some("off"));
+        assert_eq!(super::Target::FrameRateMatch.layer_default(), Some("off"));
         assert!(super::retired(" Neural_Rendering "));
         assert!(!super::retired("frame_generation_min_base_fps"));
     }

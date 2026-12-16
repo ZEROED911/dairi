@@ -1375,6 +1375,6 @@ export default {
   "Max fps": "最高幀率",
   "Even frames first: frame-rate match and Reflex on, no frame generation.": "均勻幀優先：開啟幀率配合與 Reflex，不使用幀生成。",
   "The defaults.": "預設設定。",
-  "Frame generation auto, Reflex boost, image boost off.": "幀生成自動，Reflex 加速，關閉畫面提升。",
+  "Frame generation auto, Reflex boost.": "幀生成自動，Reflex 加速。",
   "Picture kept as it was: tick Performance over quality to let Auto-Tune lower it": "畫面維持不變：勾選「效能優先於畫質」後自動調校才能降低畫面"
 } satisfies Record<string, string>

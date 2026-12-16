@@ -1078,6 +1078,6 @@ export default {
   "Max fps": "FPS máximo",
   "Even frames first: frame-rate match and Reflex on, no frame generation.": "Quadros regulares primeiro: ajuste de FPS e Reflex ligados, sem geração de quadros.",
   "The defaults.": "Os valores padrão.",
-  "Frame generation auto, Reflex boost, image boost off.": "Geração de quadros automática, Reflex Boost, melhoria de imagem desligada.",
+  "Frame generation auto, Reflex boost.": "Geração de quadros automática, Reflex Boost.",
   "Picture kept as it was: tick Performance over quality to let Auto-Tune lower it": "Imagem mantida como estava: marque \"Desempenho antes da qualidade\" para o ajuste automático poder reduzi-la"
 } satisfies Record<string, string>

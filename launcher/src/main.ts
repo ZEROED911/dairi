@@ -1413,11 +1413,6 @@ function renderQuickGraphicsInner(): string {
             t(friendlyDescriptions.frame_rate_match),
             renderSegmentedHtml('setting', 'frame_rate_match', settingValue('frame_rate_match'), segmentedTitleControls.frame_rate_match),
           )}
-          ${row(
-            t('Image boost when the card is idle'),
-            t(friendlyDescriptions.image_boost),
-            renderSegmentedHtml('setting', 'image_boost', settingValue('image_boost'), segmentedTitleControls.image_boost),
-          )}
         </div>
       </article>
 
@@ -1679,7 +1674,7 @@ function renderQuickActionsBar(): string {
 const perfPresetLabels: Record<PerfPreset, [string, string]> = {
   steady: ['Steady', 'Even frames first: frame-rate match and Reflex on, no frame generation.'],
   balanced: ['Balanced', 'The defaults.'],
-  'max-fps': ['Max fps', 'Frame generation auto, Reflex boost, image boost off.'],
+  'max-fps': ['Max fps', 'Frame generation auto, Reflex boost.'],
 }
 
 function renderPerfPresetButtons(): string {
@@ -1712,8 +1707,6 @@ function tuneReasonText(r: TuneReason): string {
       return t('Input lag {0} ms: Reflex on', a[0])
     case 'fg_auto':
       return t('A steady {0} fps base: frame generation auto', a[0])
-    case 'boost':
-      return t('The processor held the frames and the card had room: image boost on')
     case 'crowd':
       return t('{0} fps, processor-bound: crowds at 75%', a[0])
     case 'upscaler':
@@ -4318,8 +4311,6 @@ function applyGraphicsPreset(preset: 'performance' | 'balanced' | 'quality' | 'u
 function applyBestPreset(): void {
   const nvidia = isNvidiaGpu()
   if (nvidia) {
-    config.launch.useMfgUnlocker = true
-    void saveConfig(t('MFG-Unlocker: On')).catch(() => undefined)
     pendingSettingWrites.upscaler = 'dlss'
     pendingSettingWrites.upscaler_mode = 'quality'
     pendingSettingWrites.frame_generation = '2x'

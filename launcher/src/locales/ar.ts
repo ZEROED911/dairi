@@ -1089,6 +1089,6 @@ export default {
   "Max fps": "أعلى إطارات",
   "Even frames first: frame-rate match and Reflex on, no frame generation.": "الانتظام أول: مطابقة الإطارات و Reflex يشتغلون، بدون توليد إطارات.",
   "The defaults.": "الإعدادات الافتراضية.",
-  "Frame generation auto, Reflex boost, image boost off.": "توليد الإطارات تلقائي، Reflex معزّز، تحسين الصورة متوقف.",
+  "Frame generation auto, Reflex boost.": "توليد الإطارات تلقائي، Reflex معزّز.",
   "Picture kept as it was: tick Performance over quality to let Auto-Tune lower it": "الصورة بقت مثل ما هي: فعّل «الأداء قبل الجودة» عشان يقدر الضبط التلقائي يخفّضها"
 } satisfies Record<string, string>

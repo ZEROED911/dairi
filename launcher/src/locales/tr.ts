@@ -1078,6 +1078,6 @@ export default {
   "Max fps": "En yüksek FPS",
   "Even frames first: frame-rate match and Reflex on, no frame generation.": "Önce düzenli kareler: kare hızı eşleme ve Reflex açık, kare oluşturma yok.",
   "The defaults.": "Varsayılan değerler.",
-  "Frame generation auto, Reflex boost, image boost off.": "Kare oluşturma otomatik, Reflex Boost, görüntü iyileştirme kapalı.",
+  "Frame generation auto, Reflex boost.": "Kare oluşturma otomatik, Reflex Boost.",
   "Picture kept as it was: tick Performance over quality to let Auto-Tune lower it": "Görüntü olduğu gibi bırakıldı: otomatik ayarın düşürebilmesi için \"Kaliteden önce performans\"ı işaretleyin"
 } satisfies Record<string, string>

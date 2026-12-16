@@ -31,7 +31,6 @@ pub(crate) fn saved_ms_total() -> u64 {
 
 /// The line, at each report (every 5 s, every build).
 pub(crate) fn report(busy: Option<crate::cardzones::Busy>) {
-    let boost = crate::imageboost::report(busy);
     let pieces_now = crate::detile_gpu::totals()[crate::detile_gpu::GPU];
     let pieces = pieces_now.saturating_sub(GPU_PIECES_THEN.swap(pieces_now, Relaxed));
     let us_a_piece = crate::detile_gpu::cpu_us_a_piece();
@@ -41,7 +40,6 @@ pub(crate) fn report(busy: Option<crate::cardzones::Busy>) {
         tracing::info!(
             cpu_saved_ms = format_args!("{saved:.1}"),
             gpu_detiles = pieces,
-            boost,
             "card: the last 5 s (its clock is off: DAIRI_CARD_MS=0 or no frame)"
         );
         return;
@@ -54,8 +52,7 @@ pub(crate) fn report(busy: Option<crate::cardzones::Busy>) {
         cpu_saved_ms = format_args!("{saved:.1}"),
         gpu_detiles = pieces,
         cpu_us_a_piece = format_args!("{:.2}", us_a_piece.unwrap_or(0.0)),
-        boost,
-        "card: the last 5 s (busy a frame by its own clock, CPU time its detiles saved, the image boost's rung)"
+        "card: the last 5 s (busy a frame by its own clock, CPU time its detiles saved)"
     );
 }
 

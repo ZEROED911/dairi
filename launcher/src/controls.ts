@@ -510,22 +510,20 @@ export const upscalingTabFields: string[] = [
   'frame_generation_min_base_fps',
   'useMfgUnlocker',
   'reflex',
-  'image_boost',
   'frame_rate_match',
 ]
 
 /** Performance presets: they set performance knobs only, never the picture. */
 export type PerfPreset = 'steady' | 'balanced' | 'max-fps'
 export const perfPresets: Record<PerfPreset, Record<string, string>> = {
-  steady: { frame_rate_match: 'on', frame_generation: 'default', reflex: 'on', image_boost: 'default' },
-  balanced: { frame_rate_match: 'default', frame_generation: 'default', reflex: 'default', image_boost: 'default' },
-  'max-fps': { frame_rate_match: 'default', frame_generation: 'auto', reflex: 'boost', image_boost: 'off' },
+  steady: { frame_rate_match: 'on', frame_generation: 'default', reflex: 'on' },
+  balanced: { frame_rate_match: 'default', frame_generation: 'default', reflex: 'default' },
+  'max-fps': { frame_rate_match: 'default', frame_generation: 'auto', reflex: 'boost' },
 }
 const presetDefaults: Record<string, string> = {
   frame_rate_match: 'off',
   frame_generation: 'off',
   reflex: 'default',
-  image_boost: 'on',
 }
 
 /** The preset the current settings match, if any; `default` and the value it stands for are the same. */
@@ -584,7 +582,6 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
   frame_generation_min_base_fps: 'Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.',
   reflex: 'Reduces the delay between input and what you see.',
-  image_boost: 'When the graphics card has time to spare, renders more pixels a step at a time and steps back when it is busy. It never goes below your upscaler setting.',
   frame_rate_match: 'Caps the frame rate just under what your PC held the last 5 seconds, so frames come evenly. Off by default.',
   frame_warp: 'Experimental: warps each 3D frame to your latest aim just before display. The HUD stays unwarped. Needs nvngx_latewarp.dll.',
   texture_detail: 'Lower this if you run out of video memory.',
@@ -653,10 +650,6 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '3x', label: '3×' },
     { value: '4x', label: '4×' },
     { value: 'auto', label: 'Auto', title: '2× only while the game runs over 40 fps' },
-  ],
-  image_boost: [
-    { value: 'off', label: 'Off' },
-    { value: 'default', label: 'On', matches: ['default', 'on'] },
   ],
   frame_rate_match: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },

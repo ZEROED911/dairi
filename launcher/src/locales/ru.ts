@@ -1391,6 +1391,6 @@ export default {
   "Max fps": "Макс. FPS",
   "Even frames first: frame-rate match and Reflex on, no frame generation.": "Сначала ровные кадры: подстройка частоты и Reflex включены, без генерации кадров.",
   "The defaults.": "Значения по умолчанию.",
-  "Frame generation auto, Reflex boost, image boost off.": "Генерация кадров авто, Reflex Boost, улучшение картинки выключено.",
+  "Frame generation auto, Reflex boost.": "Генерация кадров авто, Reflex Boost.",
   "Picture kept as it was: tick Performance over quality to let Auto-Tune lower it": "Картинка оставлена как была: отметьте «Производительность важнее качества», чтобы автонастройка могла её снизить"
 } satisfies Record<string, string>

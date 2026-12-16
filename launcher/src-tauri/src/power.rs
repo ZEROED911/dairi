@@ -222,7 +222,7 @@ pub fn compute_auto_tune(hw: &crate::hardware::Hardware, current: &Config) -> Au
     let is_nvidia = hw.vendor_id == Some(0x10DE) || hw.gpu_arch.starts_with("NVIDIA");
     if is_nvidia {
         launch.dlss_preset = "K".into();
-        launch.use_mfg_unlocker = !hw.native_mfg;
+        launch.use_mfg_unlocker &= !hw.native_mfg;
         if hw.gpu_arch.contains("RTX 30") || hw.gpu_arch.contains("RTX 20") {
             launch.dlss_int8 = "auto-precision".into();
         } else {
@@ -241,7 +241,7 @@ pub fn compute_auto_tune(hw: &crate::hardware::Hardware, current: &Config) -> Au
     }
 
     let mut settings = settings::Values::new();
-    if let Some(upscaler) = vendor_upscaler(hw.vendor_id) {
+    if current.launch.perf_over_quality && let Some(upscaler) = vendor_upscaler(hw.vendor_id) {
         settings.insert("upscaler".into(), upscaler.into());
         settings.insert("upscaler_mode".into(), "quality".into());
         reasons.push(format!(
@@ -294,8 +294,7 @@ const UPSCALER_MODES: [&str; 5] = ["native", "ultra quality", "quality", "balanc
 /// `SESSION SUMMARY:` (or `SESSION SO FAR:`) and `GOALS:` lines. Without
 /// `perf_over_quality` only what leaves the picture as it is changes:
 /// frame-rate match where the frames were uneven, Reflex where input lag
-/// was high, frame generation auto over a steady 45 fps, image boost where
-/// the CPU held the frames. With it, a slow session also gets fewer crowds
+/// was high, frame generation auto over a steady 45 fps. With it, a slow session also gets fewer crowds
 /// (CPU-bound) or the next upscaler mode (card-bound).
 pub fn tune_from_session(raw: &str, current: &settings::Values, perf_over_quality: bool) -> SessionTune {
     let (mut summary, mut goals): (Option<&str>, Option<&str>) = (None, None);
@@ -363,9 +362,6 @@ pub fn tune_from_session(raw: &str, current: &settings::Values, perf_over_qualit
             vec![fmt1(avg)],
             format!("a steady {avg:.1} fps base: frame generation auto"),
         );
-    }
-    if cpu_bound && is("image_boost", "off") {
-        set(&mut out, "image_boost", "on", "boost", vec![], "the processor held the frames and the card had room: image boost on".into());
     }
     if perf_over_quality && avg > 0.0 && avg < 30.0 {
         if cpu_bound {
@@ -1801,7 +1797,7 @@ mod tests {
         let tune = tune_from_session(playtest, &current, false);
         assert!(tune.found);
         let keys: Vec<&str> = tune.settings.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["frame_rate_match", "image_boost", "reflex"]);
+        assert_eq!(keys, ["frame_rate_match", "reflex"]);
         assert!(!tune.settings.contains_key("crowd_density") && !tune.settings.contains_key("frame_generation"));
         assert!(!tune.reason.contains('\n') && tune.reason.contains("1% low 8.1 of 20.2 fps"), "{}", tune.reason);
         assert_eq!(tune.reasons[0], TuneReason { code: "uneven", args: vec!["8.1".into(), "20.2".into(), "1.5".into()] });
@@ -1852,6 +1848,9 @@ mod tests {
         let kept = compute_auto_tune(&mk_hw("NVIDIA GeForce RTX 3060 Ti", 0x10DE, 0x2489, 8, 16, 12, 6, false), &cfg);
         assert_eq!((kept.launch.console.as_str(), kept.launch.rt.as_str()), ("series-s", "hardware"));
         assert!(kept.reasons.iter().any(|r| r.contains("Performance over quality")));
+        assert!(!kept.launch.use_mfg_unlocker);
+        let safe = compute_auto_tune(&mk_hw("AMD", 0x1002, 0x73DF, 12, 32, 16, 8, false), &cfg);
+        assert!(safe.settings.is_empty());
         let mut cfg = cfg;
         cfg.launch.perf_over_quality = true;
 

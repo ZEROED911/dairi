@@ -56,7 +56,7 @@ test('Frame Warp is on the Graphics tab as Off / On (Experimental) and saves the
 })
 
 test('performance presets touch performance knobs only, and an unset settings.ini is Balanced', () => {
-  const knobs = new Set(['frame_rate_match', 'frame_generation', 'reflex', 'image_boost'])
+  const knobs = new Set(['frame_rate_match', 'frame_generation', 'reflex'])
   for (const preset of Object.values(perfPresets)) {
     for (const [key, value] of Object.entries(preset)) {
       assert.ok(knobs.has(key), key)
@@ -64,6 +64,7 @@ test('performance presets touch performance knobs only, and an unset settings.in
     }
   }
   assert.equal(activePerfPreset(() => undefined), 'balanced')
+  assert.equal(segmentedTitleControls.image_boost, undefined)
   assert.equal(activePerfPreset(key => ({ frame_rate_match: 'off', image_boost: 'on' })[key]), 'balanced')
   for (const id of Object.keys(perfPresets)) assert.equal(activePerfPreset(key => perfPresets[id][key]), id)
   assert.equal(activePerfPreset(key => (key === 'reflex' ? 'off' : undefined)), null)

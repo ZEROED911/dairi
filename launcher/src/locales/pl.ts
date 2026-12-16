@@ -1078,6 +1078,6 @@ export default {
   "Max fps": "Maks. FPS",
   "Even frames first: frame-rate match and Reflex on, no frame generation.": "Najpierw równe klatki: dopasowanie klatek i Reflex włączone, bez generowania klatek.",
   "The defaults.": "Ustawienia domyślne.",
-  "Frame generation auto, Reflex boost, image boost off.": "Generowanie klatek automatyczne, Reflex Boost, poprawa obrazu wyłączona.",
+  "Frame generation auto, Reflex boost.": "Generowanie klatek automatyczne, Reflex Boost.",
   "Picture kept as it was: tick Performance over quality to let Auto-Tune lower it": "Obraz pozostawiony bez zmian: zaznacz „Wydajność przed jakością”, by automatyczne dostrajanie mogło go obniżyć"
 } satisfies Record<string, string>

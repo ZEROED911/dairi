@@ -1345,6 +1345,6 @@ export default {
   "Max fps": "최대 FPS",
   "Even frames first: frame-rate match and Reflex on, no frame generation.": "고른 프레임 우선: 프레임 레이트 맞추기와 Reflex 켜짐, 프레임 생성 없음.",
   "The defaults.": "기본값.",
-  "Frame generation auto, Reflex boost, image boost off.": "프레임 생성 자동, Reflex 부스트, 화질 향상 꺼짐.",
+  "Frame generation auto, Reflex boost.": "프레임 생성 자동, Reflex 부스트.",
   "Picture kept as it was: tick Performance over quality to let Auto-Tune lower it": "화질을 그대로 두었습니다: 자동 조정이 낮출 수 있게 하려면 \"화질보다 성능\"을 켜세요"
 } satisfies Record<string, string>

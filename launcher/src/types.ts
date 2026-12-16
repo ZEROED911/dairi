@@ -153,7 +153,7 @@ export interface AutoTuneResult {
 }
 
 export interface TuneReason {
-  code: 'none' | 'uneven' | 'latency' | 'fg_auto' | 'boost' | 'crowd' | 'upscaler' | 'even'
+  code: 'none' | 'uneven' | 'latency' | 'fg_auto' | 'crowd' | 'upscaler' | 'even'
   args: string[]
 }
 
