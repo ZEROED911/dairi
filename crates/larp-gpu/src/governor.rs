@@ -246,6 +246,8 @@ fn run() {
     let mut second = Instant::now();
     let mut five = Instant::now();
     let mut by_class_5s = [0u64; 3];
+    let mut by_thread_5s: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
     loop {
         std::thread::sleep(LOOK);
         if let (Some(before), Some(now)) = (idle_before, idle_now()) {
@@ -272,11 +274,15 @@ fn run() {
             }
             let before = last.insert(id, now).unwrap_or(now);
             by_class[class as usize] += now.saturating_sub(before);
+            if cpu_profile_wanted() {
+                *by_thread_5s.entry(id).or_default() += now.saturating_sub(before);
+            }
         }
         if !gone.is_empty() {
             REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| !gone.contains(&e.0));
             for id in &gone {
                 last.remove(id);
+                names.remove(id);
             }
         }
         DEMAND.store(demand_of(by_class[Class::FrameCritical as usize], wall_us), Relaxed);
@@ -303,8 +309,88 @@ fn run() {
                 "governor: the last 5 s"
             );
             by_class_5s = [0; 3];
+            if cpu_profile_wanted() {
+                let named = by_thread_5s.drain().map(|(id, us)| {
+                    let name = names.entry(id).or_insert_with(|| thread_name(id)).clone();
+                    (name, us)
+                });
+                let groups = cpu_by_name(named);
+                let total_ms: u64 = groups.iter().map(|g| g.1).sum::<u64>() / 1000;
+                let top: Vec<String> = groups
+                    .iter()
+                    .take(CPU_PROFILE_TOP)
+                    .map(|(name, us, n)| format!("{name}x{n}={}ms", us / 1000))
+                    .collect();
+                tracing::info!(
+                    registered_cpu_ms = total_ms,
+                    top = %top.join(" "),
+                    "cpu profile: the last 5 s (processor time of the threads the governor knows, by name; \
+                     DAIRI_CPU_PROFILE=0 turns it off)"
+                );
+            }
         }
     }
+}
+
+/// Whether the governor's thread adds the CPU profile line: on unless
+/// `DAIRI_CPU_PROFILE=0`.
+///
+/// Cost, stated: none on the game's threads. The governor's own thread
+/// already reads each registered thread's processor time once a second;
+/// the profile keeps those figures by thread and, once per thread, reads
+/// its name (`GetThreadDescription` on a handle of that thread alone, no
+/// process-wide lock).
+fn cpu_profile_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_CPU_PROFILE"))
+}
+
+/// Names in the CPU profile line.
+const CPU_PROFILE_TOP: usize = 14;
+
+/// A thread's name (`SetThreadDescription`), or `thread` if it has none.
+fn thread_name(id: u32) -> String {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a handle opened and closed here; the name the system gave
+    // is read up to its terminator and freed.
+    unsafe {
+        let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id);
+        if handle.is_null() {
+            return "thread".to_owned();
+        }
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let ok = GetThreadDescription(handle, &mut text) >= 0;
+        CloseHandle(handle);
+        if !ok || text.is_null() {
+            return "thread".to_owned();
+        }
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        let name = name.trim();
+        if name.is_empty() { "thread".to_owned() } else { name.to_owned() }
+    }
+}
+
+/// A thread name without its trailing number: the pool it belongs to.
+fn pool_of(name: &str) -> &str {
+    let cut = name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches([' ', '-', '_', '#']);
+    if cut.is_empty() { name } else { cut }
+}
+
+/// Processor time by pool, most first: the pool's name, microseconds and
+/// threads.
+fn cpu_by_name(threads: impl Iterator<Item = (String, u64)>) -> Vec<(String, u64, u32)> {
+    let mut pools: std::collections::HashMap<String, (u64, u32)> = std::collections::HashMap::new();
+    for (name, us) in threads {
+        let pool = pools.entry(pool_of(&name).to_owned()).or_default();
+        pool.0 += us;
+        pool.1 += 1;
+    }
+    let mut pools: Vec<(String, u64, u32)> = pools.into_iter().map(|(name, (us, n))| (name, us, n)).collect();
+    pools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    pools
 }
 
 #[cfg(test)]
@@ -338,6 +424,40 @@ mod tests {
         assert!(another_step(Duration::from_millis(2)));
         assert!(!another_step(Duration::from_micros(2_100)));
         assert!(!another_step(Duration::from_millis(30)));
+    }
+
+    #[test]
+    fn threads_of_one_pool_add_up_under_its_name() {
+        let threads = [
+            ("worker 0".to_owned(), 4_000),
+            ("worker 7".to_owned(), 6_000),
+            ("larp-governor".to_owned(), 100),
+            ("larp-thin-3".to_owned(), 9_000),
+            ("larp-thin-1".to_owned(), 2_000),
+        ];
+        let pools = cpu_by_name(threads.into_iter());
+        assert_eq!(pools[0], ("larp-thin".to_owned(), 11_000, 2));
+        assert_eq!(pools[1], ("worker".to_owned(), 10_000, 2));
+        assert_eq!(pools[2], ("larp-governor".to_owned(), 100, 1));
+        assert_eq!(pool_of("7"), "7");
+    }
+
+    #[test]
+    fn the_calling_threads_name_is_read() {
+        std::thread::Builder::new()
+            .name("profile-name-check".into())
+            .spawn(|| {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
+                let wide: Vec<u16> = "profile-name-check 3".encode_utf16().chain([0]).collect();
+                // SAFETY: the calling thread's pseudo handle; a terminated name.
+                unsafe { SetThreadDescription(GetCurrentThread(), wide.as_ptr()) };
+                // SAFETY: a plain query of the calling thread.
+                let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+                assert_eq!(thread_name(id), "profile-name-check 3");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

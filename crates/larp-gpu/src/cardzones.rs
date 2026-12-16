@@ -324,15 +324,24 @@ pub(crate) struct OnList {
     /// looked at until the reset.
     one: std::sync::atomic::AtomicBool,
     marks: Mutex<Marks>,
+    /// What the list held, for the card's profile (`crate::cardprofile`).
+    profile: crate::cardprofile::Profile,
 }
 
 impl OnList {
+    pub(crate) fn profile(&self) -> &crate::cardprofile::Profile {
+        &self.profile
+    }
+
     fn marks(&self) -> std::sync::MutexGuard<'_, Marks> {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
+        if crate::cardprofile::on() {
+            self.profile.reset();
+        }
         if !on() {
             return;
         }
@@ -794,6 +803,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if busy() {
         busy_add(queue, t[0], t[m.closed - 1]);
+        crate::cardprofile::landed(queue, &zones.profile, t[m.closed - 1].saturating_sub(t[0]));
     }
     if times() {
         sum(queue, &m.marks, t);

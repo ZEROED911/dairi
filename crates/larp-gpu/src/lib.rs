@@ -94,6 +94,7 @@ pub mod hdr;
 mod finals;
 pub mod cardzones;
 mod cardline;
+mod cardprofile;
 pub mod imageboost;
 pub mod fpsmatch;
 mod fillclose;

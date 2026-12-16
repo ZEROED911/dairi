@@ -3450,6 +3450,28 @@ impl State {
         }
     }
 
+    /// The draws' targets for the card's profile: the size, each target's
+    /// format and the depth's (`crate::cardprofile`).
+    fn targets_formats(&self) -> std::borrow::Cow<'static, str> {
+        let desc = |t: usize| {
+            crate::resource::host_resource(t as crate::object::This)
+                // SAFETY: a live host texture.
+                .map(|texture| unsafe { texture.GetDesc() })
+        };
+        let first = self.targets.first().copied().or((self.depth != 0).then_some(self.depth));
+        let Some(size) = first.and_then(desc) else {
+            return "no target".into();
+        };
+        let formats: Vec<String> =
+            self.targets.iter().map(|&t| desc(t).map_or_else(|| "?".to_owned(), |d| d.Format.0.to_string())).collect();
+        let depth = if self.depth != 0 {
+            desc(self.depth).map_or_else(|| " depth ?".to_owned(), |d| format!(" depth {}", d.Format.0))
+        } else {
+            String::new()
+        };
+        format!("{}x{} formats [{}]{depth}", size.Width, size.Height, formats.join(",")).into()
+    }
+
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list lazily when `pending_replay` is set, or skipped when
     /// bit-identical to the currently bound values.
@@ -3951,6 +3973,14 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
+        crate::cardprofile::call(
+            list,
+            compute,
+            p.pso.as_raw() as u64,
+            || crate::cardzones::pipeline(p),
+            self.targets_key,
+            || self.targets_formats(),
+        );
         let l = &list.list;
         if CAST_USE_DIRTY.get() {
             CAST_USE.with_borrow_mut(CastUse::clear);

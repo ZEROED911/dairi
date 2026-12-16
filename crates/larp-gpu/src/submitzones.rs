@@ -140,6 +140,139 @@ pub(crate) fn report() {
     );
 }
 
+/// The parts of the two heaviest stages of the 2.5.1 log, small_send
+/// (about 1 ms a submission) and preludes, timed one by one
+/// (`DAIRI_PREP_PARTS`, on unless 0): [`part`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// Early in the submission: the fed heap's queued writes.
+    HeapEarly,
+    /// Early: the pieces' uploads.
+    PiecesEarly,
+    /// Early: taken buffers' and buffer objects' bytes.
+    OwnedEarly,
+    /// Early: the copy queue's signal.
+    SignalEarly,
+    /// small_send: taken buffers' and buffer objects' bytes.
+    Owned,
+    /// small_send: the fed heap's writes announced during the preparing.
+    Heap,
+    /// small_send: the cut of writes in place.
+    Cut,
+    /// small_send: the copy queue's signal.
+    Signal,
+    /// small_send: tile mappings of reserved buffers.
+    Sparse,
+    /// small_send: tile mappings of the alias pool's copies.
+    PoolTiles,
+    /// preludes: each list's fills queued.
+    QueuePrelude,
+    /// preludes: each list's barriers folded into the prelude.
+    Fold,
+    /// preludes: a prelude recorded and sent ahead of a title list.
+    FlushPrelude,
+    /// preludes: the marks of the layer's own lists.
+    Layers,
+    /// preludes: the trailing prelude, opened or flushed.
+    Trailing,
+    /// preludes: copies of textures the title reads by raw address.
+    Copyback,
+}
+
+pub(crate) const PARTS: usize = 16;
+
+const PART_NAMES: [&str; PARTS] = [
+    "heap_early",
+    "pieces_early",
+    "owned_early",
+    "signal_early",
+    "owned",
+    "heap",
+    "cut",
+    "signal",
+    "sparse",
+    "pool_tiles",
+    "queue_prelude",
+    "fold",
+    "flush_prelude",
+    "layers",
+    "trailing",
+    "copyback",
+];
+
+static PART_US: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+static PART_CALLS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+
+/// Whether [`part`] times: on unless `DAIRI_PREP_PARTS=0`.
+///
+/// Cost, stated: two clock reads (about 25 ns each) and two relaxed adds a
+/// part. The 2.5.1 log's figures, about 12 submissions and 130 lists a
+/// frame with 10 parts a submission and 4 a list, make about 650 parts a
+/// frame: under 0.04 ms of CPU a frame.
+pub(crate) fn parts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_PREP_PARTS"))
+}
+
+/// A part being timed: its time goes to it as the guard goes. A part's
+/// time holds what is called inside it.
+pub(crate) struct PartTimer(Option<(Part, std::time::Instant)>);
+
+impl Drop for PartTimer {
+    fn drop(&mut self) {
+        if let Some((part, at)) = self.0 {
+            PART_US[part as usize].fetch_add(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+            PART_CALLS[part as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Times `part` until the guard goes.
+#[inline]
+pub(crate) fn part(part: Part) -> PartTimer {
+    PartTimer(parts_on().then(|| (part, std::time::Instant::now())))
+}
+
+/// Times `f` as `part`.
+#[inline]
+pub(crate) fn timed<R>(which: Part, f: impl FnOnce() -> R) -> R {
+    let _part = part(which);
+    f()
+}
+
+/// The last 5 s by part, a line and the sums back to zero: per frame of
+/// the `frames` presented, from the report thread.
+pub(crate) fn parts_report(frames: f64) {
+    if !parts_on() {
+        return;
+    }
+    let us: [u64; PARTS] = std::array::from_fn(|i| PART_US[i].swap(0, Ordering::Relaxed));
+    let calls: [u64; PARTS] = std::array::from_fn(|i| PART_CALLS[i].swap(0, Ordering::Relaxed));
+    if calls.iter().all(|&c| c == 0) {
+        return;
+    }
+    tracing::info!(
+        parts = %parts_text(&us, &calls, frames.max(1.0)),
+        "prep parts: the last 5 s (ms a frame and calls a frame of the parts of small_send and preludes; \
+         DAIRI_PREP_PARTS=0 turns it off)"
+    );
+}
+
+/// `name=ms/calls` a frame for each part that ran, in order.
+fn parts_text(us: &[u64; PARTS], calls: &[u64; PARTS], frames: f64) -> String {
+    let mut text = String::new();
+    for ((name, &us), &calls) in PART_NAMES.iter().zip(us).zip(calls) {
+        if calls == 0 {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&format!("{name}={:.2}/{:.1}", us as f64 / 1e3 / frames, calls as f64 / frames));
+    }
+    text
+}
+
 /// `name=ms` for each stage that took any time, in order.
 fn stages_text(us: &[u64; STAGES]) -> String {
     let mut text = String::new();
@@ -310,5 +443,21 @@ mod tests {
         us[Place::Steps as usize] = 1500;
         us[Place::Sync as usize] = 250;
         assert_eq!(stages_text(&us), "steps=1.5 sync=0.2");
+    }
+
+    #[test]
+    fn parts_are_named_in_order_and_given_a_frame() {
+        assert_eq!(PART_NAMES.len(), Part::Copyback as usize + 1);
+        let mut us = [0; PARTS];
+        let mut calls = [0; PARTS];
+        us[Part::Owned as usize] = 20_000;
+        calls[Part::Owned as usize] = 240;
+        calls[Part::Cut as usize] = 20;
+        assert_eq!(parts_text(&us, &calls, 20.0), "owned=1.00/12.0 cut=0.00/1.0");
+        let before = PART_CALLS[Part::Trailing as usize].load(Ordering::Relaxed);
+        timed(Part::Trailing, || std::thread::sleep(std::time::Duration::from_millis(2)));
+        if parts_on() {
+            assert!(PART_CALLS[Part::Trailing as usize].load(Ordering::Relaxed) > before);
+        }
     }
 }

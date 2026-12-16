@@ -11224,17 +11224,17 @@ impl Host {
         // fence with this drain if neither needs an early graphics wait.
         if crate::heapfeed::queued() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.heap_send(this_submission, prelude_sends.as_mut());
+            crate::submitzones::timed(crate::submitzones::Part::HeapEarly, || self.heap_send(this_submission, prelude_sends.as_mut()));
         }
         if !own {
             // Drain any already-queued piece and owned buffer uploads early and
             // signal the copy queue immediately so copy DMA overlaps submission prep
             // (OceanDrive 58d4718b8b).
-            self.pieces_send(this_submission);
+            crate::submitzones::timed(crate::submitzones::Part::PiecesEarly, || self.pieces_send(this_submission));
             if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission, prelude_sends.as_mut());
+                crate::submitzones::timed(crate::submitzones::Part::OwnedEarly, || self.small_send(this_submission, prelude_sends.as_mut()));
             }
-            self.signal_copies();
+            crate::submitzones::timed(crate::submitzones::Part::SignalEarly, || self.signal_copies());
         }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
@@ -11365,14 +11365,16 @@ impl Host {
             }
             let repeat = list.repeat();
             let repeat_sync = repeat.again && repeat.syncs;
-            queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
+            crate::submitzones::timed(crate::submitzones::Part::QueuePrelude, || queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted)));
             let released = list.released();
+            let fold_part = crate::submitzones::part(crate::submitzones::Part::Fold);
             let folded = list.fold_barriers(fold_barriers && !released, unique);
             let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
             if let Some(batches) = folded {
                 list.layouts_submitted();
                 queue_barriers(&mut prelude, batches);
             }
+            drop(fold_part);
             let write_mark = late && list.ends_at_write();
             #[cfg(feature = "diagnostics")]
             let separate = firsts.is_some();
@@ -11380,7 +11382,9 @@ impl Host {
             let separate = false;
             let standalone = if send_title_list || write_mark || separate {
                 let tail = title_tail.take();
+                let flush_part = crate::submitzones::part(crate::submitzones::Part::FlushPrelude);
                 let standalone = self.flush_prelude(queue, this_submission, &mut prelude, tail, &mut lists);
+                drop(flush_part);
                 if let Some(title) = tail {
                     title.finish_pending_close();
                 }
@@ -11389,7 +11393,7 @@ impl Host {
                 false
             };
             if i == 0 || standalone {
-                crate::cardzones::layers_before(i, queue);
+                crate::submitzones::timed(crate::submitzones::Part::Layers, || crate::cardzones::layers_before(i, queue));
             }
             // A released, empty, or folded native list is skipped here.
             // Its deferred work and the value-write group still count.
@@ -11417,6 +11421,7 @@ impl Host {
                 ends.push(lists.len());
             }
         }
+        let trailing_part = crate::submitzones::part(crate::submitzones::Part::Trailing);
         let mut tail = if share_trailing_prelude(title_tail.is_some(), !prelude.is_empty(), late && fold_barriers) {
             // This maintenance follows the last fence mark. Copy-backs and
             // compares can use its open recording in the same fence group.
@@ -11425,12 +11430,13 @@ impl Host {
             self.flush_prelude(queue, this_submission, &mut prelude, title_tail, &mut lists);
             title_tail.map(SubmissionTail::Title)
         };
-        crate::cardzones::layers_before(runs.len(), queue);
+        drop(trailing_part);
+        crate::submitzones::timed(crate::submitzones::Part::Layers, || crate::cardzones::layers_before(runs.len(), queue));
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
-            crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
+            crate::submitzones::timed(crate::submitzones::Part::Copyback, || crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail));
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
@@ -11519,30 +11525,30 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::shadow::owned_sends_waiting() {
-            self.small_send(this_submission, prelude_sends.as_mut());
+            crate::submitzones::timed(crate::submitzones::Part::Owned, || self.small_send(this_submission, prelude_sends.as_mut()));
         }
         // Drain the fed-heap writes announced during preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
-            self.heap_send(this_submission, prelude_sends.as_mut());
+            crate::submitzones::timed(crate::submitzones::Part::Heap, || self.heap_send(this_submission, prelude_sends.as_mut()));
         }
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
-        crate::heapfeed::cut(this_submission);
+        crate::submitzones::timed(crate::submitzones::Part::Cut, || crate::heapfeed::cut(this_submission));
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
         let mut cut_executed = CutExecuted::executed(this_submission);
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
-        self.signal_copies();
+        crate::submitzones::timed(crate::submitzones::Part::Signal, || self.signal_copies());
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
-        crate::sparse::send(self);
+        crate::submitzones::timed(crate::submitzones::Part::Sparse, || crate::sparse::send(self));
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
-        crate::poolheap::send(self);
+        crate::submitzones::timed(crate::submitzones::Part::PoolTiles, || crate::poolheap::send(self));
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
@@ -15699,7 +15705,9 @@ impl Meter {
             crate::cardline::report(busy);
             crate::fpsmatch::report();
             crate::cardzones::report();
+            crate::cardprofile::report(frames);
             crate::submitzones::report();
+            crate::submitzones::parts_report(frames);
             let every = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
             for report in every {
                 report();
