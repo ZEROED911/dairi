@@ -59,6 +59,17 @@ unsafe extern "C" {
     fn mi_collect(force: bool);
 }
 
+/// mimalloc's purge delay on a PC with `ram` bytes of RAM: 200 ms (the
+/// low-spec tuning above) under 24 GB, and v3's own 1000 ms from 24 GB.
+/// A freed page purged and touched again is committed and zeroed again, a
+/// soft fault each time; the v2.3.0 playtest on 32 GB faulted 40,000 to
+/// 100,000 pages a second. On a PC with RAM to spare the pages wait a
+/// second instead, and when free commit runs short the pressure governor
+/// (`on_pressure` below) purges them all at once anyway.
+fn purge_delay_ms(ram: u64) -> std::ffi::c_long {
+    if ram >= 24 << 30 { 1000 } else { 200 }
+}
+
 /// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
 /// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
 /// environment variable marks its option initialised and still wins.
@@ -66,7 +77,7 @@ unsafe extern "C" {
 fn tune_allocator() {
     // SAFETY: writes mimalloc's option table for valid v3 option ids only.
     unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, purge_delay_ms(larp_gpu::physical_ram()));
         mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
     }
     // The memory line names the allocator's memory (`heap_mb`), and under
@@ -329,4 +340,15 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and DAIRI_GAME_DIR / LARP_GAME_DIR is not set"
     );
     Ok(game.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn freed_pages_wait_a_second_only_with_ram_to_spare() {
+        assert_eq!(super::purge_delay_ms(16 << 30), 200);
+        assert_eq!(super::purge_delay_ms(0), 200);
+        assert_eq!(super::purge_delay_ms(24 << 30), 1000);
+        assert_eq!(super::purge_delay_ms(32 << 30), 1000);
+    }
 }

@@ -1937,6 +1937,7 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("pressure_lines", crate::pressure::summary()[0]),
         ("pressure_given_mb", crate::pressure::summary()[1] >> 20),
         ("cpu_private_mb_most", crate::pressure::summary()[2] >> 20),
+        ("ws_floor_mb_most", crate::wsfloor::most() >> 20),
     ]
 }
 
@@ -18748,7 +18749,8 @@ mod mips_retire_batch_tests {
                 "arena_fresh_mb",
                 "pressure_lines",
                 "pressure_given_mb",
-                "cpu_private_mb_most"
+                "cpu_private_mb_most",
+                "ws_floor_mb_most"
             ]
         );
         let s = super::SessionStats::new();

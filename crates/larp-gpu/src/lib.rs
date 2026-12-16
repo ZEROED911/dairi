@@ -38,6 +38,7 @@ mod hostmem;
 mod freeruns;
 mod hitchwatch;
 mod pressure;
+mod wsfloor;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
@@ -222,6 +223,7 @@ pub fn thread_budget() -> ThreadBudget {
 pub use hostmem::title_wc_heap;
 pub use memline::{on_dstorage_bytes, on_heap_test};
 pub use pressure::{Giver, on_pressure};
+pub use wsfloor::total_ram as physical_ram;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

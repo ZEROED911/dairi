@@ -385,6 +385,9 @@ fn run() {
             COMMIT_FREE_LEAST.fetch_min(now.avail_commit, Relaxed);
         }
         crate::pressure::line(now.private, now.avail_commit);
+        // Most of what the game touches stays in RAM before others' pages
+        // (`crate::wsfloor`): the soft faults of v2.3.0 were trims.
+        crate::wsfloor::line(now.working_set, now.avail_phys);
         // The programs other than the title take processors too: every
         // other line (10 s) the system's process list is read (`crate::busy`).
         if lines % (crate::busy::EVERY_SECS / EVERY.as_secs()) == 0 {
