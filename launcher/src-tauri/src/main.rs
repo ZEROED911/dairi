@@ -286,6 +286,13 @@ fn analyze_last_session(state: State<'_, Launcher>, config: Config) -> power::Se
 }
 
 #[tauri::command]
+fn tune_from_last_session(state: State<'_, Launcher>, config: Config) -> power::SessionTune {
+    let raw = fs::read_to_string(state.base.join("logs").join("launcher.log")).unwrap_or_default();
+    let current = settings::load(&config.paths.data_dir).unwrap_or_default();
+    power::tune_from_session(&raw, &current, config.launch.perf_over_quality)
+}
+
+#[tauri::command]
 fn check_path(key: String, path: PathBuf) -> Reply<()> {
     reply(validate_path(&key, &path))
 }
@@ -767,6 +774,7 @@ fn main() {
             hardware_info,
             auto_tune_hardware,
             analyze_last_session,
+            tune_from_last_session,
             mods_status,
             toggle_mod,
             quarantine_runtime_dll,

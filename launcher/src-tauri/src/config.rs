@@ -106,6 +106,9 @@ pub struct LaunchOptions {
     pub custom_upscaler_scale: Option<u8>,
     /// Optional newline-separated `KEY=VALUE` custom environment variables (#1026).
     pub custom_env: String,
+    /// "Performance over quality": lets Auto-Tune lower the picture (console
+    /// profile, ray tracing, upscaler mode, crowds) for frames. Off by default.
+    pub perf_over_quality: bool,
 }
 
 impl Default for LaunchOptions {
@@ -146,6 +149,7 @@ impl Default for LaunchOptions {
             first_person_fov: None,
             custom_upscaler_scale: None,
             custom_env: String::new(),
+            perf_over_quality: false,
         }
     }
 }

@@ -182,7 +182,9 @@ pub fn compute_auto_tune(hw: &crate::hardware::Hardware, current: &Config) -> Au
         reasons.push(format!("RAM ({ram_gib:.0} GB): Lean mesh mode to protect pagefile"));
     }
 
-    // 3. VRAM tier, Console Profile & Ray Tracing.
+    // 3. VRAM tier, Console Profile & Ray Tracing: never lower than the
+    // player's own unless "Performance over quality" is ticked.
+    let (console_was, rt_was) = (launch.console.clone(), launch.rt.clone());
     if vram_gib < 9.5 {
         launch.console = "series-s".into();
         launch.rt = "off".into();
@@ -198,6 +200,22 @@ pub fn compute_auto_tune(hw: &crate::hardware::Hardware, current: &Config) -> Au
         launch.console = "series-x".into();
         launch.rt = "hardware".into();
         reasons.push(format!("VRAM ({vram_gib:.1} GB): Series X + Hardware RT + high residency cap"));
+    }
+    if !current.launch.perf_over_quality {
+        let console_rank = |c: &str| u8::from(c != "series-s");
+        let rt_rank = |r: &str| u8::from(r != "off");
+        let mut kept = false;
+        if console_rank(&launch.console) < console_rank(&console_was) {
+            launch.console = console_was;
+            kept = true;
+        }
+        if rt_rank(&launch.rt) < rt_rank(&rt_was) {
+            launch.rt = rt_was;
+            kept = true;
+        }
+        if kept {
+            reasons.push("Picture kept as it was: tick Performance over quality to let Auto-Tune lower it".into());
+        }
     }
 
     // 4. GPU Vendor / Architecture specialization.
@@ -240,6 +258,144 @@ pub fn compute_auto_tune(hw: &crate::hardware::Hardware, current: &Config) -> Au
         reasons,
         summary,
     }
+}
+
+/// One part of [`SessionTune`]'s reason: a code the launcher turns into
+/// its text, and the numbers in it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TuneReason {
+    pub code: &'static str,
+    pub args: Vec<String>,
+}
+
+/// "Tune from Last Session": settings.ini changes from the last session's
+/// summary and GOALS line, and why, in one line.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTune {
+    pub found: bool,
+    pub settings: settings::Values,
+    pub reasons: Vec<TuneReason>,
+    /// The reason as one English line (the log's and the tests').
+    pub reason: String,
+}
+
+/// A number `key=` of a summary or GOALS line (keys matched whole).
+fn line_number(line: &str, key: &str) -> Option<f64> {
+    let at = line.find(&format!(" {key}="))?;
+    let rest = &line[at + key.len() + 2..];
+    rest.split(|c: char| !(c.is_ascii_digit() || c == '.')).next()?.parse().ok()
+}
+
+/// The upscaler modes from the sharpest; a step down is the next one.
+const UPSCALER_MODES: [&str; 5] = ["native", "ultra quality", "quality", "balanced", "performance"];
+
+/// Tunes settings.ini from the last session in `raw` (launcher.log): its
+/// `SESSION SUMMARY:` (or `SESSION SO FAR:`) and `GOALS:` lines. Without
+/// `perf_over_quality` only what leaves the picture as it is changes:
+/// frame-rate match where the frames were uneven, Reflex where input lag
+/// was high, frame generation auto over a steady 45 fps, image boost where
+/// the CPU held the frames. With it, a slow session also gets fewer crowds
+/// (CPU-bound) or the next upscaler mode (card-bound).
+pub fn tune_from_session(raw: &str, current: &settings::Values, perf_over_quality: bool) -> SessionTune {
+    let (mut summary, mut goals): (Option<&str>, Option<&str>) = (None, None);
+    for line in raw.lines() {
+        if line.contains("dairi: dairi build") {
+            (summary, goals) = (None, None);
+        }
+        if line.contains("SESSION SUMMARY:") || (line.contains("SESSION SO FAR:") && summary.is_none_or(|s| !s.contains("SESSION SUMMARY:"))) {
+            summary = Some(line);
+        }
+        if line.contains("GOALS:") {
+            goals = Some(line);
+        }
+    }
+    let mut out = SessionTune::default();
+    let Some(summary) = summary else {
+        out.reasons.push(TuneReason { code: "none", args: vec![] });
+        out.reason = "No finished session in the log yet: play a few minutes first".into();
+        return out;
+    };
+    out.found = true;
+    let both = format!("{summary} {}", goals.unwrap_or_default());
+    let n = |key: &str| line_number(&both, key);
+    let avg = n("fps_avg").unwrap_or(0.0);
+    let low1 = n("fps_low1").unwrap_or(avg);
+    let severe = n("severe_per_min").unwrap_or(0.0);
+    let latency = n("latency_avg_ms").unwrap_or(0.0);
+    let cpu_bound = both.contains(" limit=cpu");
+    let gpu_bound = both.contains(" limit=gpu");
+    let is = |key: &str, value: &str| current.get(key).is_some_and(|v| v.eq_ignore_ascii_case(value));
+    let unset_or = |key: &str, value: &str| current.get(key).is_none_or(|v| v.eq_ignore_ascii_case(value) || v.eq_ignore_ascii_case("default"));
+    let mut english = Vec::new();
+    let mut set = |out: &mut SessionTune, key: &str, value: &str, code: &'static str, args: Vec<String>, text: String| {
+        out.settings.insert(key.into(), value.into());
+        out.reasons.push(TuneReason { code, args });
+        english.push(text);
+    };
+    let fmt1 = |v: f64| format!("{v:.1}");
+    if avg > 0.0 && (low1 < avg * 0.5 || severe > 0.5) && !is("frame_rate_match", "on") {
+        set(
+            &mut out,
+            "frame_rate_match",
+            "on",
+            "uneven",
+            vec![fmt1(low1), fmt1(avg), fmt1(severe)],
+            format!("uneven frames (1% low {low1:.1} of {avg:.1} fps, {severe:.1} severe hitches a minute): frame-rate match on"),
+        );
+    }
+    if latency > 90.0 && unset_or("reflex", "off") {
+        set(
+            &mut out,
+            "reflex",
+            "on",
+            "latency",
+            vec![format!("{latency:.0}")],
+            format!("input lag {latency:.0} ms: Reflex on"),
+        );
+    }
+    if avg >= 45.0 && low1 >= 40.0 && latency <= 90.0 && unset_or("frame_generation", "off") {
+        set(
+            &mut out,
+            "frame_generation",
+            "auto",
+            "fg_auto",
+            vec![fmt1(avg)],
+            format!("a steady {avg:.1} fps base: frame generation auto"),
+        );
+    }
+    if cpu_bound && is("image_boost", "off") {
+        set(&mut out, "image_boost", "on", "boost", vec![], "the processor held the frames and the card had room: image boost on".into());
+    }
+    if perf_over_quality && avg > 0.0 && avg < 30.0 {
+        if cpu_bound {
+            let crowd = current.get("crowd_density").and_then(|v| v.trim_end_matches('%').parse::<f64>().ok()).unwrap_or(100.0);
+            if crowd > 75.0 {
+                set(&mut out, "crowd_density", "75%", "crowd", vec![fmt1(avg)], format!("{avg:.1} fps, processor-bound: crowds at 75%"));
+            }
+        } else if gpu_bound {
+            let at = current
+                .get("upscaler_mode")
+                .and_then(|m| UPSCALER_MODES.iter().position(|x| x.eq_ignore_ascii_case(m)))
+                .unwrap_or(2);
+            if let Some(next) = UPSCALER_MODES.get(at + 1) {
+                set(
+                    &mut out,
+                    "upscaler_mode",
+                    next,
+                    "upscaler",
+                    vec![fmt1(avg), (*next).to_owned()],
+                    format!("{avg:.1} fps, card-bound: upscaler {next}"),
+                );
+            }
+        }
+    }
+    if out.settings.is_empty() {
+        out.reasons.push(TuneReason { code: "even", args: vec![fmt1(low1), fmt1(avg)] });
+        english.push(format!("nothing to change: the last session ran evenly enough (1% low {low1:.1} of {avg:.1} fps)"));
+    }
+    out.reason = english.join("; ");
+    out
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1607,6 +1763,46 @@ mod tests {
     }
 
     #[test]
+    fn the_last_session_tunes_only_what_keeps_the_picture_unless_asked() {
+        let playtest = "x dairi: dairi build 2.4.0\n\
+            INFO SESSION SUMMARY: secs=900 fps_avg=20.2 fps_low1=8.1 limit=cpu severe_hitches=23\n\
+            INFO GOALS: smooth severe_per_min=1.5 fps_low01=6.2 | fast fps_avg=20.2 fps_low1=8.1 | instant latency_avg_ms=183 latency_p99_ms=330\n";
+        let mut current = settings::Values::new();
+        current.insert("image_boost".into(), "off".into());
+        let tune = tune_from_session(playtest, &current, false);
+        assert!(tune.found);
+        let keys: Vec<&str> = tune.settings.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["frame_rate_match", "image_boost", "reflex"]);
+        assert!(!tune.settings.contains_key("crowd_density") && !tune.settings.contains_key("frame_generation"));
+        assert!(!tune.reason.contains('\n') && tune.reason.contains("1% low 8.1 of 20.2 fps"), "{}", tune.reason);
+        assert_eq!(tune.reasons[0], TuneReason { code: "uneven", args: vec!["8.1".into(), "20.2".into(), "1.5".into()] });
+
+        // Ticked: fewer crowds for a processor-bound 20 fps.
+        let tune = tune_from_session(playtest, &current, true);
+        assert_eq!(tune.settings.get("crowd_density").map(String::as_str), Some("75%"));
+        // Card-bound: the next upscaler mode.
+        let card = playtest.replace("limit=cpu", "limit=gpu");
+        let tune = tune_from_session(&card, &settings::Values::new(), true);
+        assert_eq!(tune.settings.get("upscaler_mode").map(String::as_str), Some("balanced"));
+
+        // A fast even session: frame generation auto, nothing lowered.
+        let fast = "INFO SESSION SUMMARY: fps_avg=58.0 fps_low1=47.0 limit=gpu\nINFO GOALS: smooth severe_per_min=0.1 | instant latency_avg_ms=60\n";
+        let tune = tune_from_session(fast, &settings::Values::new(), true);
+        assert_eq!(tune.settings.into_iter().collect::<Vec<_>>(), [("frame_generation".to_owned(), "auto".to_owned())]);
+
+        // An even session at what the player set: nothing.
+        let mut on = settings::Values::new();
+        on.insert("frame_generation".into(), "off".into());
+        on.insert("reflex".into(), "on".into());
+        let even = "INFO SESSION SUMMARY: fps_avg=40.0 fps_low1=33.0 limit=gpu\nINFO GOALS: smooth severe_per_min=0.2 | instant latency_avg_ms=95\n";
+        let tune = tune_from_session(even, &on, false);
+        assert!(tune.settings.is_empty() && tune.reasons[0].code == "even", "{tune:?}");
+        // The last session only, and none before the first summary.
+        assert!(!tune_from_session("x dairi: dairi build 2.5.0\n", &on, false).found);
+        assert!(!tune_from_session(&format!("{playtest}x dairi: dairi build 2.5.0\n"), &on, false).found);
+    }
+
+    #[test]
     fn auto_tune_adapts_across_vram_and_cpu_matrix_and_quarantines_proxies_safely() {
         let mk_hw = |gpu: &str, vid: u32, did: u32, vram_gb: usize, ram_gb: u64, log: usize, phys: usize, native_mfg: bool| crate::hardware::Hardware {
             gpu: Some(gpu.into()),
@@ -1621,6 +1817,14 @@ mod tests {
             native_mfg,
         };
         let cfg = Config::default();
+
+        // Without "Performance over quality" the picture is never lowered:
+        // the default's hardware RT stays on an 8 GB card.
+        let kept = compute_auto_tune(&mk_hw("NVIDIA GeForce RTX 3060 Ti", 0x10DE, 0x2489, 8, 16, 12, 6, false), &cfg);
+        assert_eq!((kept.launch.console.as_str(), kept.launch.rt.as_str()), ("series-s", "hardware"));
+        assert!(kept.reasons.iter().any(|r| r.contains("Performance over quality")));
+        let mut cfg = cfg;
+        cfg.launch.perf_over_quality = true;
 
         // 8 GB RTX 3060 Ti + 6C/12T + 16 GB RAM -> Series S, RT Off, INT8 Auto, Submit-Ahead Auto.
         let low = compute_auto_tune(&mk_hw("NVIDIA GeForce RTX 3060 Ti", 0x10DE, 0x2489, 8, 16, 12, 6, false), &cfg);
