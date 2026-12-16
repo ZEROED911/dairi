@@ -1957,6 +1957,8 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("card_frame_us_avg", crate::cardzones::busy_summary()[0]),
         ("card_frame_us_most", crate::cardzones::busy_summary()[1]),
         ("card_cpu_saved_ms", crate::cardline::saved_ms_total()),
+        ("image_boost_ups", crate::imageboost::summary()[0]),
+        ("image_boost_downs", crate::imageboost::summary()[1]),
     ]
 }
 
@@ -18849,7 +18851,9 @@ mod mips_retire_batch_tests {
                 "governor_frame_cpu_ms",
                 "card_frame_us_avg",
                 "card_frame_us_most",
-                "card_cpu_saved_ms"
+                "card_cpu_saved_ms",
+                "image_boost_ups",
+                "image_boost_downs"
             ]
         );
         let s = super::SessionStats::new();

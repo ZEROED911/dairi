@@ -242,7 +242,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .filter(|v| v.is_finite() && (60.0..=110.0).contains(v))
                 .map(f64::round),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
+        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr | Target::ImageBoost => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -287,6 +287,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerationMinBaseFps => larp_gpu::dlssfg::ask_min_base_fps(
             value.map_or(larp_gpu::dlssfg::DEFAULT_MIN_BASE_FPS, |v| v as u32),
         ),
+        Target::ImageBoost => larp_gpu::imageboost::ask(value.is_none_or(|v| v >= 0.5)),
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
@@ -327,6 +328,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameWarp => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::ImageBoost => larp_gpu::imageboost::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::FrameGenerator | Target::FrameGenerationMinBaseFps => larp_gpu::dlssfg::status(),
@@ -678,6 +680,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::FrameGenerationMinBaseFps
+            | Target::ImageBoost
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -716,6 +719,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::FrameGenerationMinBaseFps
+            | Target::ImageBoost
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov

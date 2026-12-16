@@ -52,6 +52,8 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// The image boost (`larp_gpu::imageboost`): 0 off, 1 on (default).
+    ImageBoost,
     /// The title's frame rate under which frame generation pauses
     /// (`larp_gpu::dlssfg::ask_min_base_fps`): 0 never.
     FrameGenerationMinBaseFps,
@@ -100,6 +102,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::FrameGenerationMinBaseFps => Some("40"),
+            Target::ImageBoost => Some("on"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("default"),
@@ -125,6 +128,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::FrameGenerationMinBaseFps
+            | Target::ImageBoost
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -536,6 +540,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("30", 30.0), c("40", 40.0), c("50", 50.0), c("60", 60.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION_MIN_BASE_FPS"),
+    },
+    Setting {
+        key: "image_boost",
+        page: Page::Picture,
+        label: "Image boost when the card is idle",
+        about: "With DLSS: while the card's own clock shows it idle through most of a frame, the picture renders larger than the upscaler mode you chose, a step at a time up to native (DLAA), and steps back down when the card fills. Never below your choice. Each step re-makes the picture's targets once (a short pause). On by default.",
+        target: Target::ImageBoost,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_IMAGE_BOOST"),
     },
     Setting {
         key: "reflex",

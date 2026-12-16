@@ -210,9 +210,52 @@ fn resolved_scale(scale: f32, console: Console, upscaler: u32, output: Option<(u
     scale
 }
 
+/// The image boost's scale over the player's ([`crate::imageboost`]):
+/// an `f32`'s bits, 0 for none.
+static BOOST_SCALE: AtomicU32 = AtomicU32::new(0);
+
+/// The scale asked: the player's, or the boost's where it is larger.
+fn boosted(asked: f32, boost: u32) -> f32 {
+    match boost {
+        0 => asked,
+        b => asked.max(f32::from_bits(b)),
+    }
+}
+
+/// The image boost asks for `scale` over the player's (`None`: the
+/// player's); taken at the title's next frame reset, as the player's is.
+pub(crate) fn boost_to(scale: Option<f32>) {
+    BOOST_SCALE.store(scale.map_or(0, |s| sanitize_scale(s).to_bits()), Relaxed);
+}
+
+/// The image boost's scale, where one is asked.
+pub(crate) fn boost() -> Option<f32> {
+    match BOOST_SCALE.load(Relaxed) {
+        0 => None,
+        b => Some(f32::from_bits(b)),
+    }
+}
+
+/// The player's own scale.
+pub(crate) fn asked_scale() -> f32 {
+    f32::from_bits(ASKED_SCALE.load(Relaxed))
+}
+
+/// Whether the image boost may step: DLSS answers the title and its frame
+/// reset is hooked (a step is taken there).
+pub(crate) fn boostable() -> bool {
+    RESET_REQUEST.load(Relaxed) != 0 && TAKEN.load(Relaxed) != NOT_TAKEN && upscaler_of(TAKEN.load(Relaxed)) == DLSS
+}
+
+/// The scale the title would be given for `scale` with the upscaler and
+/// output as they are (native only where it is allowed).
+pub(crate) fn resolves(scale: f32) -> f32 {
+    resolved_scale(scale, crate::console::current(), asked_upscaler(), BUDGETED_OUTPUT.get().copied())
+}
+
 fn asked_for() -> u64 {
     let upscaler = asked_upscaler();
-    let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    let scale = boosted(f32::from_bits(ASKED_SCALE.load(Relaxed)), BOOST_SCALE.load(Relaxed));
     let scale = resolved_scale(scale, crate::console::current(), upscaler, BUDGETED_OUTPUT.get().copied());
     u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT
 }
@@ -2820,6 +2863,14 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_boost_only_ever_raises_the_players_scale() {
+        assert_eq!(super::boosted(0.5, 0), 0.5);
+        assert_eq!(super::boosted(0.5, 0.77f32.to_bits()), 0.77);
+        // A player's scale over the boost's wins.
+        assert_eq!(super::boosted(1.0, 0.77f32.to_bits()), 1.0);
+    }
+
     #[test]
     fn early_features_come_super_resolution_first_and_skips_are_bounded() {
         assert_eq!(super::early::plan(false, true), vec![None]);
