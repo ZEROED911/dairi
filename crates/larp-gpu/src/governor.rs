@@ -23,14 +23,23 @@
 //!   [`workers_for`] (the PC's processors less the frame's demand), it waits
 //!   until the preparing ends, at most [`YIELD_MOST`]. Work the title waits
 //!   for never comes here (a blocked read, a pipeline a draw needs).
+//! * The wait is on the end of the preparing, not on a clock: the
+//!   submitting thread wakes the waiters as it ends ([`prep_ended`]), and a
+//!   waiter waits for that at most what is left of [`YIELD_MOST`]. Its
+//!   priority is lifted to normal for the wait and set back as it wakes, so
+//!   it is not left ready and unrun behind the frame's threads (the 2.5.1
+//!   log: sleeps of 1 ms at below-normal priority on a machine 90% busy
+//!   ended up to 65 ms later).
 //! * Every five seconds a line says the background's and the frame's
-//!   processor ms, the yields and the longest one.
+//!   processor ms, the yields, the longest one and how many the end of the
+//!   preparing woke.
 //!
 //! `DAIRI_GOVERNOR=0` turns the waits off (the measure and the line stay).
+//! `DAIRI_GOVERNOR_WAKE=0` waits in sleeps of 1 ms as 2.5.1 did.
 
 use std::cell::Cell;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// What a thread is to the frame.
@@ -64,9 +73,9 @@ thread_local! {
 static FREE_TENTHS: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Processors the frame-critical threads used in the last second, rounded up.
 static DEMAND: AtomicU32 = AtomicU32::new(0);
-/// Yields, their microseconds, the longest one; for the five-second line
-/// (taken) and the session (kept).
-static YIELDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Yields, their microseconds, the longest one, those the end of the
+/// preparing woke; for the five-second line (taken) and the session (kept).
+static YIELDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static SESSION: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -157,22 +166,135 @@ pub fn pace_until(worker: usize, configured: usize, stop: impl Fn() -> bool) {
         return;
     }
     let began = Instant::now();
-    // A sleep lasts at least the system's timer tick, and a below-normal
-    // thread on a full machine wakes later still: the 2.5 playtest's waits
-    // asked for half a millisecond at a time and ran to 99 ms. So no sleep
-    // begins that could end past the budget, and the first is one tick.
-    loop {
-        std::thread::sleep(STEP);
-        if !another_step(began.elapsed()) || !ask() {
-            break;
+    let woken = if wake_wanted() {
+        let _lift = Lift::normal();
+        wait_for_end(&WAKE, YIELD_MOST, ask)
+    } else {
+        // 2.5.1: a sleep lasts at least the system's timer tick, so no sleep
+        // begins that could end past the budget, and the first is one tick.
+        loop {
+            std::thread::sleep(STEP);
+            if !another_step(began.elapsed()) || !ask() {
+                break;
+            }
         }
-    }
+        false
+    };
     let us = began.elapsed().as_micros() as u64;
     YIELDS[0].fetch_add(1, Relaxed);
     YIELDS[1].fetch_add(us, Relaxed);
     YIELDS[2].fetch_max(us, Relaxed);
+    YIELDS[3].fetch_add(u64::from(woken), Relaxed);
     SESSION[0].fetch_add(1, Relaxed);
     SESSION[1].fetch_max(us, Relaxed);
+}
+
+fn wake_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_GOVERNOR_WAKE"))
+}
+
+/// Where waiters wait for the end of a preparing: its count of ends, the
+/// waiters, and the condition they wait on.
+pub struct Wake {
+    ends: Mutex<u64>,
+    waiters: AtomicU32,
+    moved: Condvar,
+}
+
+impl Wake {
+    pub const fn new() -> Self {
+        Self { ends: Mutex::new(0), waiters: AtomicU32::new(0), moved: Condvar::new() }
+    }
+
+    /// A preparing ended: the waiters wake. One load when none waits.
+    pub fn ended(&self) {
+        if self.waiters.load(SeqCst) == 0 {
+            return;
+        }
+        *self.ends.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.moved.notify_all();
+    }
+}
+
+impl Default for Wake {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static WAKE: Wake = Wake::new();
+
+/// From the submitting thread as it stops preparing (`crate::host`).
+pub(crate) fn prep_ended() {
+    WAKE.ended();
+}
+
+/// Waits until `ask` no longer holds, woken by [`Wake::ended`], at most
+/// `budget`. Whether an end woke it before the budget ran out.
+pub fn wait_for_end(wake: &Wake, budget: Duration, ask: impl Fn() -> bool) -> bool {
+    let began = Instant::now();
+    wake.waiters.fetch_add(1, SeqCst);
+    let mut ends = wake.ends.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = *ends;
+    let mut woken = false;
+    // `ask` is asked again under the lock: an end between the caller's
+    // asking and here bumped the count under it, or is seen now.
+    while ask() {
+        let Some(left) = budget.checked_sub(began.elapsed()) else { break };
+        if left.is_zero() {
+            break;
+        }
+        let (now, timed_out) = wake.moved.wait_timeout(ends, left).unwrap_or_else(|e| e.into_inner());
+        ends = now;
+        if *ends != seen {
+            woken = true;
+        }
+        if timed_out.timed_out() {
+            break;
+        }
+    }
+    drop(ends);
+    wake.waiters.fetch_sub(1, SeqCst);
+    woken
+}
+
+/// The calling thread's priority lifted to normal while it lives, when it
+/// was below; set back as it goes. A thread below normal that a wait ends
+/// for runs at once instead of behind every normal thread ready.
+struct Lift(Option<i32>);
+
+impl Lift {
+    fn normal() -> Self {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+        };
+        /// `GetThreadPriority`'s failure (`THREAD_PRIORITY_ERROR_RETURN`, MAXLONG).
+        const ERROR_RETURN: i32 = i32::MAX;
+        // SAFETY: the calling thread's own pseudo handle; plain calls.
+        unsafe {
+            let was = GetThreadPriority(GetCurrentThread());
+            if was == ERROR_RETURN || was >= THREAD_PRIORITY_NORMAL {
+                return Self(None);
+            }
+            let lifted = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) != 0;
+            Self(lifted.then_some(was))
+        }
+    }
+}
+
+impl Drop for Lift {
+    fn drop(&mut self) {
+        if let Some(was) = self.0 {
+            // SAFETY: as above.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    was,
+                );
+            }
+        }
+    }
 }
 
 /// One sleep of a wait.
@@ -296,6 +418,7 @@ fn run() {
             let yields = YIELDS[0].swap(0, Relaxed);
             let yield_us = YIELDS[1].swap(0, Relaxed);
             let longest = YIELDS[2].swap(0, Relaxed);
+            let woken = YIELDS[3].swap(0, Relaxed);
             tracing::info!(
                 background_cpu_ms = by_class_5s[Class::Background as usize] / 1000,
                 frame_cpu_ms = by_class_5s[Class::FrameCritical as usize] / 1000,
@@ -305,7 +428,9 @@ fn run() {
                 yields,
                 yield_ms = format_args!("{:.1}", yield_us as f64 / 1e3),
                 longest_yield_ms = format_args!("{:.1}", longest as f64 / 1e3),
+                woken_by_prep_end = woken,
                 on = wanted(),
+                wake = wake_wanted(),
                 "governor: the last 5 s"
             );
             by_class_5s = [0; 3];
@@ -398,35 +523,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workers_follow_the_processors_the_frame_leaves() {
-        // 16 processors, the frame used 6: 10 of a pool of 12 may run.
-        assert_eq!(workers_for(16, 6, 12), 10);
-        // Never more than the pool, never fewer than one.
-        assert_eq!(workers_for(16, 0, 4), 4);
-        assert_eq!(workers_for(8, 12, 4), 1);
-    }
-
-    #[test]
-    fn a_background_worker_waits_only_while_the_frame_is_prepared_and_short_of_processors() {
-        // Not preparing: never.
-        assert!(!should_yield(false, 0, 8, 9, 1));
-        // Preparing, plenty idle, within the allowed: no.
-        assert!(!should_yield(true, 60, 4, 0, 4));
-        // Preparing, 2.5 idle, the frame uses 4: yes.
-        assert!(should_yield(true, 25, 4, 0, 4));
-        // Preparing, past the allowed workers: yes.
-        assert!(should_yield(true, 60, 4, 4, 4));
-    }
-
-    #[test]
-    fn a_wait_never_starts_a_sleep_that_could_end_past_its_budget() {
-        assert!(another_step(Duration::ZERO));
-        assert!(another_step(Duration::from_millis(2)));
-        assert!(!another_step(Duration::from_micros(2_100)));
-        assert!(!another_step(Duration::from_millis(30)));
-    }
-
-    #[test]
     fn threads_of_one_pool_add_up_under_its_name() {
         let threads = [
             ("worker 0".to_owned(), 4_000),
@@ -458,6 +554,80 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn workers_follow_the_processors_the_frame_leaves() {
+        // 16 processors, the frame used 6: 10 of a pool of 12 may run.
+        assert_eq!(workers_for(16, 6, 12), 10);
+        // Never more than the pool, never fewer than one.
+        assert_eq!(workers_for(16, 0, 4), 4);
+        assert_eq!(workers_for(8, 12, 4), 1);
+    }
+
+    #[test]
+    fn a_background_worker_waits_only_while_the_frame_is_prepared_and_short_of_processors() {
+        // Not preparing: never.
+        assert!(!should_yield(false, 0, 8, 9, 1));
+        // Preparing, plenty idle, within the allowed: no.
+        assert!(!should_yield(true, 60, 4, 0, 4));
+        // Preparing, 2.5 idle, the frame uses 4: yes.
+        assert!(should_yield(true, 25, 4, 0, 4));
+        // Preparing, past the allowed workers: yes.
+        assert!(should_yield(true, 60, 4, 4, 4));
+    }
+
+    #[test]
+    fn a_wait_never_starts_a_sleep_that_could_end_past_its_budget() {
+        assert!(another_step(Duration::ZERO));
+        assert!(another_step(Duration::from_millis(2)));
+        assert!(!another_step(Duration::from_micros(2_100)));
+        assert!(!another_step(Duration::from_millis(30)));
+    }
+
+    #[test]
+    fn a_waiter_wakes_when_the_preparing_ends_not_when_its_budget_does() {
+        static W: Wake = Wake::new();
+        static PREPARING: AtomicBool = AtomicBool::new(true);
+        let ender = std::thread::spawn(|| {
+            // Until the waiter waits, then end the preparing.
+            while W.waiters.load(SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            PREPARING.store(false, SeqCst);
+            W.ended();
+        });
+        let began = Instant::now();
+        let woken = wait_for_end(&W, Duration::from_secs(10), || PREPARING.load(SeqCst));
+        ender.join().unwrap();
+        assert!(woken);
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert_eq!(W.waiters.load(SeqCst), 0);
+        // Nothing to wait for: back at once, not woken.
+        assert!(!wait_for_end(&W, Duration::from_secs(10), || false));
+        // Never ended: back at the budget.
+        let began = Instant::now();
+        assert!(!wait_for_end(&W, Duration::from_millis(20), || true));
+        assert!(began.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn a_lift_sets_a_low_thread_to_normal_and_back() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+        };
+        std::thread::spawn(|| unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            {
+                let _lift = Lift::normal();
+                assert_eq!(GetThreadPriority(GetCurrentThread()), THREAD_PRIORITY_NORMAL);
+            }
+            assert_eq!(GetThreadPriority(GetCurrentThread()), THREAD_PRIORITY_BELOW_NORMAL);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

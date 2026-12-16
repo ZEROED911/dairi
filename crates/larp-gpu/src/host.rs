@@ -1113,7 +1113,11 @@ pub(crate) fn preparing() -> bool {
 fn submitting(phase: u64, lists: usize) {
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);
-    SUBMITTING[0].store(phase, Ordering::Relaxed);
+    let was = SUBMITTING[0].swap(phase, Ordering::SeqCst);
+    // The governor's waiters wait for this (`crate::governor::prep_ended`).
+    if was == 1 && phase != 1 {
+        crate::governor::prep_ended();
+    }
 }
 
 /// What the submitting thread is doing now and for how long (the stall
