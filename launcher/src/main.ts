@@ -1566,7 +1566,7 @@ function renderHeroHeaderInner(): string {
         <div class="hero-eyebrow">
           <span class="hero-eyebrow-dot"></span>
           <span>${tx('Standalone D3D12 Edition')}</span>
-          <span class="hero-version-tag">v${esc(boot?.appVersion || '2.5.1')}</span>
+          <span class="hero-version-tag">v${esc(boot?.appVersion || '2.6.0')}</span>
         </div>
         <h1 class="hero-title">${getPageTitleHtml()}</h1>
         <div class="hero-pills">
@@ -4986,7 +4986,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * ============================================================================ */
 
 function drawUpdateUi(): void {
-  const version = boot?.appVersion || '2.5.1'
+  const version = boot?.appVersion || '2.6.0'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -5599,7 +5599,7 @@ function mountShell(): void {
             <span class="brand-logo" data-tauri-drag-region>${icons.brand}</span>
             <span class="brand-wordmark" data-tauri-drag-region>DAIRI</span>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates')}">
-              <span class="rail-update-ver">v${esc(boot?.appVersion || '2.5.1')}</span>
+              <span class="rail-update-ver">v${esc(boot?.appVersion || '2.6.0')}</span>
             </button>
           </div>
 

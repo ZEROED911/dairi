@@ -1,5 +1,142 @@
 # Changelog
 
+## 2.6.0
+
+Full power: more frames from the same PC without touching the picture.
+Aimed at what the 2.5.1 playtest showed: 20.7 fps on average (median
+16.7, 1% low 8.2) at a render of 1968x1104, the card busy 40 ms a frame,
+the processor busy 90% of the time and saturated 75%, 16.3 ms to prepare
+a frame, 429 s of worker time inflating zlib, and governor waits of up to
+65 ms. The title is not installed on the machine this was built on, so
+**no in-game effect below is measured**: each is UNMEASURED until the
+next log. What is tested is the policy each change follows (unit tests)
+and that the build and its checks pass. Nothing lowers the picture: no
+resolution, detail, distance, shadow, texture, effect, ray tracing or
+upscaler setting changes, and no draw is skipped.
+
+### Found (from the 2.5.1 playtest log)
+- **The card is the first limit in play.** `card_frame_us_avg=40017`
+  (most 54,107) for frames of 41 to 83 ms; in play the card was busy 38
+  to 54 ms of each frame. The card line's busy share was
+  50 to 90% in most reports and over 90% in 29 of 205.
+- **The title's own async compute is off.** The recording threads added
+  over the title's 5 (7 in all here, `DAIRI_SUBRENDER_WORKERS`) reuse the
+  slots of the title's async compute contexts, so the patch turns its switch off ("recording threads:
+  7 ... async compute off"). The card line's "compute 0.00 ms in 0.0
+  lists" is that, not a fault of the host queue.
+- **Preparing a frame is mostly small sends and preludes.** Of 16.3 ms:
+  small sends 166.5 ms a second (about 0.73 ms a submission, 11
+  submissions a frame), preludes 95.6, texture sends 45.5, execute 41.6,
+  begin 35.4, after 25.7.
+- **Inflating zlib cost 429,391 ms of worker time**, BCPack 1,188 ms. The
+  result store kept the BCPack part only.
+- **The governor's longest wait was 65,054 us** against a 4 ms budget:
+  waiters slept 1 ms at a time at below-normal priority on a busy PC.
+- **Memory pressure began at 251 s and never ended** (free commit 2.2 to
+  5 GB). From then on the arena gave every free page back, so every page
+  it handed out was fresh: 6,767 MB warm against 89,038 MB fresh.
+- **The latency was 108 ms on average, 970 ms at the 99th percentile.**
+- **The image boost stayed at the player's scale, as it should.** The
+  next rung (native) would need about 1.69 times the card's time; in play
+  that was 64 to 91 ms against a 75% room of 31 to 62 ms. Only the menus,
+  in the first two minutes, had room.
+- **Mips held back are made where their bytes land.** 6,491 held back,
+  6,722 made at landing, off the frame's thread; 2,492 made inside a
+  frame's preparation in 17.6 minutes.
+- **Detiles were still mostly on the processor**: 2,064,892 against
+  78,027 on the card, 70% of them tails.
+
+### Changes of behaviour
+- **Profiles every 5 s** (Phase 0). The card's ten longest host lists by
+  its own clock with their draws, dispatches, ray-tracing builds,
+  barriers, targets and longest pipeline (`card profile`,
+  `DAIRI_CARD_PROFILE=0` turns it off); the parts of preparing, with small
+  sends split by kind (`prep parts`, `DAIRI_PREP_PARTS=0`); and processor
+  time by thread name (`cpu profile`, `DAIRI_CPU_PROFILE=0`). Costs are in
+  each commit; all well under 0.1 ms a frame.
+- **The governor wakes its waiters as the preparing ends** (C3). A waiter
+  waits on a signal the submitting thread gives, for at most what is left
+  of its 4 ms, at normal priority for the wait. The 5 s line counts
+  `woken_by_prep_end`. `DAIRI_GOVERNOR_WAKE=0` sleeps 1 ms at a time as
+  before.
+- **Inflated zlib results are kept on disk** (C2). The result store also
+  keeps zlib results of 16 KiB and up, byte for byte what the inflate
+  gave; a later run reads them back instead of inflating again. Its cap
+  goes from 256 GB to 20 GB (`LARP_DSTORAGE_CACHE_GB` and the launcher's
+  cap still win). A 5 s `dstorage store` line and `dstorage_store_hits` /
+  `dstorage_store_saved_ms`. `DAIRI_ZLIB_STORE=0` keeps zlib out.
+- **The arena keeps a quarter of its free pages under pressure** (own
+  idea). 64 MB on a 32 GB PC, the lowest pages, which are handed out
+  next; the rest still go back. In the allocator's simulation 60% of
+  hand-outs are fresh instead of 100%. `DAIRI_ARENA_KEEP_UNDER_PRESSURE=0`
+  keeps none as before.
+- **Frame generation "Auto" steps aside while frames are late** (F, off
+  by default). Besides the 40 fps floor it pauses while the latency stays
+  over 80 ms for 30 frames, resumes under 70 ms for 60, and asks for 3x
+  once the base holds 60 (back to 2x under 55). Logged as `frame
+  generation auto: ...`; `frame_generation_late_pauses`,
+  `frame_generation_count_switches`.
+- **`larp nvprofile --power max`** sets "Prefer maximum performance" in
+  dairi.exe's own NVIDIA profile and prints the value it had
+  (`power_before=`); `--power <value>` puts it back.
+
+### Launcher
+- **"Maximum performance"** (M), a switch beside "Performance over
+  quality", off by default. Turning it on asks once, in plain words.
+  While the game runs: the fastest power plan (Ultimate, else High
+  performance, else the active one), minimum processor state and cores
+  kept unparked at 100%, the game above normal priority, and on an NVIDIA
+  card the game's own profile prefers maximum performance. Every change
+  is a line in the launcher's log. What to put back is written to
+  `maximum-performance-undo.json` before the first change and put back
+  when the game closes, or at the next start of the launcher if it or the
+  PC stopped first. Hardware-accelerated GPU scheduling, Game Mode and
+  Memory Integrity are only reported, each with how to change it; programs
+  taking 2% or more of the processor are named, never closed.
+- **"Clear DirectStorage Cache"** in the storage panel removes the result
+  store while the game is not running.
+
+### What to look at in the next log
+| Change | Log line or key | Value to hope for |
+|---|---|---|
+| Card profile | `card profile: the last 5 s` | names the lists that hold the 40 ms; barriers a frame |
+| Prep parts | `prep parts: the last 5 s` | says which part of small sends to batch; `prep_ms` ≤ 9 |
+| CPU profile | `cpu profile: the last 5 s` | which threads take the processor; busy ≤ 75%, saturated ≤ 40% |
+| Governor wake | `governor: the last 5 s` `woken_by_prep_end`, `governor_yield_most_us` | most ≤ 6000 us (from 65,054) |
+| zlib store | `dstorage store: the last 5 s`, `dstorage_store_hits`, `dstorage_store_saved_ms` | second run: `dstorage_inflate_cpu_ms` −70% (from 429,391) |
+| Arena under pressure | `arena_warm_mb` / `arena_fresh_mb` | warm keeps growing after `memory pressure began` |
+| Frame generation auto | `frame generation auto:`, `frame_generation_late_pauses` / `_count_switches` | off while latency > 80 ms; no flapping |
+| Maximum performance | launcher log `Maximum performance:` and `... undone:` lines | each change has its undo line; plan back after close |
+| Image boost | card line `boost="rung ..."`, `image_boost_ups` | climbs only when `card_pct` is low |
+| Hitches and latency | `severe_hitches`, `latency_avg_ms`, `latency_p99_ms` | ≤ 1/min; ≤ 80 / ≤ 250 ms |
+
+### Not done, and why
+- **Card to 28 ms (G1)**: the card profile comes first; without it no
+  list or barrier can be named. The title's async compute is off because
+  of the added recording threads; whether 5 threads with async compute
+  beats 7 without it can only be measured in play
+  (`DAIRI_SUBRENDER_WORKERS=5` gives that comparison).
+- **Preparing on several cores, batched small sends (C1)**: the order of
+  sends is the order the card must see; batching without the prep-parts
+  split could reorder copies the title waits on. The split is in this
+  build. ExecuteIndirect has no proof of the same picture.
+- **Detile cache and GDeflate (C2)**: detiles on the processor cost
+  about 6 s a session (2.06 M at a few us); GDeflate needs the
+  DirectStorage runtime's card decompression, which the layer does not
+  have.
+- **Image boost thresholds and mips (Q)**: checked against the log above;
+  both did what they should, so neither changed.
+- **More pipelines kept ahead**: 4,229 stopped at the commit ceiling
+  (19,617 MB) while memory was already pressed; raising the ceiling would
+  feed the pressure.
+- **The NVIDIA power mode is put back at the first start after the
+  switch is turned off, not at every close**: the setting lives in the
+  game's own profile, which acts only while the game runs, and putting it
+  back at every close would ask for administrator approval twice a
+  session.
+- **The targets** cannot be checked without the game; the table above
+  gives the line for each.
+
 ## 2.5.1
 
 A fix for the freezes the 2.5.0 playtest showed: 90 freezes of 2.5 to
