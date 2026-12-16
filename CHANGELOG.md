@@ -1,5 +1,256 @@
 # Changelog
 
+## 2.5.0
+
+Nine fronts aimed at what the 2.4.0 playtest showed: the 10.5 s freeze
+after the menus, a PC 92% busy at 20 fps, reads the title waited on for
+two seconds, an input lag of 183 ms, and a card that sat idle with no
+number to say so. The title is not installed on the machine this was
+built on, so **no in-game effect below is measured**: each is marked
+UNMEASURED. What is tested is the policy each change follows (unit
+tests), and that the build and its checks pass. Nothing lowers the
+picture by default. The few frames the early upscaler features may skip
+are counted and logged, and the only lowering of quality is in the
+launcher, behind a box that is off.
+
+### Found (from the playtest log)
+- **The freeze after the menus was the upscaler being made.** Its Ray
+  Reconstruction feature was created inside a frame in play (8,765 ms,
+  `dlss_feature_make_most_ms`), and the standby Super Resolution copy
+  right after it (822 ms). Together they made one 10.5 s freeze. The
+  title creates its upscaler context about 84 s before the world.
+- **The processor is the limit, not the card.** 20.2 fps on average with
+  a 1% low of 8.1, the processor 92% busy, and hitch lines that found up
+  to 25 threads ready with none running. Preparing a frame's submissions
+  took 16.1 ms at 5,729 draws, as one figure with no stage named.
+- **Blocked reads waited for each other.** 1,105,139 of 1,729,475 reads
+  were ones the title was blocked on, and 43,270 of them were late. One
+  read waited 2,069 ms for a worker and 2,081 ms in all. The weighted
+  round robin among blocked reads moved every waited status forward a
+  little, so each waited the longest. Reads ahead could also start past
+  a blocked read that did not fit the staging buffer.
+- **The card's time was not measured.** The frame line's "ms on the GPU"
+  was the processor's wait for the card. It read 0.0 when nothing waited.
+- **Memory held 4 GB free at best.** `private_mb_most=30409` and
+  `commit_free_least_mb=3010`, with a 14 GB working-set floor that
+  stepped down only under 1 GB free. 5.3 GB of the host's private bytes
+  were `host_other_mb`, with nothing to say what they were.
+- **Detiling was still mostly on the processor.** 2,126,733 detiles ran
+  on the processor and 77,095 on the card.
+- **Input lag 183 ms on average, 330 ms at the 99th percentile.** The
+  pad's state could be up to 8 ms old when the title read it.
+
+### Changes of behaviour
+- **The upscaler features are made early** (F4). When the title creates
+  its upscaler context, both features are made on a thread of their
+  own: Super Resolution first, then Ray Reconstruction. They are run on
+  a list of the layer's own and waited for on the graphics queue. If a
+  frame would upscale while one is still being made, it keeps the
+  picture from before instead of waiting, for at most 30 frames. Those
+  frames are counted, and the first is logged. Past that it waits at
+  most 3 s, and says so. `DAIRI_DLSS_EARLY=0` turns it off. Tested: the
+  order of the two and the bound on skipped frames. UNMEASURED.
+- **A governor for the layer's background threads** (F1). Every thread
+  says what it is: frame-critical, near-frame or background. A
+  background worker between two pieces of work waits, 4 ms at most,
+  while a frame is being prepared and fewer processors are idle than the
+  frame uses. Only reads ahead and blob writes are paced. Pools that run
+  inline on the title's thread when full are measured but never held.
+  `DAIRI_GOVERNOR=0` turns the waits off. Tested: the waiting rule.
+  UNMEASURED.
+- **A hitch names the maker of a thread that has no name** (F1).
+  "(title)" means the title's image made it; otherwise it is
+  "(started in <module>)", with no folders.
+- **Blocked reads go first in every way they can wait** (F3):
+  - Among blocked reads, the queue whose waited status lands soonest
+    goes first. Any read past 250 ms goes before those, oldest first.
+  - Reads ahead no longer pass a blocked read, and they hold at most
+    half the staging buffer.
+  - A read ahead the title starts to wait on is promoted in place.
+  - A blocked read's decode takes the next free decode slot.
+
+  Tested: each order. UNMEASURED.
+- **Preparing a frame is timed by stage, in every build** (F2). This
+  adds one clock read a stage. **The refresh batch answers a run of
+  refreshes on one copy from its last lookup**, about 14,000 a frame.
+  What is gathered stays the same, and that is tested. Starting
+  preparation earlier was not done (see below). UNMEASURED.
+- **The host pad is read just before the title's next read** (F5). The
+  poll thread learns the title's rhythm from the median interval of its
+  last reads. It then also reads the host 1 ms before the next read is
+  due, and no sooner than 2 ms after its last poll. The image is not
+  warped, and the mouse path is not touched. `DAIRI_PAD_LATE=0` turns it
+  off. Tested: the rhythm and when the next read falls. UNMEASURED.
+- **The working-set floor steps down early** (F6). Under 4 GB of free RAM
+  it no longer rises, and it steps down an eighth a line. Under 1 GB it
+  steps down a quarter, as before. Tested. UNMEASURED.
+- **The card's busy time comes from its own clock, in every build**
+  (F9.1). Each list takes a timestamp at its start and at its close; the
+  copy queue's lists take none. The old figure is now named for what it
+  is: waiting for the card. `DAIRI_CARD_MS=0` turns the timestamps off.
+- **Image boost** (F9.5), a setting: `image_boost` (`LARP_IMAGE_BOOST`),
+  on by default. It renders more, never less. While the processor is the
+  limit and the card idles, it asks the title for a larger render than
+  the player's mode, one rung at a time (0.77, then 1.0). It climbs only
+  while the next rung's estimate stays under 75% of the frame for 30 s,
+  never in the first 2 minutes, 2 minutes apart, and at most 3 times a
+  session. It steps down after two reports over 90%. The player's scale
+  is the floor. Each step is one frame reset of the title's. Tested: the
+  rungs and their timing. UNMEASURED.
+- **Frame generation "auto"** (F9.6), a new `frame_generation` choice
+  that is off by default. It gives 2x while the title's own rate is over
+  40 fps, or over the player's floor where that is higher, through the
+  existing base-pace hysteresis. At 20 fps it stays paused, which is why
+  it is not the default. Tested. UNMEASURED.
+- **Frame-rate match** (F7), a setting: `frame_rate_match`
+  (`LARP_FRAME_RATE_MATCH`), off by default. Every 5 s it measures the
+  rate of the slowest tenth of frames (p10) and caps the pacing clock
+  there:
+  - Two reports in a row under 90% of the cap bring the cap down to that
+    rate.
+  - Two reports at 97% or more raise it by 2 fps.
+  - The cap stays between 20 fps and the player's own cap, and it only
+    lowers that cap.
+
+  Tested: the p10 and the steps. UNMEASURED.
+
+### Fixes
+- **The frame-rate cap is set again when the title's interval crossed
+  it** (F8). Between the title's read of the cap and its set of the
+  clock, a cap that the settings stored was left under the title's
+  60 Hz. It stayed there until the next reset. Tested.
+
+### Measurements added
+- `prep stages: the last 5 s (ms, all submissions)`: the ms of each
+  stage of a submission, plus `batch_lookups` and `batch_last_hits`.
+- `governor: the last 5 s`: `background_cpu_ms`, `frame_cpu_ms`,
+  `yields`, `longest_yield_ms`, `demand_cpus` and `free_cpus`.
+- `dstorage queue: the last 5 s`: queue wait p50, p99 and max for
+  blocked reads and for reads ahead, promotions, and staging refusals.
+- `pad: the last 5 s`: the right stick's reach in five bins, its step
+  against the time between polls, the distinct values its x axis took,
+  and `poll_to_use_p50_ms` and `_p99_ms`.
+- `card: the last 5 s`: `card_ms`, `frame_ms`, `card_pct`,
+  `cpu_saved_ms` (the pieces the card detiled, at the processor's own
+  `cpu_us_a_piece`), and the image boost's rung.
+- The memory line adds `host_modules_mb`, `host_heaps_mb`,
+  `host_large_mb` and `host_large_count`. These are facts of the host's
+  share; `host_other_mb` is as before.
+- New summary keys:
+  - `dlss_early_made`, `dlss_early_used`, `dlss_early_skipped_frames`,
+    `dlss_early_waited_ms`
+  - `governor_yields`, `governor_yield_most_us`,
+    `governor_background_cpu_ms`, `governor_frame_cpu_ms`
+  - `card_frame_us_avg`, `card_frame_us_most`, `card_cpu_saved_ms`
+  - `image_boost_ups`, `image_boost_downs`
+  - `frame_match_changes`, `frame_match_cap_least`
+  - `dstorage_inflate_cpu_ms`, `dstorage_bcpack_cpu_ms`, which are timed
+    in every build
+
+### Launcher
+- **Auto-Tune no longer lowers the picture.** A new box, "Performance
+  over quality", is off by default. Without it, Auto-Tune keeps the
+  player's own console profile and ray tracing, and its reasons say
+  that it did.
+- **Tune from Last Session** reads the last session's summary and GOALS
+  lines and gives its reason in one line. It changes only what leaves
+  the picture as it is:
+  - frame-rate match goes on for uneven frames (1% low under half the
+    average, or more than 0.5 severe hitches a minute)
+  - Reflex goes on over 90 ms of input lag
+  - frame generation goes to auto over a steady 45 fps base
+  - image boost goes on when the processor held the frames
+
+  Only with the box ticked does a slow session also get fewer crowds
+  (processor-bound) or the next upscaler mode (card-bound). Tested.
+- **Presets: Steady, Balanced (the default) and Max fps.** They set
+  frame-rate match, frame generation, Reflex and image boost, and never
+  a picture setting. A test holds that, and that an untouched
+  settings.ini reads as Balanced.
+- The upscaling card and tab add controls for image boost, frame-rate
+  match and frame generation Auto.
+- **The diagnostic bundle** adds the processor's name, the graphics
+  driver's version, the power plan by name and GUID, Game Mode, and
+  settings.ini. It removes the user's name, the PC's name (`<PC>`) and
+  the folders the player chose, replaced by their role (`<GAME>`,
+  `<DATA>`, `<CACHE>`, `<SHADERS>`, `<RUNTIME>`, `<LAUNCHER>`). Tested.
+- **Every `LARP_` variable of the settings table is read.** A new test
+  reads each one through both names and fails on a row nothing parses
+  or a name two rows share. The variables the brief flagged (HDR,
+  upscaler, Reflex, texture detail, crowd density) were all already
+  read, through the table.
+- All new text is in every locale, Arabic included.
+
+### Old audit items, checked again (F8)
+- The frame.rs lines 425-447 the audit cited are now a test. A real
+  race between the title's interval and the cap was found and fixed
+  (above).
+- Frame generation reset loops: none. The hysteresis holds, and the
+  hitch and focus resets are counted.
+- The host.rs thread the audit cited (6836-6851) is the lander. It
+  never takes the submission lock, so it cannot deadlock against it.
+- The submission lock across relay_wait: its waits are already measured
+  (`LATE_STATS`, `LATE_WAITED`, hitch GPU wait). The lock's own wait now
+  shows as a stage on the prep line.
+- The heapfeed FEED lock: the copy already runs after the lock is
+  dropped, and `HELD_US` counts it.
+- The 10 GiB share threshold is for the other vendors' memory tiers. The
+  playtest card's budget was 15,284 MB on the one it does not apply to.
+- The residency queue is pruned at the paging fence, so it is bounded.
+- The English locale: English is the source text, so there is no file to
+  fill.
+- The 234 ms poll gap: the 2.4 log shows `input_poll_gap_most_ms=34`,
+  and the late pad read above aims at what is left.
+- "LARP_ variables read nowhere": disproved by the new test (above).
+
+### What to look at in the next log
+| Change | Log line or key | Value to hope for |
+|---|---|---|
+| Early upscaler features | `DLSS: feature made early`, `dlss_early_made` / `dlss_early_used` / `dlss_early_skipped_frames` | 2 made, used; skipped ≤ 30; `dlss_feature_make_most_ms` not inside play; no freeze over 1 s after the menus |
+| Governor | `governor: the last 5 s`, `governor_yields`, `governor_yield_most_us` | yields > 0 at busy times; most ≤ 4000 us; severe hitches ≤ 0.5/min |
+| Unnamed threads | hitch "who held it" lines | no `""` names |
+| Blocked reads first | `dstorage queue: the last 5 s`, `dstorage_queue_most_ms`, `dstorage_read_most_ms`, `dstorage_blocked_reads_late` | most ≤ 300 ms (from 2069/2081); late −80% (from 43,270) |
+| Prep stages and batch | `prep stages: the last 5 s`, `batch_last_hits` / `batch_lookups`, `prep_ms` | the stage that holds it named; hits a large share; prep ≤ 10 ms at 10k draws |
+| Late pad read | `pad: the last 5 s`, `timed_polls`, `poll_to_use_p50_ms` | timed_polls > 0; p50 ≤ 2 ms; latency avg ≤ 90 ms, p99 ≤ 160 ms |
+| Working-set floor | `working-set floor` lines with `was_mb`, `commit_free_least_mb` | early steps under 4 GB free; least free never under 6000 MB |
+| Memory line | `host_modules_mb`, `host_heaps_mb`, `host_large_mb` | names most of the 5.3 GB of `host_other_mb`; `private_mb_most` −25% |
+| Card clock | 5-s frame line "card busy (its clock)", `card_frame_us_avg` / `_most` | a real figure, no longer 0.0 |
+| Card line | `card: the last 5 s`, `card_pct`, `cpu_saved_ms`, `card_cpu_saved_ms` | card_pct says how idle the card is; detiles on the processor ≤ 10% |
+| Image boost | `image boost: a step up` / `a step down`, `image_boost_ups` / `_downs` | steps up only when card_pct is low; no step down loop |
+| Frame generation auto | `frame generation: auto`, `frame_generation_slow_pauses` | paused under 40 fps |
+| Frame-rate match | `frame-rate match: the cap follows what the PC held the last 5 s`, `frame_match_changes`, `frame_match_cap_least` | few changes; median frame-to-frame change ≤ 4 ms |
+| Cap fix | `frame interval: the cap was set again after a title's interval crossed it` | the player's cap holds after a reset |
+| BCPack timing | `dstorage_inflate_cpu_ms`, `dstorage_bcpack_cpu_ms` | decides whether BCPack on the card pays |
+
+### Not done, and why
+- **Detile on the card (F9.2)**: the processor's detile time a piece is
+  now measured (`cpu_us_a_piece`, `card_cpu_saved_ms`) instead of moved.
+  2.3.0 measured the small and tail pieces at 1.23 us on average. Moving
+  more without the new figure could cost the card more than it saves
+  the processor.
+- **BCPack on the card (F9.3)**: its processor time was never measured.
+  The measure is in this build. The processor path already uses AVX2.
+- **ExecuteIndirect batching (F9.4)**: indirect.rs only clamps
+  arguments today. Batching draws changes what reaches the card, and
+  that cannot be shown to give the same picture without playing.
+- **Starting preparation earlier (F2)**: the stage line comes first, so
+  the next log can say which stage to move.
+- **Dropping kept pipelines under memory pressure (F6)**: make.rs holds
+  borrows of them with no bound, so a drop could free one in use. The
+  heap caches behind `heap_mb` were not audited.
+- **Frame generation auto and frame-rate match are off by default**: at
+  the playtest's 20 fps auto stays paused, and the match lowers the cap.
+  Both are for the player to choose; the Steady and Max fps presets turn
+  them on.
+- **Image boost is on by default, with a risk**: each step is one of the
+  title's frame resets, which can hitch. It steps at most 3 times a
+  session, 2 minutes apart, and never in the first 2 minutes.
+- **The targets** (fps +30%, a 1% low of 12 or more, the latency, the
+  memory and the read times) cannot be checked without the game. The
+  table above gives the line for each.
+- Names already in code comments from earlier releases were left as
+  they are. Nothing new adds one.
+
 ## 2.4.0
 
 Three changes of behaviour aimed at the freezes and the paging the last
