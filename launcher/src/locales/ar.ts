@@ -1049,5 +1049,16 @@ export default {
   "{0} left": "{0} متبقية",
   "Building pipelines {0}%": "بناء خطوط المعالجة {0}%",
   "Frame generation floor": "الحد الأدنى لتوليد الإطارات",
-  "Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.": "يوقف توليد الإطارات مؤقتًا ما دامت اللعبة تعمل بأقل من معدل الإطارات هذا، ويستأنفه عند تجاوزه بنسبة 15%."
+  "Pauses frame generation while the game runs under this frame rate; it resumes 15% above it.": "يوقف توليد الإطارات مؤقتًا ما دامت اللعبة تعمل بأقل من معدل الإطارات هذا، ويستأنفه عند تجاوزه بنسبة 15%.",
+  "Windows power plan": "خطة الطاقة في Windows",
+  "Power saver: Windows keeps the processor slow, and the game's frames wait on the processor more than on the graphics card.": "موفّر الطاقة: يُبقي Windows المعالج بطيئًا، وإطارات اللعبة تنتظر المعالج أكثر مما تنتظر بطاقة الرسومات.",
+  "Switch to Balanced": "التبديل إلى المتوازنة",
+  "Balanced or faster.": "متوازنة أو أسرع.",
+  "Power plan set to Balanced.": "ضُبطت خطة الطاقة على المتوازنة.",
+  "Windows refused the power plan change.": "رفض Windows تغيير خطة الطاقة.",
+  "Windows Game Mode": "وضع الألعاب في Windows",
+  "Off: Windows lets background work (updates, indexing) take processor time from the game while it plays.": "متوقف: يترك Windows أعمال الخلفية (التحديثات والفهرسة) تأخذ وقت المعالج من اللعبة أثناء اللعب.",
+  "On: Windows holds background work back while the game plays.": "مُفعّل: يؤخّر Windows أعمال الخلفية أثناء اللعب.",
+  "Game Mode turned on.": "فُعّل وضع الألعاب.",
+  "Windows refused the Game Mode change.": "رفض Windows تغيير وضع الألعاب."
 } satisfies Record<string, string>

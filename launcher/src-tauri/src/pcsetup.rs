@@ -626,6 +626,63 @@ fn hags_check(mode: Option<u32>) -> Check {
     }
 }
 
+/// Windows' "Power saver" plan (its GUID is the same in every language).
+const POWER_SAVER: &str = "a1841308-3d13-4b6a-8f54-8c2c4fc8c2f8";
+/// Windows' "Balanced" plan, the fix for Power saver.
+const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+
+/// The plan GUID in `powercfg /getactivescheme`'s line, whatever the
+/// language of the words around it.
+fn active_scheme(text: &str) -> Option<String> {
+    text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-')).find_map(|word| {
+        let dashes = word.char_indices().filter(|&(_, c)| c == '-').map(|(i, _)| i).collect::<Vec<_>>();
+        (word.len() == 36 && dashes == [8, 13, 18, 23]).then(|| word.to_ascii_lowercase())
+    })
+}
+
+fn check_power_plan() -> Option<Check> {
+    power_check(active_scheme(&run("powercfg.exe", &["/getactivescheme"])?).as_deref())
+}
+
+fn power_check(scheme: Option<&str>) -> Option<Check> {
+    let title = "Windows power plan";
+    match scheme? {
+        POWER_SAVER => Some(
+            Check::new(
+                "powerplan",
+                title,
+                Status::Warn,
+                "Power saver: Windows keeps the processor slow, and the game's frames wait on the processor more than on the graphics card.",
+            )
+            .fix("Switch to Balanced", false, false),
+        ),
+        _ => Some(Check::new("powerplan", title, Status::Ok, "Balanced or faster.")),
+    }
+}
+
+const GAME_BAR_KEY: &str = r"HKCU\Software\Microsoft\GameBar";
+
+fn check_game_mode() -> Check {
+    game_mode_check(reg_value(GAME_BAR_KEY, "AutoGameModeEnabled").as_deref())
+}
+
+/// Game Mode is on unless the value says 0 (no value: Windows' default, on).
+fn game_mode_check(value: Option<&str>) -> Check {
+    let title = "Windows Game Mode";
+    let off = value.is_some_and(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16) == Ok(0));
+    if off {
+        Check::new(
+            "gamemode",
+            title,
+            Status::Warn,
+            "Off: Windows lets background work (updates, indexing) take processor time from the game while it plays.",
+        )
+        .fix("Turn on", false, false)
+    } else {
+        Check::new("gamemode", title, Status::Ok, "On: Windows holds background work back while the game plays.")
+    }
+}
+
 /// Files of the game dump whose absence the title asserts on.
 const GAME_FILES: &[(&str, &str)] = &[
     ("appdata0.rpf", "appdata0.rpf next to game_scarlett_master.exe"),
@@ -891,6 +948,8 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_nvprofile(&facts, exe, root));
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
+    checks.extend(check_power_plan());
+    checks.push(check_game_mode());
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
@@ -922,6 +981,23 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             } else {
                 bail!("The NVIDIA profile was not applied (administrator approval canceled or failed).")
             }
+        }
+        "powerplan" => {
+            let ok = command("powercfg.exe").args(["/setactive", BALANCED]).status().is_ok_and(|s| s.success());
+            if !ok {
+                bail!("Windows refused the power plan change.");
+            }
+            Ok("Power plan set to Balanced.".into())
+        }
+        "gamemode" => {
+            let ok = command("reg.exe")
+                .args(["add", GAME_BAR_KEY, "/v", "AutoGameModeEnabled", "/t", "REG_DWORD", "/d", "1", "/f"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                bail!("Windows refused the Game Mode change.");
+            }
+            Ok("Game Mode turned on.".into())
         }
         "gpupref" => {
             set_gpu_pref_high(exe).context("Windows refused the GPU preference.")?;
@@ -1019,6 +1095,29 @@ fn collect_sources(current: &Path, candidates: Vec<(PathBuf, String)>) -> Vec<Sa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_power_plan_is_read_by_its_guid_in_any_language() {
+        let en = "Power Scheme GUID: a1841308-3d13-4b6a-8f54-8c2c4fc8c2f8  (Power saver)";
+        let de = "GUID des Energieschemas: 381B4222-F694-41F0-9685-FF5BB260DF2E  (Ausbalanciert)";
+        assert_eq!(active_scheme(en).as_deref(), Some(POWER_SAVER));
+        assert_eq!(active_scheme(de).as_deref(), Some(BALANCED));
+        assert_eq!(active_scheme("nothing here"), None);
+        assert_eq!(active_scheme("deadbeef-dead-beef-dead"), None);
+        let saver = power_check(Some(POWER_SAVER)).unwrap();
+        assert_eq!((saver.status, saver.fix, saver.admin), (Status::Warn, Some("Switch to Balanced"), false));
+        assert_eq!(power_check(Some(BALANCED)).unwrap().status, Status::Ok);
+        assert!(power_check(None).is_none());
+    }
+
+    #[test]
+    fn game_mode_is_off_only_when_the_value_says_zero() {
+        let off = game_mode_check(Some("0x0"));
+        assert_eq!((off.status, off.fix, off.admin), (Status::Warn, Some("Turn on"), false));
+        assert_eq!(game_mode_check(Some("0x1")).status, Status::Ok);
+        assert_eq!(game_mode_check(None).status, Status::Ok);
+        assert_eq!(game_mode_check(Some("junk")).status, Status::Ok);
+    }
 
     #[test]
     fn presets_follow_vram() {
