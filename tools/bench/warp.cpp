@@ -395,6 +395,26 @@ int main(int argc, char** argv) try {
     rasterBack->Unmap(0,&none);
     printf("graphics %ux%u variants=2 differing_pixels=%u\n",rasterWidth,rasterHeight,rasterBad);
     if(rasterBad) throw std::runtime_error("graphics comparison failed");
+    // Hold later GPU work on a separate gate while checking that the first
+    // completed copy's fence is independently observable on the CPU.
+    Lane prefix,later;
+    prefix.init(dev.Get(),D3D12_COMMAND_LIST_TYPE_DIRECT);
+    later.init(dev.Get(),D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    ComPtr<ID3D12Fence> gate;
+    CHECK(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)));
+    auto gateReadback=buffer(8,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+    prefix.cmd->CopyBufferRegion(gateReadback.Get(),0,textureInput.Get(),0,4);
+    prefix.submit(fence.Get(),graphicsFence+1);
+    CHECK(later.queue->Wait(fence.Get(),graphicsFence+1));
+    CHECK(later.queue->Wait(gate.Get(),1));
+    later.cmd->CopyBufferRegion(gateReadback.Get(),4,textureInput.Get(),4,4);
+    later.submit(fence.Get(),graphicsFence+2);
+    wait_cpu(graphicsFence+1);
+    const bool independent=fence->GetCompletedValue()==graphicsFence+1;
+    CHECK(gate->Signal(1));
+    wait_cpu(graphicsFence+2);
+    if(!independent) throw std::runtime_error("later fence advanced through a pending gate");
+    printf("early prefix fence observed while unrelated GPU work was blocked\n");
     if(probeWindow) {
     HWND window=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,16,16,nullptr,nullptr,nullptr,nullptr);
     if(!window) throw std::runtime_error("test window creation failed");
@@ -440,7 +460,7 @@ int main(int argc, char** argv) try {
         if(static_cast<char*>(mapped)[i]!=expected[i%expected.size()]) bad++;
     }
     back->Unmap(0,&none);
-    printf("WARP validation=%d words=%u async_queues=3 signals=61 differing_bytes=%zu warnings_or_errors=%llu\n",
+    printf("WARP validation=%d words=%u async_queues=3 signals=63 differing_bytes=%zu warnings_or_errors=%llu\n",
         validate,words,bad,errors);
     if (negative) return (bad==words && !errors)?0:1;
     return (bad||errors)?1:0;
