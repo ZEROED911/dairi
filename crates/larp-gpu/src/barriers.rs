@@ -1698,14 +1698,55 @@ fn only_identical_unsplit_waits_can_fold() {
     assert!(!duplicate_wait(&plain, &split));
 }
 
+fn texture_run(batch: &Batch) -> bool {
+    batch.globals.is_empty() && !batch.textures.is_empty() && batch.textures.iter().all(|t| {
+        t.flags == 0 && !t.sync.contains(&SYNC_SPLIT)
+    })
+}
+
+fn can_join_textures(textures: &[Texture], next: &Batch) -> bool {
+    texture_run(next) && textures.len() + next.textures.len() <= 64
+        && next.textures.iter().all(|t| textures.iter().all(|seen| seen.resource != t.resource))
+}
+
+#[test]
+fn texture_runs_stop_at_dependency_boundaries() {
+    let mut t = Texture { sync: [0, 0], access: [0, 0], layout: [0, 0],
+        resource: std::ptr::dangling_mut(), sub: WHOLE, flags: 0 };
+    let first = [t];
+    assert!(!can_join_textures(&first, &Batch::new(&[], &[t])));
+    t.resource = first[0].resource.wrapping_byte_add(8);
+    assert!(can_join_textures(&first, &Batch::new(&[], &[t])));
+    assert!(!can_join_textures(&first, &Batch::new(&[FULL], &[t])));
+    t.flags = 1;
+    assert!(!can_join_textures(&first, &Batch::new(&[], &[t])));
+    t.flags = 0;
+    t.sync[1] = SYNC_SPLIT;
+    assert!(!can_join_textures(&first, &Batch::new(&[], &[t])));
+}
+
 pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) {
     let mut saved = 0;
-    for (i, batch) in batches.iter().enumerate() {
+    let mut i = 0;
+    let mut textures = Vec::new();
+    while let Some(batch) = batches.get(i) {
         if i > 0 && barrier_merge_enabled() && duplicate_wait(&batches[i-1], batch) {
             saved += 1;
+        } else if barrier_merge_enabled() && texture_run(batch)
+            && batches.get(i + 1).is_some_and(|next| can_join_textures(&batch.textures, next))
+        {
+            textures.clear();
+            textures.extend_from_slice(&batch.textures);
+            while let Some(next) = batches.get(i + 1).filter(|next| can_join_textures(&textures, next)) {
+                textures.extend_from_slice(&next.textures);
+                saved += 1;
+                i += 1;
+            }
+            record(list, &[], &textures);
         } else {
             batch.record(list);
         }
+        i += 1;
     }
     if saved != 0 {
         crate::cardprofile::saved(saved);

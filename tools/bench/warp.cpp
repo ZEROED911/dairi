@@ -226,6 +226,79 @@ int main(int argc, char** argv) try {
     results->Unmap(0,&none);
     printf("ring generations=%u lists=%zu executes=%u differing_bytes=%u\n",generations,retained.size(),calls,ringBad);
     if(ringBad || retained.size()!=512 || calls!=56) throw std::runtime_error("ring replay failed");
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
+    CHECK(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12,&options,sizeof(options)));
+    if(!options.EnhancedBarriersSupported) throw std::runtime_error("enhanced barriers unavailable");
+    Lane textureLane;
+    textureLane.init(dev.Get(),D3D12_COMMAND_LIST_TYPE_DIRECT);
+    ComPtr<ID3D12GraphicsCommandList7> enhanced;
+    CHECK(textureLane.cmd.As(&enhanced));
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width=16;
+    desc.Height=16;
+    desc.DepthOrArraySize=desc.MipLevels=1;
+    desc.Format=DXGI_FORMAT_R8_UNORM;
+    desc.SampleDesc.Count=1;
+    Buffer textures[2];
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 footprintBytes=0;
+    dev->GetCopyableFootprints(&desc,0,1,0,&footprint,nullptr,nullptr,&footprintBytes);
+    auto stride=(footprintBytes+511)&~511ull;
+    auto textureInput=buffer(stride*2,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+    auto textureOutput=buffer(stride*2,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+    CHECK(textureInput->Map(0,&none,&mapped));
+    memset(mapped,29,stride);
+    memset(static_cast<char*>(mapped)+stride,137,stride);
+    textureInput->Unmap(0,nullptr);
+    D3D12_TEXTURE_BARRIER transitions[2]{};
+    for(unsigned i=0;i<2;i++){
+        CHECK(dev->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&textures[i])));
+        transitions[i]={D3D12_BARRIER_SYNC_NONE,D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_LAYOUT_COMMON,D3D12_BARRIER_LAYOUT_COPY_DEST,textures[i].Get(),{0xffffffffu,0,0,0,0,0}};
+    }
+    D3D12_BARRIER_GROUP group{};
+    group.Type=D3D12_BARRIER_TYPE_TEXTURE;
+    group.NumBarriers=2;
+    group.pTextureBarriers=transitions;
+    enhanced->Barrier(1,&group);
+    auto copy_texture=[&](Buffer& host,unsigned i,bool uploadTexture){
+        D3D12_TEXTURE_COPY_LOCATION memory{};
+        memory.pResource=host.Get();
+        memory.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        memory.PlacedFootprint=footprint;
+        memory.PlacedFootprint.Offset=i*stride;
+        D3D12_TEXTURE_COPY_LOCATION texture{};
+        texture.pResource=textures[i].Get();
+        texture.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        if(uploadTexture) enhanced->CopyTextureRegion(&texture,0,0,0,&memory,nullptr);
+        else enhanced->CopyTextureRegion(&memory,0,0,0,&texture,nullptr);
+    };
+    for(unsigned i=0;i<2;i++){
+        copy_texture(textureInput,i,true);
+        auto& barrier=transitions[i];
+        barrier.SyncBefore=D3D12_BARRIER_SYNC_COPY;
+        barrier.AccessBefore=D3D12_BARRIER_ACCESS_COPY_DEST;
+        barrier.AccessAfter=D3D12_BARRIER_ACCESS_COPY_SOURCE;
+        barrier.LayoutBefore=D3D12_BARRIER_LAYOUT_COPY_DEST;
+        barrier.LayoutAfter=D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+    }
+    enhanced->Barrier(1,&group);
+    for(unsigned i=0;i<2;i++) copy_texture(textureOutput,i,false);
+    textureLane.submit(fence.Get(),4+2*generations);
+    wait_cpu(4+2*generations);
+    CHECK(textureOutput->Map(0,nullptr,&mapped));
+    unsigned texBad=0;
+    for(unsigned i=0;i<2;i++) for(unsigned row=0;row<16;row++) for(unsigned col=0;col<16;col++){
+        auto offset=i*stride+row*footprint.Footprint.RowPitch+col;
+        texBad+=static_cast<unsigned char*>(mapped)[offset]!=(i?137:29);
+    }
+    textureOutput->Unmap(0,&none);
+    printf("enhanced textures=2 calls=2 barriers=4 differing_bytes=%u\n",texBad);
+    if(texBad) throw std::runtime_error("enhanced barrier replay failed");
     UINT64 errors=0;
     if(info) for(UINT64 i=0;i<info->GetNumStoredMessages();i++) {
         SIZE_T size=0;
@@ -243,7 +316,7 @@ int main(int argc, char** argv) try {
         if(static_cast<char*>(mapped)[i]!=expected[i%expected.size()]) bad++;
     }
     back->Unmap(0,&none);
-    printf("WARP validation=%d words=%u queues=3 signals=59 differing_bytes=%zu warnings_or_errors=%llu\n",
+    printf("WARP validation=%d words=%u async_queues=3 signals=60 differing_bytes=%zu warnings_or_errors=%llu\n",
         validate,words,bad,errors);
     if (negative) return (bad==words && !errors)?0:1;
     return (bad||errors)?1:0;
