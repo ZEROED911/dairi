@@ -852,6 +852,7 @@ struct Inner {
     /// (guarantees single-threaded FIFO access to the host command list).
     active: bool,
     worker: Option<ActiveWorker>,
+    batch_waiters: smallvec::SmallVec<[Arc<BatchProgress>; 1]>,
     /// `true` while an `Arc<Recording>` entry is queued in global [`READY`].
     queued: bool,
     /// The list of ours (0: none yet).
@@ -864,6 +865,13 @@ impl Inner {
     fn release(&mut self) {
         self.worker = None;
         self.active = false;
+        self.notify_batch();
+    }
+
+    fn notify_batch(&self) {
+        for batch in &self.batch_waiters {
+            batch.notify();
+        }
     }
 
     fn boost_worker(&mut self) {
@@ -989,8 +997,11 @@ impl Recording {
     }
 
     pub(super) fn replay_done(&self) {
-        held(&self.inner).closed = true;
+        let mut inner = held(&self.inner);
+        inner.closed = true;
         self.done.store(true, Release);
+        inner.notify_batch();
+        drop(inner);
         self.moved.notify_all();
     }
 
@@ -1007,8 +1018,11 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Inline work-steal entrypoint using the real D3D12 command-list translator.
-    fn try_steal_inline(self: &Arc<Self>) -> bool {
+    /// Claims and translates the remaining chunks of an idle recording.
+    fn try_steal_inline(
+        self: &Arc<Self>,
+        exec: &mut impl FnMut(This, &[u64], &AtomicBool) -> (u64, bool),
+    ) -> bool {
         if REWRITING.get() {
             return false;
         }
@@ -1025,7 +1039,7 @@ impl Recording {
             return false;
         }
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run_active_with(false, translate);
+            self.run_active_with(false, exec);
         }))
         .is_err()
         {
@@ -1109,12 +1123,16 @@ impl Recording {
         true
     }
 
-    fn try_steal_one_chunk(self: &Arc<Self>) -> bool {
+    fn try_steal_one_chunk(
+        self: &Arc<Self>,
+        queues: &ReadyQueues,
+        exec: &mut impl FnMut(This, &[u64], &AtomicBool) -> (u64, bool),
+    ) -> bool {
         if REWRITING.get() {
             return false;
         }
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run_one_chunk_stolen_with(&READY_QUEUES, translate)
+            self.run_one_chunk_stolen_with(queues, exec)
         })) {
             Ok(ran) => ran,
             Err(_) => {
@@ -1259,6 +1277,9 @@ impl Recording {
                             active_guard.1 = false;
                         }
                         self.done.store(true, Release);
+                        if inner.active {
+                            inner.notify_batch();
+                        }
                         drop(inner);
                         // Wake waiting submitters immediately before taking the
                         // global `WORDS` mutex or running COM `Release` destructors.
@@ -1546,6 +1567,119 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
 }
 
+#[derive(Default)]
+struct BatchProgress {
+    generation: Mutex<u64>,
+    moved: Condvar,
+}
+
+impl BatchProgress {
+    fn notify(&self) {
+        let mut generation = held(&self.generation);
+        *generation = generation.wrapping_add(1);
+        self.moved.notify_one();
+    }
+
+    fn wait(self: &Arc<Self>, pending: &[Arc<Recording>]) {
+        struct Registered<'a> {
+            batch: &'a Arc<BatchProgress>,
+            recordings: smallvec::SmallVec<[&'a Recording; 8]>,
+        }
+
+        impl Drop for Registered<'_> {
+            fn drop(&mut self) {
+                for rec in &self.recordings {
+                    held(&rec.inner).batch_waiters.retain(|batch| !Arc::ptr_eq(batch, self.batch));
+                }
+            }
+        }
+
+        let generation = *held(&self.generation);
+        // Keep the existing cooperative handoff on the first recording.
+        // Other workers keep translating unless they already yield or finish.
+        let _handoff = WaiterGuard::new(&pending[0]);
+        let mut registered = Registered { batch: self, recordings: Default::default() };
+        for rec in pending {
+            let mut inner = held(&rec.inner);
+            // Recheck under the worker's lock. Work may have become available
+            // since the steal scan, before this recording could signal us.
+            if rec.done() || (!REWRITING.get() && !inner.active && !inner.chunks.is_empty()) {
+                return;
+            }
+            if inner.batch_waiters.iter().any(|batch| Arc::ptr_eq(batch, self)) {
+                continue;
+            }
+            inner.boost_worker();
+            inner.batch_waiters.push(self.clone());
+            registered.recordings.push(rec);
+        }
+
+        // Worker lock order is recording -> generation. Never hold generation
+        // while collecting or dropping registrations.
+        let since = std::time::Instant::now();
+        let result = self.moved.wait_timeout_while(
+            held(&self.generation),
+            std::time::Duration::from_micros(500),
+            |current| *current == generation,
+        );
+        let timed_out = result.as_ref().is_ok_and(|(_, state)| state.timed_out());
+        drop(result);
+        crate::framehistory::recording_wait(since.elapsed(), timed_out);
+    }
+}
+
+fn drain_submission(
+    pending: &mut Vec<Arc<Recording>>,
+    queues: &ReadyQueues,
+    batch_park: bool,
+    mut exec: impl FnMut(This, &[u64], &AtomicBool) -> (u64, bool),
+) {
+    let mut progress = None;
+    let mut steal_cursor = 0usize;
+    loop {
+        pending.retain(|r| !r.done());
+        if pending.is_empty() {
+            break;
+        }
+        if pending.iter().any(|rec| !rec.done() && rec.try_steal_inline(&mut exec)) {
+            continue;
+        }
+        if batch_park {
+            // A foreign chunk can outlast the entire submission. Park until
+            // a recording in this batch finishes or releases its remaining work.
+            progress.get_or_insert_with(|| Arc::new(BatchProgress::default())).wait(pending);
+            continue;
+        }
+        if !REWRITING.get() {
+            let mut helped = false;
+            for _ in 0..queues.shard_count() {
+                let Some(other) = queues.pop_or_steal(steal_cursor) else {
+                    break;
+                };
+                steal_cursor = steal_cursor.wrapping_add(1);
+                if other.try_steal_one_chunk(queues, &mut exec) {
+                    helped = true;
+                    break;
+                }
+            }
+            if helped {
+                continue;
+            }
+        }
+        let target = &pending[0];
+        let _waiter = WaiterGuard::new(target);
+        let mut inner = held(&target.inner);
+        if !target.done() && (REWRITING.get() || inner.active || inner.chunks.is_empty()) {
+            inner.boost_worker();
+            let park = std::time::Instant::now();
+            let res = target.moved.wait_timeout(inner, std::time::Duration::from_micros(500));
+            let timed_out = res.as_ref().is_ok_and(|(_, state)| state.timed_out());
+            drop(res);
+            crate::framehistory::recording_wait(park.elapsed(), timed_out);
+        }
+    }
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1600,60 +1734,11 @@ pub(crate) fn submitted(lists: &[This], can_detach: bool) -> Vec<This> {
         promoted.clear();
         SUBMIT_PROMOTED.set(promoted);
 
-        // Drain all remaining incomplete recordings: steal pending chunks
-        // inline on the submitting/relay thread rather than sleeping passively
-        // behind normal-priority workers. When every pending recording in this
-        // batch is actively mid-chunk on a worker, steal one ready chunk across
-        // the sharded ready queues to clear worker backlog instead of idling.
-        let mut steal_cursor = 0usize;
-        loop {
-            pending.retain(|r| !r.done());
-            if pending.is_empty() {
-                break;
-            }
-            let mut stole_any = false;
-            for rec in &pending {
-                if !rec.done() && rec.try_steal_inline() {
-                    stole_any = true;
-                    break;
-                }
-            }
-            if stole_any {
-                continue;
-            }
-            if !REWRITING.get() {
-                let mut helped = false;
-                for _ in 0..READY_QUEUES.shard_count() {
-                    let Some(other) = READY_QUEUES.pop_or_steal(steal_cursor) else {
-                        break;
-                    };
-                    steal_cursor = steal_cursor.wrapping_add(1);
-                    if other.try_steal_one_chunk() {
-                        helped = true;
-                        break;
-                    }
-                }
-                if helped {
-                    continue;
-                }
-            }
-            // All remaining recordings are actively mid-chunk on `larp-list-*`
-            // workers and no other ready chunks exist: register as a waiter on
-            // the first one so the worker yields remaining chunks back to us
-            // immediately after its current chunk finishes.
-            let target = &pending[0];
-            let _waiter = WaiterGuard::new(target);
-            let mut inner = held(&target.inner);
-            if !target.done() && (REWRITING.get() || inner.active || inner.chunks.is_empty()) {
-                inner.boost_worker();
-                let park = std::time::Instant::now();
-                let res = target.moved.wait_timeout(inner, std::time::Duration::from_micros(500));
-                let timed_out = res.as_ref().is_ok_and(|(_, state)| state.timed_out());
-                drop(res);
-                crate::framehistory::recording_wait(park.elapsed(), timed_out);
-            }
-        }
+        static BATCH_PARK: OnceLock<bool> = OnceLock::new();
+        let batch_park = *BATCH_PARK.get_or_init(|| crate::enabled_by_default("DAIRI_THIN_BATCH_PARK"));
+        drain_submission(&mut pending, &READY_QUEUES, batch_park, translate);
     }
+
     let mut final_out = Vec::with_capacity(slots.len());
     for (slot, direct) in slots.drain(..) {
         match slot {
@@ -2471,6 +2556,161 @@ const MINE: [(usize, *const ()); 56] = [
     (73, super::ignored_state as *const ()),
     (124, super::ignored_state as *const ()),
 ];
+
+#[cfg(test)]
+mod submission_tests {
+    use super::*;
+    use std::sync::{Barrier, mpsc};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        EarlyClose,
+        LaterHandoff,
+        ParallelTail,
+        ForeignChunk,
+    }
+
+    fn recording(chunks: &[u64]) -> Arc<Recording> {
+        let rec = Arc::new(Recording::new(0));
+        held(&rec.inner).chunks.extend(chunks.iter().map(|&tag| vec![tag]));
+        rec.handed.store(chunks.len() as u64, Release);
+        rec
+    }
+
+    fn burn_for(micros: u64) {
+        let until = Instant::now() + Duration::from_micros(micros);
+        while Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn sample(case: Case, batch_park: bool) -> Duration {
+        let has_tail = matches!(case, Case::LaterHandoff | Case::ParallelTail);
+        let first = recording(&[1]);
+        let later = if has_tail {
+            recording(&[2, 3])
+        } else {
+            recording(&[2])
+        };
+        let foreign = recording(&[4]);
+        let foreign_started = AtomicBool::new(false);
+        let queues = ReadyQueues::new();
+        if matches!(case, Case::ForeignChunk) {
+            held(&foreign.inner).queued = true;
+            queues.push(foreign.clone());
+        }
+        let ready = Barrier::new(3);
+        let (finish_first, finishing) = mpsc::sync_channel(1);
+
+        let elapsed = std::thread::scope(|scope| {
+            let ready = &ready;
+            let first = &first;
+            let later = &later;
+            let queues = &queues;
+            let foreign_started = &foreign_started;
+            let early_close = &finish_first;
+            let worker = scope.spawn(move || {
+                first.run_from_worker_with(true, |_, words, _| {
+                    assert_eq!(words, &[1]);
+                    ready.wait();
+                    finishing.recv_timeout(Duration::from_secs(5)).unwrap();
+                    if matches!(case, Case::ParallelTail) {
+                        burn_for(400);
+                    }
+                    (1, true)
+                });
+            });
+            let other = scope.spawn(move || {
+                let mut exec = |_: This, words: &[u64], _: &AtomicBool| {
+                    assert_eq!(words, &[2]);
+                    ready.wait();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    // The later recording makes progress after the submitter
+                    // starts waiting or enters the unrelated chunk.
+                    loop {
+                        let waiting = if batch_park {
+                            !held(&later.inner).batch_waiters.is_empty()
+                        } else {
+                            first.waiters.load(Acquire) != 0
+                        };
+                        if waiting || foreign_started.load(Acquire) {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                    (1, !has_tail)
+                };
+                if has_tail {
+                    assert!(later.run_one_chunk_stolen_with(queues, &mut exec));
+                    if matches!(case, Case::ParallelTail) {
+                        early_close.send(()).unwrap();
+                    }
+                } else {
+                    later.run_from_worker_with(true, &mut exec);
+                    assert!(later.done());
+                    early_close.send(()).unwrap();
+                }
+            });
+            ready.wait();
+
+            let mut pending = vec![first.clone(), later.clone()];
+            let start = Instant::now();
+            drain_submission(&mut pending, queues, batch_park, |_, words, _| {
+                match words {
+                    [3] if matches!(case, Case::LaterHandoff) => finish_first.send(()).unwrap(),
+                    [3] => burn_for(650),
+                    [4] => {
+                        foreign_started.store(true, Release);
+                        burn_for(1500);
+                    }
+                    _ => panic!("unexpected inline work: {words:?}"),
+                }
+                (1, true)
+            });
+            let elapsed = start.elapsed();
+            worker.join().unwrap();
+            other.join().unwrap();
+            elapsed
+        });
+
+        assert!(first.done() && later.done());
+        assert_eq!(first.translated.load(Acquire), 1);
+        assert_eq!(later.translated.load(Acquire), later.handed.load(Acquire));
+        assert_eq!(foreign.done(), matches!(case, Case::ForeignChunk) && !batch_park);
+        assert!(held(&first.inner).batch_waiters.is_empty());
+        assert!(held(&later.inner).batch_waiters.is_empty());
+        elapsed
+    }
+
+    #[test]
+    fn submission_drain_handles_later_progress_without_running_foreign_chunks() {
+        for case in [Case::EarlyClose, Case::LaterHandoff, Case::ParallelTail, Case::ForeignChunk] {
+            sample(case, true);
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark for contention between command list recordings"]
+    fn bench_thin_submission_wait() {
+        const ROUNDS: usize = 80;
+        for case in [Case::EarlyClose, Case::LaterHandoff, Case::ParallelTail, Case::ForeignChunk] {
+            let mut times = [Vec::new(), Vec::new()];
+            for _ in 0..ROUNDS {
+                for batch_park in [false, true, true, false] {
+                    times[usize::from(batch_park)].push(sample(case, batch_park).as_secs_f64() * 1e6);
+                }
+            }
+            for (batch_park, times) in times.iter_mut().enumerate() {
+                times.sort_unstable_by(f64::total_cmp);
+                let median = times[times.len() / 2];
+                let p95 = times[times.len() * 95 / 100 - 1];
+                println!("{case:?} batch_park={batch_park} n={} median_us={median:.1} p95_us={p95:.1}", times.len());
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod pool_tests {
