@@ -591,7 +591,11 @@ int main(int argc, char** argv) try {
     constexpr unsigned generations=28, bytes=4096;
     auto scratch=buffer(bytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON);
     auto results=buffer(bytes*generations,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
-    auto ring=buffer(bytes*2,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16 uploadOptions{};
+    const bool cardRing = SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &uploadOptions, sizeof(uploadOptions)))
+        && uploadOptions.GPUUploadHeapSupported;
+    auto ring = buffer(bytes * 2, cardRing ? D3D12_HEAP_TYPE_GPU_UPLOAD : D3D12_HEAP_TYPE_UPLOAD,
+                       cardRing ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_GENERIC_READ);
     CHECK(ring->Map(0,&none,&mapped));
     auto wait_cpu=[&](UINT64 v){
         HANDLE h=CreateEvent(nullptr,FALSE,FALSE,nullptr);
@@ -639,7 +643,8 @@ int main(int argc, char** argv) try {
     unsigned ringBad=0;
     for(unsigned n=0;n<bytes*generations;n++) ringBad+=static_cast<unsigned char*>(mapped)[n]!=n/bytes+1;
     results->Unmap(0,&none);
-    printf("ring generations=%u lists=%zu executes=%u differing_bytes=%u\n",generations,retained.size(),calls,ringBad);
+    printf("ring gpu_upload=%d generations=%u lists=%zu executes=%u differing_bytes=%u\n",
+           cardRing,generations,retained.size(),calls,ringBad);
     if(ringBad || retained.size()!=512 || calls!=56) throw std::runtime_error("ring replay failed");
     D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
     CHECK(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12,&options,sizeof(options)));
@@ -940,9 +945,14 @@ int main(int argc, char** argv) try {
     later.submit(fence.Get(),graphicsFence+2);
     wait_cpu(graphicsFence+1);
     const bool independent=fence->GetCompletedValue()==graphicsFence+1;
+    const D3D12_RANGE prefixBytes{0, 4};
+    CHECK(gateReadback->Map(0, &prefixBytes, &mapped));
+    const unsigned char expectedPrefix[] = {31, 31, 31, 31};
+    const bool prefixVisible = memcmp(mapped, expectedPrefix, sizeof(expectedPrefix)) == 0;
+    gateReadback->Unmap(0, &none);
     CHECK(gate->Signal(1));
     wait_cpu(graphicsFence+2);
-    if(!independent) throw std::runtime_error("later fence advanced through a pending gate");
+    if (!independent || !prefixVisible) throw std::runtime_error("early fence or prefix readback failed");
     printf("early prefix fence observed while unrelated GPU work was blocked\n");
     if(probeWindow) {
     HWND window=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,16,16,nullptr,nullptr,nullptr,nullptr);

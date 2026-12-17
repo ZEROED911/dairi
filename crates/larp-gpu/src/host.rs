@@ -5125,37 +5125,43 @@ static EARLY_RELAY_SIGNALS: AtomicU64 = AtomicU64::new(0);
 
 fn early_title_signals() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::enabled_opt_in("DAIRI_EARLY_TITLE_SIGNALS"))
+    *ENABLED.get_or_init(|| crate::enabled_by_default("DAIRI_EARLY_TITLE_SIGNALS"))
 }
 
-// Land through the first ready signal before merging any unrelated later
-// copybacks. A run and all of its preceding writes still retire in order.
-fn through_first_signal(ready: impl Iterator<Item = bool>) -> usize {
-    let mut count = 0;
-    let mut signalled = false;
-    for signal in ready {
-        if signalled && !signal {
+// Scan the relay line once. All the signal's earlier host writes and GPU
+// flights remain in its landing group. Later copy-backs can land separately.
+fn ready_to_land(
+    entries: impl IntoIterator<Item = (Option<(usize, u64)>, bool)>,
+    completed: [u64; 2],
+    early: bool,
+) -> Result<(usize, bool), (usize, u64)> {
+    let mut ready = 0;
+    let mut signal_seen = false;
+    for (flight, signal) in entries {
+        if let Some((queue, fence)) = flight && fence > completed[queue] {
+            if ready == 0 {
+                return Err((queue, fence));
+            }
             break;
         }
-        signalled |= signal;
-        count += 1;
+        if early && signal_seen && !signal {
+            return Ok((ready, true));
+        }
+        signal_seen |= signal;
+        ready += 1;
     }
-    count
+    Ok((ready, false))
 }
 
 #[test]
 fn a_ready_signal_does_not_wait_for_later_copybacks() {
-    let fences = [Some((0, 2)), None, None, Some((1, 3)), None];
-    let signals = [false, false, true, false, true];
-    for (completed, expected) in [([1, 3], 0), ([2, 0], 3), ([2, 3], 3)] {
-        let ready = landable(&fences, completed);
-        assert_eq!(through_first_signal(signals[..ready].iter().copied()), expected);
-    }
-    assert_eq!(through_first_signal([false, true, true, false].into_iter()), 3);
-}
-
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+    let entries = [(Some((0, 2)), false), (None, false), (None, true), (None, true),
+                   (Some((1, 3)), false), (None, false), (None, true)];
+    assert_eq!(ready_to_land(entries, [1, 3], true), Err((0, 2)));
+    assert_eq!(ready_to_land(entries, [2, 0], true), Ok((4, false)));
+    assert_eq!(ready_to_land(entries, [2, 3], true), Ok((4, true)));
+    assert_eq!(ready_to_land(entries, [2, 3], false), Ok((7, false)));
+    assert_eq!(ready_to_land([(None, true), (None, false)], [0, 0], true), Ok((1, true)));
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -7131,27 +7137,19 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let mut n = landable(&fences, completed);
-                if early_title_signals() {
-                    let smaller = through_first_signal(line.line[..n].iter().map(|item| matches!(item, Late::Signal(..))));
-                    if smaller < n {
-                        EARLY_RELAY_SIGNALS.fetch_add(1, Ordering::Relaxed);
-                        n = smaller;
-                    }
-                }
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                let entries = line.line.iter().map(|item| match item {
+                    Late::Run(flight) => (Some((flight.queue, flight.fence)), false),
+                    Late::Write(..) => (None, false),
+                    Late::Signal(..) => (None, true),
+                });
+                let (n, early) = match ready_to_land(entries, completed, early_title_signals()) {
+                    Ok(prefix) => prefix,
+                    Err(flight) => break Err(flight),
+                };
+                if early {
+                    EARLY_RELAY_SIGNALS.fetch_add(1, Ordering::Relaxed);
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();

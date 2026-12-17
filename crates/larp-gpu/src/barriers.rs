@@ -1143,12 +1143,11 @@ fn barrier_merge_setting(value: Option<&str>) -> bool {
     !matches!(value.map(str::trim), Some("0"))
 }
 
-/// 2.7's folding of duplicate waits and joining of texture barrier runs
-/// across batches: opt-in (`DAIRI_BARRIER_BATCH=1`) since 2.7.1, after the
-/// field's device removal on the first gameplay frame. Also needs the merge.
+/// Join disjoint mip or array ranges of one texture across adjacent batches.
+/// DAIRI_BARRIER_BATCH=0 disables the join.
 pub(crate) fn barrier_batch_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_opt_in("DAIRI_BARRIER_BATCH") && barrier_merge_enabled())
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_BARRIER_BATCH") && barrier_merge_enabled())
 }
 
 /// Whether the same-sync merge and subsumption in [`dedup_globals`] run
@@ -1786,22 +1785,19 @@ fn texture_run(batch: &Batch) -> bool {
 }
 
 fn disjoint_subresources(a: [u32; 6], b: [u32; 6]) -> bool {
-    match (a[1] == 0, b[1] == 0) {
-        (true, true) => a[0] != ALL_SUBRESOURCES && b[0] != ALL_SUBRESOURCES && a[0] != b[0],
-        (false, false) => a.chunks_exact(2).zip(b.chunks_exact(2)).any(|(a, b)| {
-            a[1] != 0 && b[1] != 0
-                && (u64::from(a[0]) + u64::from(a[1]) <= u64::from(b[0])
-                    || u64::from(b[0]) + u64::from(b[1]) <= u64::from(a[0]))
-        }),
-        // Compare flat indices to ranges only with the resource's shape known.
-        _ => false,
-    }
+    a[1] != 0 && b[1] != 0 && a[..4].chunks_exact(2).zip(b[..4].chunks_exact(2)).any(|(a, b)| {
+        a[1] != 0 && b[1] != 0
+            && (u64::from(a[0]) + u64::from(a[1]) <= u64::from(b[0])
+                || u64::from(b[0]) + u64::from(b[1]) <= u64::from(a[0]))
+    })
 }
 
 fn can_join_textures(textures: &[Texture], next: &Batch) -> bool {
     texture_run(next) && textures.len() + next.textures.len() <= 64
         && next.textures.iter().all(|t| textures.iter().all(|seen| {
-            seen.resource != t.resource || disjoint_subresources(seen.sub, t.sub)
+            // Distinct placed resources can overlap. Join only explicit
+            // mip and slice ranges in the same resource.
+            seen.resource == t.resource && disjoint_subresources(seen.sub, t.sub)
         }))
 }
 
@@ -1811,17 +1807,21 @@ fn texture_runs_keep_overlapping_ranges_separate() {
     assert!(!disjoint_subresources([0, 1, 0, 2, 0, 1], [0, 1, 1, 1, 0, 1]));
     assert!(!disjoint_subresources(WHOLE, [1, 0, 0, 0, 0, 0]));
     assert!(!disjoint_subresources([0, 1, 0, 1, 0, 1], [1, 0, 0, 0, 0, 0]));
-    assert!(disjoint_subresources([0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]));
+    assert!(!disjoint_subresources([0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]));
+    assert!(!disjoint_subresources([0, 1, 0, 1, 0, 1], [0, 1, 0, 1, 1, 1]));
 }
 
 #[test]
 fn texture_runs_stop_at_dependency_boundaries() {
     let mut t = Texture { sync: [0, 0], access: [0, 0], layout: [0, 0],
-        resource: std::ptr::dangling_mut(), sub: WHOLE, flags: 0 };
+        resource: std::ptr::dangling_mut(), sub: [0, 1, 0, 1, 0, 1], flags: 0 };
     let first = [t];
     assert!(!can_join_textures(&first, &Batch::new(&[], &[t])));
-    t.resource = first[0].resource.wrapping_byte_add(8);
+    t.sub[2] = 1;
     assert!(can_join_textures(&first, &Batch::new(&[], &[t])));
+    t.resource = first[0].resource.wrapping_byte_add(8);
+    assert!(!can_join_textures(&first, &Batch::new(&[], &[t])));
+    t.resource = first[0].resource;
     assert!(!can_join_textures(&first, &Batch::new(&[FULL], &[t])));
     t.flags = 1;
     assert!(!can_join_textures(&first, &Batch::new(&[], &[t])));
