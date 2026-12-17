@@ -1989,41 +1989,64 @@ fn next_generation() -> usize {
     GENERATION.fetch_add(1, Ordering::Relaxed) & 1
 }
 
-/// With the locks released: waits until every writer of `generation` has
-/// finished copying its bytes into upload memory using bounded exponential spin
-/// + yield backoff up to 250 us, then sleeps until a writer finishes (at most
-/// 1 ms a time, [`sleep_until_written`]). The sleep was a plain 1 ms sleep:
-/// a writer done 50 us into it still left the submission asleep for the rest
-/// of the tick (1-2 ms with the process's 1 ms timer), on the frame's path.
+/// Gives an already-running writer a chance to finish, then releases the
+/// processor to runnable writers. A scheduler yield can leave a higher
+/// priority submitter running on the very CPU its producer needs.
+fn wait_for_writers(
+    busy: impl Fn() -> bool,
+    waiters: &std::sync::atomic::AtomicUsize,
+    done: &std::sync::atomic::AtomicU32,
+    park_early: bool,
+) {
+    if park_early {
+        for _ in 0..32 {
+            if !busy() {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        while busy() {
+            sleep_until_written(&busy, waiters, done, 1);
+        }
+        return;
+    }
+
+    let start = std::time::Instant::now();
+    let mut spin_budget = 1;
+    while busy() {
+        let elapsed = start.elapsed().as_micros();
+        if elapsed < 50 {
+            for _ in 0..spin_budget {
+                std::hint::spin_loop();
+            }
+            spin_budget = (spin_budget * 2).min(64);
+        } else if elapsed < 250 {
+            std::thread::yield_now();
+        } else {
+            sleep_until_written(&busy, waiters, done, 1);
+        }
+    }
+}
+
+/// Wait for the sealed generation's uploads with the feed locks released.
+/// The writer's wake and the waiter's recheck cover completion before park.
 fn writers_done(generation: usize) {
     let active = &SHARD_WRITING[..SHARDS_MADE];
     let busy = || {
         WRITING[generation].load(Ordering::SeqCst) != 0
             || active.iter().any(|w| w.0[generation].load(Ordering::SeqCst) != 0)
     };
-    let mut spin_budget = 1u32;
-    let mut since = None;
-    let spin_start = std::time::Instant::now();
-    while busy() {
-        let elapsed = spin_start.elapsed();
-        if elapsed < std::time::Duration::from_micros(50) {
-            for _ in 0..spin_budget {
-                std::hint::spin_loop();
-            }
-            spin_budget = (spin_budget * 2).min(64);
-        } else if elapsed < std::time::Duration::from_micros(250) {
-            since.get_or_insert(spin_start);
-            std::thread::yield_now();
-        } else {
-            // Escalate from `SwitchToThread` (`yield_now`) to a 1 ms sleep only after
-            // 250 us so transient copy waits never hitch on timer sleep while still
-            // preventing priority starvation (@recompdev / issue #266).
-            since.get_or_insert(spin_start);
-            sleep_until_written(busy, &FEED_WAITERS, &FEED_DONE, 1);
-        }
+    if !busy() {
+        return;
     }
-    if let Some(since) = since {
-        let elapsed = since.elapsed();
+
+    static PARK_EARLY: OnceLock<bool> = OnceLock::new();
+    let park_early = *PARK_EARLY.get_or_init(|| crate::enabled_by_default("DAIRI_HEAP_WRITER_PARK"));
+    let _part = crate::submitzones::part(crate::submitzones::Part::HeapWriterWait);
+    let start = std::time::Instant::now();
+    wait_for_writers(busy, &FEED_WAITERS, &FEED_DONE, park_early);
+    let elapsed = start.elapsed();
+    if elapsed.as_micros() >= 50 {
         crate::host::note_hitch_us(crate::host::HITCH_HEAPFEED, elapsed.as_micros() as u64);
         waited_long(elapsed);
     }
@@ -3512,6 +3535,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     thread_local! {
         static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let drain_part = crate::submitzones::part(crate::submitzones::Part::HeapDrain);
     let mut queued = SPARE.take();
     let mut made = None;
     let (mut guard, held) = loop {
@@ -3561,6 +3585,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     });
     drop(guard);
     count(HELD_US, held.elapsed().as_micros() as u64);
+    drop(drain_part);
     let Some((heap_start, buffer, mapped)) = heap_info else {
         drop(sc);
         drop(made);
@@ -3569,6 +3594,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         return;
     };
     if !sc.writes.is_empty() {
+        let _part = crate::submitzones::part(crate::submitzones::Part::HeapPack);
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
         if sc.cards_own_gen != own_gen {
             sc.cards_own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3690,6 +3716,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     if crate::cardzones::times() {
         lie(&queued);
     }
+    let copy_part = crate::submitzones::part(crate::submitzones::Part::HeapCopy);
     const STACK_COPIES: usize = 64;
     if queued.len() <= STACK_COPIES {
         const { assert!(!std::mem::needs_drop::<CopyUp<&ID3D12Resource>>()); }
@@ -3724,6 +3751,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             .collect();
         send(&copies);
     }
+    drop(copy_part);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued.drain(..) {
@@ -4309,6 +4337,121 @@ mod tests {
                 t.join().unwrap();
             }
             assert_eq!(waiters.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// Replays a sealed generation with a runnable staged-upload producer.
+    /// Run alone with --ignored --nocapture. Affinity confines only the fixture.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "manual submit preparation benchmark"]
+    fn bench_heapfeed_writer_ready_delay() {
+        use std::sync::atomic::{AtomicU32, AtomicUsize};
+        use std::sync::mpsc::{channel, sync_channel};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask,
+            SetThreadPriority, SetThreadPriorityBoost, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+
+        let mut allowed = 0usize;
+        let mut system = 0usize;
+        // SAFETY: the pseudo-handle and both output pointers are valid.
+        assert_ne!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) }, 0);
+        let first = 1 << allowed.trailing_zeros();
+        let other = allowed & !first;
+        let separate = if other == 0 { first } else { 1 << other.trailing_zeros() };
+        let pin = |mask, priority| unsafe {
+            let thread = GetCurrentThread();
+            assert_ne!(SetThreadAffinityMask(thread, mask), 0);
+            assert_ne!(SetThreadPriorityBoost(thread, 1), 0);
+            assert_ne!(SetThreadPriority(thread, priority), 0);
+        };
+
+        const ROUNDS: usize = 800;
+        let replay = |writer_core, priority, park_early| {
+            std::thread::scope(|scope| {
+                let caller = scope.spawn(move || {
+                    pin(first, priority);
+                    let writer = AtomicUsize::new(0);
+                    let waiters = AtomicUsize::new(0);
+                    let done = AtomicU32::new(0);
+                    let (ready, start) = channel::<(usize, Instant)>();
+                    let (alive, online) = sync_channel(0);
+                    let mut elapsed = Vec::with_capacity(ROUNDS);
+                    let timings = std::thread::scope(|scope| {
+                        let producer = scope.spawn(|| {
+                            pin(writer_core, THREAD_PRIORITY_NORMAL);
+                            let mut ready_delay = Vec::with_capacity(ROUNDS);
+                            let mut copy_time = Vec::with_capacity(ROUNDS);
+                            let mut published = Vec::with_capacity(ROUNDS);
+                            let mut src = [0u8; 16 * 1024];
+                            let mut dst = [0u8; 16 * 1024];
+                            alive.send(()).unwrap();
+                            for (round, requested) in start {
+                                let began = Instant::now();
+                                src[0] = round as u8;
+                                dst.copy_from_slice(std::hint::black_box(&src));
+                                std::hint::black_box(&dst);
+                                let copied = Instant::now();
+                                writer_finished(&writer, &waiters, &done);
+                                assert_eq!(dst, src);
+                                ready_delay.push(began - requested);
+                                copy_time.push(copied - began);
+                                published.push(copied);
+                            }
+                            (ready_delay, copy_time, published)
+                        });
+                        online.recv().unwrap();
+                        for round in 0..ROUNDS {
+                            writer.store(1, Ordering::SeqCst);
+                            let requested = Instant::now();
+                            ready.send((round, requested)).unwrap();
+                            wait_for_writers(
+                                || writer.load(Ordering::SeqCst) != 0, &waiters, &done, park_early,
+                            );
+                            let returned = Instant::now();
+                            elapsed.push((requested, returned));
+                        }
+                        drop(ready);
+                        producer.join().unwrap()
+                    });
+                    assert_eq!(writer.load(Ordering::SeqCst), 0);
+                    assert_eq!(waiters.load(Ordering::SeqCst), 0);
+                    let (mut ready_delay, mut copy_time, published) = timings;
+                    let mut wall = Vec::with_capacity(ROUNDS);
+                    let mut wake = Vec::with_capacity(ROUNDS);
+                    for ((requested, returned), copied) in elapsed.into_iter().zip(published) {
+                        assert!(returned >= copied);
+                        wall.push(returned - requested);
+                        wake.push(returned - copied);
+                    }
+                    let percentiles = |samples: &mut [Duration]| {
+                        samples.sort_unstable();
+                        [50, 95].map(|p| samples[(samples.len() - 1) * p / 100].as_secs_f64() * 1e6)
+                    };
+                    [
+                        percentiles(&mut ready_delay),
+                        percentiles(&mut copy_time),
+                        percentiles(&mut wake),
+                        percentiles(&mut wall),
+                    ]
+                });
+                caller.join().unwrap()
+            })
+        };
+
+        let mut cases = vec![("shared core, submitter above normal", first, THREAD_PRIORITY_ABOVE_NORMAL)];
+        if separate != first {
+            cases.push(("separate logical processors, equal priority", separate, THREAD_PRIORITY_NORMAL));
+        }
+        for (label, core, priority) in cases {
+            for park_early in [false, true, true, false] {
+                let [ready, copy, wake, prep] = replay(core, priority, park_early);
+                println!(
+                    "heap writer {label}, early park={park_early}, p50/p95 us: ready={ready:.1?} copy={copy:.1?} publish-to-return={wake:.1?} prep={prep:.1?}"
+                );
+            }
         }
     }
 

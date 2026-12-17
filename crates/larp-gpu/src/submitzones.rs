@@ -177,9 +177,14 @@ pub(crate) enum Part {
     Trailing,
     /// preludes: copies of textures the title reads by raw address.
     Copyback,
+    // Subparts included in HeapEarly and Heap.
+    HeapDrain,
+    HeapPack,
+    HeapWriterWait,
+    HeapCopy,
 }
 
-pub(crate) const PARTS: usize = 16;
+pub(crate) const PARTS: usize = 20;
 
 const PART_NAMES: [&str; PARTS] = [
     "heap_early",
@@ -198,6 +203,10 @@ const PART_NAMES: [&str; PARTS] = [
     "layers",
     "trailing",
     "copyback",
+    "heap_drain",
+    "heap_pack",
+    "heap_writer_wait",
+    "heap_copy",
 ];
 
 static PART_US: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
@@ -447,7 +456,7 @@ mod tests {
 
     #[test]
     fn parts_are_named_in_order_and_given_a_frame() {
-        assert_eq!(PART_NAMES.len(), Part::Copyback as usize + 1);
+        assert_eq!(PART_NAMES.len(), Part::HeapCopy as usize + 1);
         let mut us = [0; PARTS];
         let mut calls = [0; PARTS];
         us[Part::Owned as usize] = 20_000;
