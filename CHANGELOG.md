@@ -21,8 +21,8 @@ candidate, not the cost of an individual shader.
   Pending copies and unfinished readers still prevent direct writes.
 - DAIRI_COMMIT_RESERVE=0 restores the earlier reserve. DAIRI_STORE_LRU=0 stops
   recycling equal-size unpinned cache records. Published pipelines stay alive.
-- DAIRI_BARRIER_MERGE=0 disables merge comparisons. DAIRI_PRESERVE_ASYNC=1 keeps
-  the original recording contexts. DAIRI_ASYNC_COMPUTE=0 disables async compute.
+- DAIRI_BARRIER_MERGE=0 disables merge comparisons.
+  DAIRI_ASYNC_COMPUTE=0 disables async compute.
 - DAIRI_GOVERNOR_WAKE=1 selects condition waiting instead of a yield.
   DAIRI_HIGH_RES_TIMER=0 disables the focus timer. DAIRI_BG_IO=1 requests
   background writer scheduling. DAIRI_PAD_FAST=0 restores normal pad polling.
