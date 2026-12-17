@@ -30,6 +30,20 @@ use crate::host::host;
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
+pub(crate) const COALESCED_HEAP_ARENA: &str = "upload memory of the fed graphics heap (coalesced)";
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+static CARD_RING_SLOTS: AtomicU64 = AtomicU64::new(0);
+static CARD_RING_ARENAS: AtomicU64 = AtomicU64::new(0);
+
+fn card_ring_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::enabled_by_default("DAIRI_HEAP_RING"))
+}
+
+pub(crate) fn card_ring_arenas() -> u64 {
+    CARD_RING_ARENAS.load(Relaxed)
+}
+
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
@@ -322,7 +336,20 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let pool = crate::hostmem::Pool::Upload;
+        let device = if !self.own && self.name == COALESCED_HEAP_ARENA
+            && card_ring_enabled() && !crate::memory_critical()
+            && host.card_mapped_supported()
+            && CARD_RING_SLOTS.fetch_update(Relaxed, Relaxed, |used| (used < 2).then_some(used + 1)).is_ok()
+        {
+            host.card_mapped_buffer(pool, bytes)
+        } else {
+            None
+        };
+        if device.is_some() {
+            CARD_RING_ARENAS.fetch_add(1, Relaxed);
+        }
+        let (buffer, data) = device.or_else(|| host.upload_buffer(pool, bytes))?;
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());

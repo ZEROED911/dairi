@@ -1202,7 +1202,7 @@ struct SubmitCoalescer {
 }
 
 static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
-    staging: Staging::new("upload memory of the fed graphics heap (coalesced)", uploads_made),
+    staging: Staging::new(crate::staging::COALESCED_HEAP_ARENA, uploads_made),
     writes: Vec::new(),
     overlap_writes: Vec::new(),
     scratch_pool: Vec::new(),
