@@ -631,6 +631,85 @@ static void probe_adapter(ID3D12Device* dev, ID3D12InfoQueue* info, UINT64 uavMi
     if (info) validation_warnings(info);
 }
 
+static int replay_closed_list(ID3D12Device* dev, ID3D12InfoQueue* info) {
+    constexpr UINT rounds = 64;
+    constexpr UINT copies = 128;
+    constexpr UINT stride = 16;
+    constexpr UINT bytes = copies * stride;
+    const D3D12_RANGE no_reads{};
+    const D3D12_RANGE read_all{0, bytes};
+    Buffer upload[] = {
+        committed_buffer(dev, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ),
+        committed_buffer(dev, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ),
+    };
+    auto readback = committed_buffer(dev, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    size_t wrong_bytes = 0;
+
+    auto run = [&](bool reuse) {
+        Lane lane;
+        lane.init(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        ComPtr<ID3D12Fence> fence;
+        CHECK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+        ID3D12Resource* recorded_source = nullptr;
+        unsigned recordings = 0;
+        std::chrono::nanoseconds cpu{};
+        for (UINT frame = 0; frame < rounds; ++frame) {
+            auto* source = upload[frame >= rounds / 2].Get();
+            std::vector<unsigned char> expected(bytes);
+            for (UINT at = 0; at < bytes; ++at) {
+                expected[at] = static_cast<unsigned char>(at * 11 + frame * 7);
+            }
+            void* mapped = nullptr;
+            CHECK(source->Map(0, &no_reads, &mapped));
+            memcpy(mapped, expected.data(), bytes);
+            source->Unmap(0, nullptr);
+
+            const auto start = std::chrono::steady_clock::now();
+            if (!reuse || source != recorded_source) {
+                if (recorded_source) {
+                    CHECK(lane.alloc->Reset());
+                    CHECK(lane.cmd->Reset(lane.alloc.Get(), nullptr));
+                }
+                for (UINT at = 0; at < bytes; at += stride) {
+                    lane.cmd->CopyBufferRegion(readback.Get(), at, source, at, stride);
+                }
+                CHECK(lane.cmd->Close());
+                recorded_source = source;
+                ++recordings;
+            }
+            ID3D12CommandList* lists[] = {lane.cmd.Get()};
+            lane.queue->ExecuteCommandLists(1, lists);
+            CHECK(lane.queue->Signal(fence.Get(), frame + 1));
+            cpu += std::chrono::steady_clock::now() - start;
+
+            const HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!done) throw std::runtime_error("closed list event");
+            const auto armed = fence->SetEventOnCompletion(frame + 1, done);
+            const auto waited = SUCCEEDED(armed) ? WaitForSingleObject(done, 30000) : WAIT_FAILED;
+            CloseHandle(done);
+            CHECK(armed);
+            CHECK(dev->GetDeviceRemovedReason());
+            if (waited != WAIT_OBJECT_0 || fence->GetCompletedValue() < frame + 1) {
+                throw std::runtime_error("closed list fence");
+            }
+
+            CHECK(readback->Map(0, &read_all, &mapped));
+            const auto* actual = static_cast<const unsigned char*>(mapped);
+            for (UINT at = 0; at < bytes; ++at) wrong_bytes += actual[at] != expected[at];
+            readback->Unmap(0, &no_reads);
+        }
+        if (recordings != (reuse ? 2 : rounds)) throw std::runtime_error("closed list record count");
+        printf("closed_list reuse=%d recordings=%u copies_per_submit=%u cpu_us_per_submit=%.2f\n",
+               reuse, recordings, copies, std::chrono::duration<double, std::micro>(cpu).count() / rounds);
+    };
+
+    run(false);
+    run(true);
+    const auto warnings = validation_warnings(info);
+    printf("closed_list differing_bytes=%zu warnings_or_errors=%llu\n", wrong_bytes, warnings);
+    return wrong_bytes || warnings ? 1 : 0;
+}
+
 static unsigned long numeric_argument(const char* argument) {
     const std::string value = argument;
     if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
@@ -671,8 +750,9 @@ int main(int argc, char** argv) try {
     const bool dxrOnly = argc==2 && std::string(argv[1])=="--dxr";
     const bool probeWindow = argc==2 && std::string(argv[1])=="--present";
     const bool invalidHandoff = argc==2 && std::string(argv[1])=="--invalid-handoff";
+    const bool closedList = argc == 2 && std::string(argv[1]) == "--closed-list";
     if (invalidHandoff && !validate) throw std::runtime_error("handoff control requires validation");
-    if (!dxrOnly && !negative && !probeWindow && !invalidHandoff && !capabilities && argc != 1 && argc != 5) throw std::runtime_error("expected reference.dxil candidate.dxil input.bin expected.bin");
+    if (!dxrOnly && !negative && !probeWindow && !invalidHandoff && !closedList && !capabilities && argc != 1 && argc != 5) throw std::runtime_error("expected reference.dxil candidate.dxil input.bin expected.bin");
     ComPtr<ID3D12Debug1> debug;
     if (validate) {
         CHECK(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
@@ -684,6 +764,7 @@ int main(int argc, char** argv) try {
     CHECK(D3D12CreateDevice(adapter.Get(), explicitAdapter ? D3D_FEATURE_LEVEL_12_0 : D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)));
     ComPtr<ID3D12InfoQueue> info;
     if (validate) CHECK(dev.As(&info));
+    if (closedList) return replay_closed_list(dev.Get(), info.Get());
     if (capabilities) {
 #ifdef DAIRI_AGILITY_VERSION
         printf("agility_sdk=%u\n", D3D12SDKVersion);
