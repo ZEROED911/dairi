@@ -350,6 +350,19 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native D3D12 fed-heap benchmark"]
+    fn bench_native_mapped_feed() {
+        crate::host::wait_test_support::DEVICE.set(choose_device()).unwrap();
+        crate::host::set_offline_probe(true);
+        let host = crate::host::host().unwrap();
+        let info = host.device.cast::<ID3D12InfoQueue>().unwrap();
+        unsafe { info.ClearStoredMessages() };
+        crate::heapfeed::bench_native_mapped(host);
+        assert_eq!(unsafe { info.GetNumStoredMessages() }, 0);
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
     #[ignore = "native D3D12 draw and dispatch replay benchmark"]
     fn bench_translated_program_replay() {
         use windows::Win32::Foundation::RECT;

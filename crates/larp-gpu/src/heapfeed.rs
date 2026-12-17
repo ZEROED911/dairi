@@ -1540,7 +1540,7 @@ fn flush_sharded_batch(
     max_gap: u64,
     number: u64,
     staging: &mut Staging,
-    mapped: Option<(usize, usize)>,
+    mapped: Option<(usize, usize, direct::BatchCopies<'_>)>,
     blocks: &mut Vec<CoalescedBlock>,
     overlap: &mut OverlapScratch,
     queued: &mut Vec<Queued>,
@@ -1551,13 +1551,16 @@ fn flush_sharded_batch(
     }
     coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks);
     let mut mapped_bytes = 0;
-    for block in blocks.iter() {
+    let mut mapped_ranges = 0;
+    'blocks: for block in blocks.iter() {
         let block_len = (block.end - block.start) as usize;
-        let piece = if let Some((_, len)) = mapped {
+        let direct = mapped.filter(|&(_, _, copies)| copies.clear(block.start as usize, block.end as usize));
+        let piece = if let Some((_, len, _)) = direct {
             // The same coalescer supplies both destinations. No unbounded
             // span or out-of-heap pointer can reach the copy below.
             assert!(block.start < block.end && block.end <= len as u64);
             mapped_bytes += block_len as u64;
+            mapped_ranges += block.count;
             None
         } else {
             Some(loop {
@@ -1569,7 +1572,7 @@ fn flush_sharded_batch(
                             Some(m) => *made = Some(m),
                             None => {
                                 no_upload_memory();
-                                return;
+                                break 'blocks;
                             }
                         }
                     }
@@ -1580,7 +1583,7 @@ fn flush_sharded_batch(
         // submission lock excludes all other map writers in sharded mode.
         let data = match &piece {
             Some(p) => p.data,
-            None => (mapped.expect("mapped batch").0 + block.start as usize) as *mut u8,
+            None => (direct.expect("mapped block").0 + block.start as usize) as *mut u8,
         };
         let group = &mut writes[block.first..block.first + block.count];
         if !block.has_overlap {
@@ -1614,6 +1617,9 @@ fn flush_sharded_batch(
             }
         }
         let Some(Piece { buffer, offset, arena, .. }) = piece else { continue };
+        if mapped.is_some() {
+            direct::staged(block.count, block_len as u64, true);
+        }
         let block_seq = group.iter().map(|w| w.seq).max().unwrap_or(0);
         staging.taken(arena, number);
         let len_u64 = block_len as u64;
@@ -1630,8 +1636,8 @@ fn flush_sharded_batch(
             room,
         });
     }
-    if mapped.is_some() {
-        direct::batch_written(writes.len(), mapped_bytes);
+    if mapped_ranges != 0 {
+        direct::batch_written(mapped_ranges, mapped_bytes);
     }
     blocks.clear();
 }
@@ -3570,9 +3576,10 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         // The partition below keeps every write conflicting with a queued
         // copy on the staged path. Only earlier submissions can still be
         // reading the remaining writes when the GPU has not retired.
-        let mapped = (guard.direct != 0 && !sc.writes.is_empty()
-            && direct::batch_allowed(!guard.pending_small.is_empty()))
-            .then_some((guard.direct, heap.end - heap.start));
+        let mapped = (guard.direct != 0 && !sc.writes.is_empty())
+            .then(|| direct::batch_copies(!guard.pending_small.is_empty()))
+            .flatten()
+            .map(|copies| (guard.direct, heap.end - heap.start, copies));
         if guard.direct != 0 && use_shards() {
             let queued_bytes = queued.iter().map(|q| q.len).sum::<u64>();
             if mapped.is_none() {
@@ -3711,7 +3718,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         return;
     }
     if direct::in_use() {
-        direct::copies_issued(number);
+        if use_shards() {
+            direct::copies_issued(queued.iter().map(|q| (q.at, q.len)), number);
+        }
     }
     if crate::cardzones::times() {
         lie(&queued);
@@ -3780,6 +3789,86 @@ mod staged_tests {
 }
 
 #[cfg(test)]
+pub(crate) fn bench_native_mapped(host: &crate::host::Host) {
+    use crate::hostmem::Pool;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
+
+    const UPPER: usize = 128 << 10;
+    const BYTES: usize = 4096;
+    assert!(host.card_mapped_supported());
+    let start = std::time::Instant::now();
+    let (buffer, heap, base) =
+        host.uav_buffer_in_mapped_heap(Pool::FedHeap, 174 << 20).expect("field-sized mapped local heap");
+    let mut props = windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES::default();
+    unsafe { buffer.GetHeapProperties(Some(&mut props), None) }.unwrap();
+    assert_eq!(props.Type, windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_GPU_UPLOAD);
+    println!("mapped local UAV 174 MiB create/map {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
+
+    let scratch = [vec![0x11; BYTES], vec![0x88; BYTES]];
+    let mut staging = Staging::new("mapped native fixture", uploads_made);
+    let mut blocks = Vec::new();
+    let mut overlap = OverlapScratch::new();
+    let mut queued = Vec::new();
+    let mut made = None;
+    let mut duration = [std::time::Duration::ZERO; 2];
+    for _ in 0..32 {
+        for direct in [false, true, true, false] {
+            let mut writes = [
+                ShardedSmallWrite { at: 0, seq: 1, scratch_off: 0, len: BYTES as u16, shard: 0 },
+                ShardedSmallWrite { at: UPPER as u64, seq: 2, scratch_off: 0, len: BYTES as u16, shard: 1 },
+            ];
+            queued.clear();
+            let mapping = direct.then_some((base as usize, 174 << 20, direct::bench_early_copy()));
+            let start = std::time::Instant::now();
+            flush_sharded_batch(&mut writes, &scratch, 0, &[], 0, 2, &mut staging,
+                mapping, &mut blocks, &mut overlap, &mut queued, &mut made);
+            duration[usize::from(direct)] += start.elapsed();
+            assert_eq!(queued.len(), if direct { 1 } else { 2 });
+            assert_eq!(queued[0].at, 0);
+        }
+    }
+    // End with a mixed drain, then execute its staged piece and read the
+    // staged and direct stripes back from the GPU-visible buffer.
+    queued.clear();
+    let mut writes = [
+        ShardedSmallWrite { at: 0, seq: 1, scratch_off: 0, len: BYTES as u16, shard: 0 },
+        ShardedSmallWrite { at: UPPER as u64, seq: 2, scratch_off: 0, len: BYTES as u16, shard: 1 },
+    ];
+    flush_sharded_batch(&mut writes, &scratch, 0, &[], 0, 2, &mut staging,
+        Some((base as usize, 174 << 20, direct::bench_early_copy())),
+        &mut blocks, &mut overlap, &mut queued, &mut made);
+    let copy = host.new_list().unwrap();
+    // SAFETY: live buffers with checked offsets and a fresh recording.
+    unsafe { copy.list.CopyBufferRegion(&buffer, 0, &queued[0].buffer, queued[0].offset, BYTES as u64) };
+    copy.note_gpu_work();
+    copy.close();
+    host.execute(&[&copy]);
+    let readback = host.read_back_buffer(Pool::FedHeap, (BYTES * 2) as u64).unwrap();
+    let read = host.new_list().unwrap();
+    unsafe {
+        read.list.CopyBufferRegion(&readback, 0, &buffer, 0, BYTES as u64);
+        read.list.CopyBufferRegion(&readback, BYTES as u64, &buffer, UPPER as u64, BYTES as u64);
+    }
+    read.note_gpu_work();
+    read.close();
+    host.execute(&[&read]);
+    let mut bytes: *mut std::ffi::c_void = std::ptr::null_mut();
+    let span = D3D12_RANGE { Begin: 0, End: 2 * BYTES };
+    unsafe {
+        readback.Map(0, Some(&span), Some(&mut bytes)).unwrap();
+        let got = std::slice::from_raw_parts(bytes.cast::<u8>(), 2 * BYTES);
+        assert_eq!(&got[..BYTES], &scratch[0]);
+        assert_eq!(&got[BYTES..], &scratch[1]);
+        readback.Unmap(0, Some(&D3D12_RANGE::default()));
+        buffer.Unmap(0, None);
+    }
+    drop(buffer);
+    drop(heap);
+    println!("two stripes, staged copies 2 -> 1, pack_us {:.2} -> {:.2}, exact bytes={}",
+        duration[0].as_secs_f64() * 1e6 / 64.0, duration[1].as_secs_f64() * 1e6 / 64.0, BYTES * 2);
+}
+
+#[cfg(test)]
 mod coalesce_tests {
     use super::*;
 
@@ -3798,7 +3887,7 @@ mod coalesce_tests {
         let mut staging = Staging::new("mapped test", |_, _| panic!("unexpected staging"));
         flush_sharded_batch(
             &mut writes, &scratch, 0, &[(7, 9)], 16, 1, &mut staging,
-            Some((mapped.as_mut_ptr() as usize, mapped.len())),
+            Some((mapped.as_mut_ptr() as usize, mapped.len(), direct::no_batch_copies())),
             &mut Vec::new(), &mut OverlapScratch::new(), &mut queued, &mut None,
         );
         assert!(queued.is_empty());

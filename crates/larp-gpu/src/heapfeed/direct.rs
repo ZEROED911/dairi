@@ -52,7 +52,7 @@
 //! Never wait for retirement on this path.
 //!
 //! In sharded mode only the submitter writes to the map. Its two drains
-//! within one submission are ordered by LAST_SEND as well as CUT. In
+//! within one submission are ordered by the staged stripes as well as CUT. In
 //! single-lock mode every queue, mark and cut meets under the feed lock.
 
 use std::sync::OnceLock;
@@ -192,15 +192,45 @@ pub(super) fn totals() -> [u64; 4] {
     [u64::from(in_use()), TOTAL_RANGES.load(Relaxed), TOTAL_BYTES.load(Relaxed), TOTAL_BATCHES.load(Relaxed)]
 }
 
-fn batch_safe(unflushed: bool, sent: u64, cut: u64, finished: u64) -> bool {
-    !unflushed && sent <= finished && cut <= finished
+/// Completion snapshot for the only mapped writer in sharded mode. The
+/// submit lock excludes new cuts and sends until this drain is finished.
+#[derive(Clone, Copy)]
+pub(super) struct BatchCopies<'a> {
+    pending: Option<&'a Marks>,
+    finished: u64,
 }
 
-/// Called from the only writer in sharded mode, under the submission lock.
-/// Neither other producers (which only stage snapshots), nor later
-/// submissions can touch the map during this drain.
-pub(super) fn batch_allowed(unflushed: bool) -> bool {
-    batch_safe(unflushed, LAST_SEND.load(Relaxed), cut_now(), crate::host::finished())
+impl BatchCopies<'_> {
+    pub(super) fn clear(self, from: usize, to: usize) -> bool {
+        self.pending.is_none_or(|marks| stripes_of(from, to).all(|i| {
+            marks.copy.get(i).is_some_and(|mark| mark.load(Relaxed) <= self.finished)
+        }))
+    }
+}
+
+pub(super) fn batch_copies(unflushed: bool) -> Option<BatchCopies<'static>> {
+    let finished = crate::host::finished();
+    if unflushed || cut_now() > finished {
+        return None;
+    }
+    let pending = if LAST_SEND.load(Relaxed) > finished { Some(MARKS.get()?) } else { None };
+    Some(BatchCopies { pending, finished })
+}
+
+#[cfg(test)]
+pub(super) fn bench_early_copy() -> BatchCopies<'static> {
+    static TEST: OnceLock<Marks> = OnceLock::new();
+    let marks = TEST.get_or_init(|| {
+        let marks = Marks::new(3 * SPAN, 0);
+        marks.sent(std::iter::once((0, 4096)), 2);
+        marks
+    });
+    BatchCopies { pending: Some(marks), finished: 1 }
+}
+
+#[cfg(test)]
+pub(super) fn no_batch_copies() -> BatchCopies<'static> {
+    BatchCopies { pending: None, finished: 0 }
 }
 
 pub(super) fn staged(ranges: usize, bytes: u64, pending: bool) {
@@ -212,7 +242,8 @@ pub(super) fn staged(ranges: usize, bytes: u64, pending: bool) {
     COUNTS[i + 1].fetch_add(bytes, Relaxed);
 }
 
-pub(super) fn copies_issued(number: u64) {
+pub(super) fn copies_issued(ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
+    sent(ranges, number);
     LAST_SEND.store(number, Relaxed);
 }
 
@@ -478,11 +509,15 @@ mod tests {
     }
 
     #[test]
-    fn an_early_copy_blocks_a_late_direct_drain_even_before_the_cut() {
-        assert!(!super::batch_safe(true, 0, 0, 0));
-        assert!(!super::batch_safe(false, 8, 7, 7));
-        assert!(!super::batch_safe(false, 8, 9, 8));
-        assert!(super::batch_safe(false, 8, 9, 9));
+    fn an_early_copy_blocks_only_its_stripes_during_the_late_drain() {
+        let marks = Marks::new(3 * SPAN, 0);
+        marks.sent(std::iter::once((SPAN as u64, 4)), 8);
+        let pending = super::BatchCopies { pending: Some(&marks), finished: 7 };
+        assert!(pending.clear(0, SPAN));
+        assert!(!pending.clear(SPAN - 1, SPAN + 1));
+        assert!(!pending.clear(SPAN + 4, SPAN + 8));
+        assert!(pending.clear(2 * SPAN, 3 * SPAN));
+        assert!(super::BatchCopies { finished: 8, ..pending }.clear(0, 3 * SPAN));
     }
 
     #[test]
