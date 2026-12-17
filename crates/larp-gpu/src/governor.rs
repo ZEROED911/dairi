@@ -185,6 +185,34 @@ pub fn should_yield(preparing: bool, free_tenths: u32, demand: u32, worker: usiz
     preparing && worker >= allowed.saturating_sub(shortfall as usize)
 }
 
+static RECORDING_PREPS: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) struct RecordingPrep<'a>(&'a AtomicU32);
+
+impl RecordingPrep<'_> {
+    fn begin(counter: &AtomicU32) -> RecordingPrep<'_> {
+        counter.fetch_add(1, SeqCst);
+        RecordingPrep(counter)
+    }
+}
+
+impl Drop for RecordingPrep<'_> {
+    fn drop(&mut self) {
+        if self.0.fetch_sub(1, SeqCst) == 1 {
+            WAKE.ended();
+        }
+    }
+}
+
+/// List recording can block submission before host preparation begins.
+pub(crate) fn recording_prep() -> RecordingPrep<'static> {
+    RecordingPrep::begin(&RECORDING_PREPS)
+}
+
+fn preparing() -> bool {
+    RECORDING_PREPS.load(SeqCst) != 0 || crate::host::preparing()
+}
+
 /// From a background worker between two pieces of work: `worker` is its
 /// place in its pool of `configured`. Gives up one slice under pressure.
 pub fn pace(worker: usize, configured: usize) {
@@ -194,12 +222,12 @@ pub fn pace(worker: usize, configured: usize) {
 /// As [`pace`], ending the wait early once `stop` says so (a read ahead the
 /// title has begun to wait on).
 pub fn pace_until(worker: usize, configured: usize, stop: impl Fn() -> bool) {
-    if !wanted() || !crate::host::preparing() {
+    if !wanted() || !preparing() {
         return;
     }
     let ask = || {
         let (free, demand) = cpu_load();
-        !stop() && should_yield(crate::host::preparing(), free, demand, worker, workers_for(cpus(), demand, configured))
+        !stop() && should_yield(preparing(), free, demand, worker, workers_for(cpus(), demand, configured))
     };
     if !ask() {
         return;
@@ -709,6 +737,17 @@ mod tests {
         assert!(should_yield(true, 0, 4, 0, 4));
         // Preparing, past the allowed workers: yes.
         assert!(should_yield(true, 60, 4, 4, 4));
+    }
+
+    #[test]
+    fn overlapping_recording_preparations_keep_the_gate_active_until_the_last_one_ends() {
+        let count = AtomicU32::new(0);
+        let first = RecordingPrep::begin(&count);
+        let second = RecordingPrep::begin(&count);
+        drop(first);
+        assert_eq!(count.load(SeqCst), 1);
+        drop(second);
+        assert_eq!(count.load(SeqCst), 0);
     }
 
     #[test]

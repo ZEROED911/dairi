@@ -48,6 +48,7 @@
 
 use super::*;
 use std::collections::VecDeque;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -815,12 +816,83 @@ struct Inner {
     /// Strictly `true` while one thread is actively executing chunks on `back`
     /// (guarantees single-threaded FIFO access to the host command list).
     active: bool,
+    worker: Option<ActiveWorker>,
     /// `true` while an `Arc<Recording>` entry is queued in global [`READY`].
     queued: bool,
     /// The list of ours (0: none yet).
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+}
+
+impl Inner {
+    fn release(&mut self) {
+        self.worker = None;
+        self.active = false;
+    }
+
+    fn boost_worker(&mut self) {
+        if let Some(worker) = &mut self.worker {
+            worker.boost();
+        }
+    }
+}
+
+thread_local! {
+    static WAIT_PRIORITY: OnceLock<Arc<OwnedHandle>> = const { OnceLock::new() };
+}
+
+fn priority_handle() -> Option<Arc<OwnedHandle>> {
+    use windows_sys::Win32::Foundation::DuplicateHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+    };
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: the source names the calling thread and the output handle is owned on success.
+    unsafe {
+        let process = GetCurrentProcess();
+        let ok = DuplicateHandle(
+            process, GetCurrentThread(), process, &mut handle,
+            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION, 0, 0,
+        );
+        (ok != 0).then(|| Arc::new(OwnedHandle::from_raw_handle(handle)))
+    }
+}
+
+/// The priority increase follows ownership of this recording through handoff.
+struct ActiveWorker {
+    handle: Arc<OwnedHandle>,
+    saved: Option<i32>,
+}
+
+impl ActiveWorker {
+    fn boost(&mut self) {
+        use windows_sys::Win32::System::Threading::{
+            GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        if self.saved.is_none() {
+            // SAFETY: this handle can query and set priority and stays open during both calls.
+            unsafe {
+                let previous = GetThreadPriority(self.handle.as_raw_handle());
+                if previous < THREAD_PRIORITY_ABOVE_NORMAL
+                    && SetThreadPriority(self.handle.as_raw_handle(), THREAD_PRIORITY_ABOVE_NORMAL) != 0
+                {
+                    self.saved = Some(previous);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ActiveWorker {
+    fn drop(&mut self) {
+        if let Some(previous) = self.saved {
+            // SAFETY: the stable handle stays open while restoring its priority.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(self.handle.as_raw_handle(), previous);
+            }
+        }
+    }
 }
 
 /// RAII guard for a thread waiting on a [`Recording`]. Tracks active waiters
@@ -925,7 +997,7 @@ impl Recording {
             fn drop(&mut self) {
                 if self.1 {
                     let mut inner = held(&self.0.inner);
-                    inner.active = false;
+                    inner.release();
                     drop(inner);
                     self.0.moved.notify_all();
                 }
@@ -953,7 +1025,7 @@ impl Recording {
             inner.kept.push(chunk);
             self.translated.fetch_add(1, Release);
             let wake = self.waiters.load(Acquire) != 0;
-            inner.active = false;
+            inner.release();
             active_guard.1 = false;
             let has_more = !inner.chunks.is_empty();
             if closed {
@@ -1038,7 +1110,7 @@ impl Recording {
                     continue;
                 }
             }
-            let inner = held(&self.inner);
+            let mut inner = held(&self.inner);
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
                 return;
@@ -1049,6 +1121,7 @@ impl Recording {
             }
             // Wait briefly for the active worker to complete its current chunk
             // and hand off the remaining chunks to us.
+            inner.boost_worker();
             let res = self.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
             drop(res);
         }
@@ -1076,6 +1149,8 @@ impl Recording {
                 false
             } else {
                 inner.active = true;
+                inner.worker = WAIT_PRIORITY.with(|priority| priority.get().cloned())
+                    .map(|handle| ActiveWorker { handle, saved: None });
                 true
             }
         };
@@ -1099,7 +1174,7 @@ impl Recording {
             fn drop(&mut self) {
                 if self.1 {
                     let mut inner = held(&self.0.inner);
-                    inner.active = false;
+                    inner.release();
                     drop(inner);
                     self.0.moved.notify_all();
                 }
@@ -1130,7 +1205,7 @@ impl Recording {
                             Vec::new()
                         };
                         if next_chunk.is_none() {
-                            inner.active = false;
+                            inner.release();
                             active_guard.1 = false;
                         }
                         self.done.store(true, Release);
@@ -1153,7 +1228,7 @@ impl Recording {
                         // actively waiting on this list, yield after this chunk
                         // so it steals and finishes remaining chunks inline.
                         if yield_to_waiter && wake && !inner.chunks.is_empty() {
-                            inner.active = false;
+                            inner.release();
                             active_guard.1 = false;
                             let requeue = self.waiters.load(Acquire) == 0 && !inner.queued;
                             if requeue {
@@ -1168,7 +1243,7 @@ impl Recording {
                         }
                         let next_chunk = inner.chunks.pop_front();
                         if next_chunk.is_none() {
-                            inner.active = false;
+                            inner.release();
                             active_guard.1 = false;
                             drop(inner);
                             if wake {
@@ -1180,7 +1255,7 @@ impl Recording {
                     }
                 } else {
                     let Some(chunk) = inner.chunks.pop_front() else {
-                        inner.active = false;
+                        inner.release();
                         active_guard.1 = false;
                         let wake = self.waiters.load(Acquire) != 0;
                         drop(inner);
@@ -1299,13 +1374,17 @@ const BOOST_FROM_LOGICAL: usize = 20;
 /// `normal`, `0`, `off`, `false` or `no` does not. Otherwise the
 /// translators run above normal only with [`BOOST_FROM_LOGICAL`] or more,
 /// where cores are left for the streaming workers.
-fn defer_priority_boost(override_raw: Option<&str>, logical: usize) -> bool {
+fn explicit_defer_priority(override_raw: Option<&str>) -> Option<bool> {
     let value = override_raw.map(|v| crate::env_value_unquoted(v).to_ascii_lowercase());
     match value.as_deref() {
-        Some("above_normal" | "above-normal" | "high" | "1" | "on" | "true" | "yes") => true,
-        Some("normal" | "0" | "off" | "false" | "no") => false,
-        _ => logical >= BOOST_FROM_LOGICAL,
+        Some("above_normal" | "above-normal" | "high" | "1" | "on" | "true" | "yes") => Some(true),
+        Some("normal" | "0" | "off" | "false" | "no") => Some(false),
+        _ => None,
     }
+}
+
+fn defer_priority_boost(override_raw: Option<&str>, logical: usize) -> bool {
+    explicit_defer_priority(override_raw).unwrap_or(logical >= BOOST_FROM_LOGICAL)
 }
 
 fn start() {
@@ -1315,6 +1394,8 @@ fn start() {
         .or_else(|_| crate::env_var("THIN_PRIORITY"))
         .ok();
     let boost_prio = defer_priority_boost(prio_raw.as_deref(), crate::cpu_topology().logical_threads);
+    let boost_on_wait = !boost_prio && explicit_defer_priority(prio_raw.as_deref()).is_none()
+        && crate::enabled_by_default("DAIRI_THIN_WAIT_PRIORITY");
     let fast_cores = matches!(
         crate::env_var("THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
@@ -1336,6 +1417,10 @@ fn start() {
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 }
+            } else if boost_on_wait && let Some(handle) = priority_handle() {
+                WAIT_PRIORITY.with(|priority| {
+                    let _ = priority.set(handle);
+                });
             }
             loop {
                 let recording = READY_QUEUES.wait_for_work(i);
@@ -1348,7 +1433,7 @@ fn start() {
     }
     tracing::info!(
         threads = n,
-        priority = if boost_prio { "above_normal" } else { "normal" },
+        priority = if boost_prio { "above_normal" } else if boost_on_wait { "boost_on_wait" } else { "normal" },
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
@@ -1442,6 +1527,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     if !pending.is_empty() {
+        let _prep = crate::governor::recording_prep();
         // Promote every queued recording in this blocking submission from worker
         // shards into the front of `urgent` (preserving batch order) so workers
         // focus on this submission first while the submitting thread steals
@@ -1494,8 +1580,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             // immediately after its current chunk finishes.
             let target = &pending[0];
             let _waiter = WaiterGuard::new(target);
-            let inner = held(&target.inner);
+            let mut inner = held(&target.inner);
             if !target.done() && (REWRITING.get() || inner.active || inner.chunks.is_empty()) {
+                inner.boost_worker();
                 let park = std::time::Instant::now();
                 let res = target.moved.wait_timeout(inner, std::time::Duration::from_micros(500));
                 let timed_out = res.as_ref().is_ok_and(|(_, state)| state.timed_out());
@@ -2324,6 +2411,41 @@ const MINE: [(usize, *const ()); 56] = [
 
 #[cfg(test)]
 mod pool_tests {
+    #[test]
+    fn blocking_wait_boosts_only_the_recording_owner_until_it_releases() {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::mpsc::sync_channel;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+        };
+
+        let (send, receive) = sync_channel(0);
+        let (release, released) = sync_channel::<()>(0);
+        let worker = std::thread::spawn(move || {
+            // SAFETY: this thread sets only its own priority.
+            assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }, 0);
+            send.send(super::priority_handle().unwrap()).unwrap();
+            let _ = released.recv();
+        });
+        let handle = receive.recv().unwrap();
+        // SAFETY: the Arc keeps the worker's handle valid for every query.
+        let priority = || unsafe { GetThreadPriority(handle.as_raw_handle()) };
+        let mut recording = super::Inner {
+            active: true,
+            worker: Some(super::ActiveWorker { handle: handle.clone(), saved: None }),
+            ..Default::default()
+        };
+        assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+        recording.boost_worker();
+        recording.boost_worker();
+        assert_eq!(priority(), THREAD_PRIORITY_ABOVE_NORMAL);
+        recording.release();
+        assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+        release.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
     use super::*;
 
     #[test]
