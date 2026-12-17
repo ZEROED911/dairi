@@ -20,22 +20,18 @@
 //! * A background worker, between two pieces of work, asks [`pace`]: while
 //!   the submission is being prepared and fewer processors are idle than
 //!   the frame-critical threads use, or the worker is past
-//!   [`workers_for`] (the PC's processors less the frame's demand), it waits
-//!   until the preparing ends, at most [`YIELD_MOST`]. Work the title waits
-//!   for never comes here (a blocked read, a pipeline a draw needs).
-//! * The wait is on the end of the preparing, not on a clock: the
-//!   submitting thread wakes the waiters as it ends ([`prep_ended`]), and a
-//!   waiter waits for that at most what is left of [`YIELD_MOST`]. Its
-//!   priority is lifted to normal for the wait and set back as it wakes, so
-//!   it is not left ready and unrun behind the frame's threads (the 2.5.1
-//!   log: sleeps of 1 ms at below-normal priority on a machine 90% busy
-//!   ended up to 65 ms later).
+//!   [`workers_for`] (the PC's processors less the frame's demand), offers
+//!   the remainder of one time slice. A queued job may become blocking
+//!   while this worker holds its staging/decode slot. Do not park the
+//!   worker until the end of preparation in that interval. The 2.6
+//!   field log saw a 159,823 us wait despite a 4 ms condition timeout.
+//!   Work the title already waits for never comes here.
 //! * Every five seconds a line says the background's and the frame's
 //!   processor ms, the yields, the longest one and how many the end of the
 //!   preparing woke.
 //!
 //! `DAIRI_GOVERNOR=0` turns the waits off (the measure and the line stay).
-//! `DAIRI_GOVERNOR_WAKE=0` waits in sleeps of 1 ms as 2.5.1 did.
+//! `DAIRI_GOVERNOR_WAKE=1` restores the 2.6 condition wait for comparison.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
@@ -54,7 +50,7 @@ pub enum Class {
     Background,
 }
 
-/// The longest one wait of a background worker.
+/// The target maximum, also the timeout for the optional condition wait.
 pub const YIELD_MOST: Duration = Duration::from_millis(4);
 
 /// Threads registered at most; past it a thread is not measured.
@@ -76,7 +72,41 @@ static DEMAND: AtomicU32 = AtomicU32::new(0);
 /// Yields, their microseconds, the longest one, those the end of the
 /// preparing woke; for the five-second line (taken) and the session (kept).
 static YIELDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static SESSION: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SESSION: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Successful scheduling changes on thread startup or a focus transition.
+/// One relaxed increment each, no work on the frame path.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub enum SchedulingEvent {
+    FrameHint = 5,
+    BackgroundHint,
+    Games,
+    TimerBegin,
+    TimerEnd,
+    BackgroundIo,
+}
+
+pub fn note_scheduling(event: SchedulingEvent) {
+    SESSION[event as usize].fetch_add(1, Relaxed);
+}
+
+type Focus = fn(usize, bool);
+static ON_FOCUS: std::sync::OnceLock<Focus> = std::sync::OnceLock::new();
+
+/// Called on actual window focus transitions, even before input starts.
+pub fn on_window_focus(callback: Focus) {
+    let _ = ON_FOCUS.set(callback);
+}
+
+pub(crate) fn window_focus(hwnd: *mut std::ffi::c_void, message: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_KILLFOCUS, WM_NCDESTROY, WM_SETFOCUS};
+    if matches!(message, WM_SETFOCUS | WM_KILLFOCUS | WM_NCDESTROY)
+        && let Some(changed) = ON_FOCUS.get()
+    {
+        changed(hwnd as usize, message == WM_SETFOCUS);
+    }
+}
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 fn wanted() -> bool {
@@ -85,7 +115,7 @@ fn wanted() -> bool {
 }
 
 fn cpus() -> u32 {
-    std::thread::available_parallelism().map_or(4, |n| n.get() as u32)
+    crate::cpu_topology().logical_threads as u32
 }
 
 /// Registers the calling thread, once (a second call changes its class).
@@ -141,8 +171,7 @@ pub fn should_yield(preparing: bool, free_tenths: u32, demand: u32, worker: usiz
 }
 
 /// From a background worker between two pieces of work: `worker` is its
-/// place in its pool of `configured`. Waits while [`should_yield`] holds,
-/// at most [`YIELD_MOST`]; counted.
+/// place in its pool of `configured`. Gives up one slice under pressure.
 pub fn pace(worker: usize, configured: usize) {
     pace_until(worker, configured, || false);
 }
@@ -166,20 +195,7 @@ pub fn pace_until(worker: usize, configured: usize, stop: impl Fn() -> bool) {
         return;
     }
     let began = Instant::now();
-    let woken = if wake_wanted() {
-        let _lift = Lift::normal();
-        wait_for_end(&WAKE, YIELD_MOST, ask)
-    } else {
-        // 2.5.1: a sleep lasts at least the system's timer tick, so no sleep
-        // begins that could end past the budget, and the first is one tick.
-        loop {
-            std::thread::sleep(STEP);
-            if !another_step(began.elapsed()) || !ask() {
-                break;
-            }
-        }
-        false
-    };
+    let woken = handoff(wake_wanted(), ask);
     let us = began.elapsed().as_micros() as u64;
     YIELDS[0].fetch_add(1, Relaxed);
     YIELDS[1].fetch_add(us, Relaxed);
@@ -187,11 +203,29 @@ pub fn pace_until(worker: usize, configured: usize, stop: impl Fn() -> bool) {
     YIELDS[3].fetch_add(u64::from(woken), Relaxed);
     SESSION[0].fetch_add(1, Relaxed);
     SESSION[1].fetch_max(us, Relaxed);
+    if us > YIELD_MOST.as_micros() as u64 {
+        SESSION[4].fetch_add(1, Relaxed);
+    }
+}
+
+/// A single handoff lets another ready thread run without parking a worker
+/// or holding a priority boost. The OS may still delay rescheduling, so
+/// measure the whole interval, including any time spent off CPU.
+fn handoff(wake: bool, ask: impl Fn() -> bool) -> bool {
+    if wake {
+        let _lift = Lift::normal();
+        wait_for_end(&WAKE, YIELD_MOST, ask)
+    } else {
+        if ask() {
+            std::thread::yield_now();
+        }
+        false
+    }
 }
 
 fn wake_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_GOVERNOR_WAKE"))
+    *ON.get_or_init(|| crate::env_var("DAIRI_GOVERNOR_WAKE").is_ok_and(|s| crate::exp_value_on(&s)))
 }
 
 /// Where waiters wait for the end of a preparing: its count of ends, the
@@ -250,7 +284,8 @@ pub fn wait_for_end(wake: &Wake, budget: Duration, ask: impl Fn() -> bool) -> bo
         if *ends != seen {
             woken = true;
         }
-        if timed_out.timed_out() {
+        // A coarse timer can report a timeout before the monotonic deadline.
+        if timed_out.timed_out() && began.elapsed() >= budget {
             break;
         }
     }
@@ -297,19 +332,9 @@ impl Drop for Lift {
     }
 }
 
-/// One sleep of a wait.
-const STEP: Duration = Duration::from_millis(1);
-
-/// Whether a wait that has lasted `waited` may sleep once more: only if
-/// that sleep, and the lateness a sleep can have, still end within
-/// [`YIELD_MOST`].
-pub fn another_step(waited: Duration) -> bool {
-    waited + STEP * 2 <= YIELD_MOST
-}
-
 /// The summary's `governor_yields`, `governor_yield_most_us`,
 /// `governor_background_cpu_ms`, `governor_frame_cpu_ms`.
-pub(crate) fn summary() -> [u64; 4] {
+pub(crate) fn summary() -> [u64; 11] {
     std::array::from_fn(|i| SESSION[i].load(Relaxed))
 }
 
@@ -578,11 +603,31 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_never_starts_a_sleep_that_could_end_past_its_budget() {
-        assert!(another_step(Duration::ZERO));
-        assert!(another_step(Duration::from_millis(2)));
-        assert!(!another_step(Duration::from_micros(2_100)));
-        assert!(!another_step(Duration::from_millis(30)));
+    fn one_handoff_cannot_loop_or_wait_for_prep() {
+        for keep_waiting in [true, false] {
+            let calls = Cell::new(0);
+            assert!(!handoff(false, || {
+                calls.set(calls.get() + 1);
+                assert_eq!(calls.get(), 1);
+                keep_waiting
+            }));
+            assert_eq!(calls.get(), 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual handoff benchmark while prep remains busy"]
+    fn busy_handoff_cost() {
+        for wake in [true, false] {
+            let mut samples = [0u128; 256];
+            for us in &mut samples {
+                let began = Instant::now();
+                std::hint::black_box(handoff(wake, || std::hint::black_box(true)));
+                *us = began.elapsed().as_nanos();
+            }
+            samples.sort_unstable();
+            eprintln!("wake={wake} n=256 median_ns={} p99_ns={} max_ns={}", samples[128], samples[253], samples[255]);
+        }
     }
 
     #[test]

@@ -319,6 +319,7 @@ pub(crate) fn open(dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
+            crate::modules::placement::configure_writer_thread();
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {

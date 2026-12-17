@@ -60,6 +60,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
 
+use larp_gpu::governor::{SchedulingEvent, note_scheduling};
+
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
 
@@ -428,6 +430,11 @@ fn set_ideal_processor_hint(thread: *mut c_void, mask: u64, counter: &AtomicU64)
     };
     let set = host!("kernel32.dll", "SetThreadIdealProcessorEx": extern "system" fn(*mut c_void, *const ProcessorNumber, *mut ProcessorNumber) -> i32);
     if set(thread, &ideal, std::ptr::null_mut()) != 0 {
+        note_scheduling(if std::ptr::eq(counter, &BG_IDEAL_NEXT) {
+            SchedulingEvent::BackgroundHint
+        } else {
+            SchedulingEvent::FrameHint
+        });
         Some(cpu)
     } else {
         None
@@ -572,6 +579,22 @@ pub(crate) fn background_ecores_count() -> usize {
 ///    `DAIRI_BG_PRIORITY=normal`) so background jobs never preempt `larp-relay`
 ///    or title render threads.
 pub(crate) fn configure_background_worker(isolate: bool) {
+    configure_worker_priority(isolate);
+}
+
+/// Dedicated writer only. Never lower the priority of a demand read.
+pub(crate) fn configure_writer_thread() {
+    configure_worker_priority(true);
+    if larp_gpu::env_var("DAIRI_BG_IO").is_ok_and(|v| v == "1") {
+        const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x00010000;
+        let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+        if set(current_thread(), THREAD_MODE_BACKGROUND_BEGIN) != 0 {
+            note_scheduling(SchedulingEvent::BackgroundIo);
+        }
+    }
+}
+
+fn configure_worker_priority(isolate: bool) {
     bind_background_ecores(isolate);
     if isolate {
         let bg_l3 = BG_L3_MASK.load(Relaxed);
@@ -980,57 +1003,87 @@ fn mmcss_enabled() -> bool {
     })
 }
 
-/// RAII guard for Windows 1 ms system timer resolution (`winmm.dll`
-/// `timeBeginPeriod(1)` / `timeEndPeriod(1)`), preventing `Sleep(1)` and short
-/// frame-wait loops from overshooting to 15.6 ms ticks on Windows 11.
-pub struct HighResTimerGuard {
-    period_ms: u32,
-    end_period: Option<extern "system" fn(u32) -> u32>,
+/// One outstanding request across all presentation windows. Window focus may
+/// move directly between two of them before a delayed loss message arrives.
+#[derive(Default)]
+struct FocusTimer {
+    sessions: usize,
+    owner: Option<usize>,
 }
 
-impl Drop for HighResTimerGuard {
-    fn drop(&mut self) {
-        if let Some(end_fn) = self.end_period.take() {
-            let _ = end_fn(self.period_ms);
+impl FocusTimer {
+    fn change(
+        &mut self,
+        hwnd: usize,
+        focused: bool,
+        begin: fn() -> bool,
+        end: fn() -> bool,
+    ) {
+        if self.sessions == 0 || hwnd == 0 {
+            return;
+        }
+        if focused {
+            if self.owner.is_some() || begin() {
+                self.owner = Some(hwnd);
+            }
+        } else if self.owner == Some(hwnd) && end() {
+            self.owner = None;
+        }
+    }
+
+    fn close(&mut self, end: fn() -> bool) {
+        self.sessions = self.sessions.saturating_sub(1);
+        if self.sessions == 0 && self.owner.is_some() && end() {
+            self.owner = None;
         }
     }
 }
 
-/// Dynamically resolves `winmm.dll` and requests 1 ms timer resolution unless
-/// disabled via `DAIRI_HIGH_RES_TIMER=0`. Gracefully no-ops if unavailable.
+static TIMER: Mutex<FocusTimer> = Mutex::new(FocusTimer { sessions: 0, owner: None });
+
+fn begin_period() -> bool {
+    // SAFETY: scalar duration in milliseconds. The TIMER mutex serializes
+    // this request and the matching release. Neither call stores pointers.
+    let ok = unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) } == 0;
+    if ok {
+        note_scheduling(SchedulingEvent::TimerBegin);
+    }
+    ok
+}
+
+fn end_period() -> bool {
+    // SAFETY: one outstanding 1 ms request tracked by TIMER. The scalar
+    // argument exactly matches begin_period, no callback or data outlives it.
+    let ok = unsafe { windows_sys::Win32::Media::timeEndPeriod(1) } == 0;
+    if ok {
+        note_scheduling(SchedulingEvent::TimerEnd);
+    }
+    ok
+}
+
+/// Arms focus messages for this session. No timer request until WM_SETFOCUS.
+#[must_use]
+pub struct HighResTimerGuard(bool);
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            TIMER.lock().unwrap_or_else(|e| e.into_inner()).close(end_period);
+        }
+    }
+}
+
 pub fn acquire_high_res_timer() -> HighResTimerGuard {
-    let raw = std::env::var("DAIRI_HIGH_RES_TIMER")
-        .or_else(|_| std::env::var("LARP_HIGH_RES_TIMER"))
-        .ok();
-    if !high_res_timer_requested(raw.as_deref()) {
-        tracing::info!("timing: Windows 1 ms high-resolution timer disabled via DAIRI_HIGH_RES_TIMER=0");
-        return HighResTimerGuard { period_ms: 0, end_period: None };
+    let raw = larp_gpu::env_var("DAIRI_HIGH_RES_TIMER").ok();
+    let enabled = high_res_timer_requested(raw.as_deref().map(larp_gpu::env_value_unquoted));
+    if enabled {
+        TIMER.lock().unwrap_or_else(|e| e.into_inner()).sessions += 1;
+        larp_gpu::governor::on_window_focus(|hwnd, focused| {
+            TIMER.lock().unwrap_or_else(|e| e.into_inner()).change(hwnd, focused, begin_period, end_period);
+        });
     }
-    let load_lib = host!("kernel32.dll", "LoadLibraryA": extern "system" fn(*const i8) -> *mut c_void);
-    let get_proc = host!("kernel32.dll", "GetProcAddress": extern "system" fn(*mut c_void, *const i8) -> *const c_void);
-    let module = load_lib(c"winmm.dll".as_ptr());
-    if module.is_null() {
-        tracing::debug!("timing: winmm.dll unavailable; skipping timeBeginPeriod(1)");
-        return HighResTimerGuard { period_ms: 0, end_period: None };
-    }
-    let begin_ptr = get_proc(module, c"timeBeginPeriod".as_ptr());
-    let end_ptr = get_proc(module, c"timeEndPeriod".as_ptr());
-    if begin_ptr.is_null() || end_ptr.is_null() {
-        tracing::debug!("timing: timeBeginPeriod/timeEndPeriod unavailable");
-        return HighResTimerGuard { period_ms: 0, end_period: None };
-    }
-    // SAFETY: `winmm.dll` exports `MMRESULT WINAPI timeBeginPeriod(UINT)` and `timeEndPeriod(UINT)`.
-    let begin_fn: extern "system" fn(u32) -> u32 = unsafe { std::mem::transmute(begin_ptr) };
-    let end_fn: extern "system" fn(u32) -> u32 = unsafe { std::mem::transmute(end_ptr) };
-    const TIMERR_NOERROR: u32 = 0;
-    const PERIOD_MS: u32 = 1;
-    if begin_fn(PERIOD_MS) == TIMERR_NOERROR {
-        tracing::info!("timing: acquired Windows 1 ms high-resolution timer (timeBeginPeriod(1))");
-        HighResTimerGuard { period_ms: PERIOD_MS, end_period: Some(end_fn) }
-    } else {
-        tracing::debug!("timing: timeBeginPeriod(1) declined by host");
-        HighResTimerGuard { period_ms: 0, end_period: None }
-    }
+    tracing::info!(enabled, "timing: request 1 ms only while the window has focus");
+    HighResTimerGuard(enabled)
 }
 
 struct MmcssApi {
@@ -1104,6 +1157,7 @@ fn register_mmcss_games_thread() {
                     "thread placement: registered GPU relay/present thread with Windows MMCSS (\"Games\")"
                 );
             }
+            note_scheduling(SchedulingEvent::Games);
             *guard = Some(MmcssThreadGuard { handle, revert: api.revert });
         }
     });
@@ -1614,7 +1668,7 @@ mod tests {
 
     #[test]
     fn high_res_timer_and_mmcss_env_defaults_and_raii_cleanup() {
-        use super::{HighResTimerGuard, high_res_timer_requested, mmcss_requested};
+        use super::{FocusTimer, high_res_timer_requested, mmcss_requested};
         use std::sync::atomic::{AtomicU32, Ordering};
 
         assert!(high_res_timer_requested(None));
@@ -1627,15 +1681,32 @@ mod tests {
         assert!(!mmcss_requested(Some("0")));
         assert!(!mmcss_requested(Some("false")));
 
+        static BEGAN: AtomicU32 = AtomicU32::new(0);
         static ENDED: AtomicU32 = AtomicU32::new(0);
-        extern "system" fn mock_end(ms: u32) -> u32 {
-            ENDED.store(ms, Ordering::SeqCst);
-            0
+        let begin = || { BEGAN.fetch_add(1, Ordering::SeqCst); true };
+        let end = || { ENDED.fetch_add(1, Ordering::SeqCst); true };
+        let mut timer = FocusTimer::default();
+        timer.change(1, true, begin, end);
+        assert_eq!(BEGAN.load(Ordering::SeqCst), 0);
+        timer.sessions = 1;
+        timer.change(1, true, || false, end);
+        assert_eq!(timer.owner, None);
+        for id in [1, 1, 2] {
+            timer.change(id, true, begin, end);
         }
-        {
-            let _guard = HighResTimerGuard { period_ms: 1, end_period: Some(mock_end) };
-            assert_eq!(ENDED.load(Ordering::SeqCst), 0);
-        }
+        timer.change(1, false, begin, end);
+        assert_eq!(timer.owner, Some(2));
+        assert_eq!(BEGAN.load(Ordering::SeqCst), 1);
+        assert_eq!(ENDED.load(Ordering::SeqCst), 0);
+        timer.change(2, false, begin, || false);
+        assert_eq!(timer.owner, Some(2));
+        timer.change(2, false, begin, end);
+        timer.change(2, false, begin, end);
         assert_eq!(ENDED.load(Ordering::SeqCst), 1);
+        timer.change(1, true, begin, end);
+        timer.close(end);
+        timer.change(1, true, begin, end);
+        assert_eq!(BEGAN.load(Ordering::SeqCst), 2);
+        assert_eq!(ENDED.load(Ordering::SeqCst), 2);
     }
 }

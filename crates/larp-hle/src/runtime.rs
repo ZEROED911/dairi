@@ -191,46 +191,28 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers and opts it out of
-/// Windows background power throttling (EcoQoS). Titles pace themselves with
-/// short waits (the title's audio mixer sleeps about 4 ms per 5.3 ms block)
-/// and cannot tune the timer on the console; a desktop process waits in
-/// 15.6 ms ticks unless it asks for finer ones, and Windows 11 drops both the
-/// timer resolution and CPU execution speed (EcoQoS) while the window is
-/// unfocused or occluded (e.g. Alt-Tabbed behind a browser during pipeline
-/// compilation) unless the process explicitly opts out. Process-wide, for the
-/// whole run.
+/// Keep background compilation at normal CPU speed. Only the window's
+/// focus guard requests timer resolution, so the system may coalesce timers
+/// while unfocused.
 pub fn use_console_timers() {
-    use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
-    // Call separately so Windows 10 (which does not know IGNORE_TIMER_RESOLUTION)
-    // still applies the EXECUTION_SPEED opt-out cleanly.
-    for flag in [
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-    ] {
-        let keep = PROCESS_POWER_THROTTLING_STATE {
-            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: flag,
-            StateMask: 0,
-        };
-        // SAFETY: plain process settings; `keep` outlives the call.
-        unsafe {
-            SetProcessInformation(
-                GetCurrentProcess(),
-                ProcessPowerThrottling,
-                (&raw const keep).cast(),
-                size_of_val(&keep) as u32,
-            );
-        }
-    }
-    // SAFETY: process-wide timer resolution request.
+    let keep = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: process pseudo-handle and an aligned local that outlives
+    // the synchronous call. No lock or pointer escapes.
     unsafe {
-        timeBeginPeriod(1);
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const keep).cast(),
+            size_of_val(&keep) as u32,
+        );
     }
 }

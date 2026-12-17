@@ -1957,6 +1957,13 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("vram_budget_drops", crate::cardmem::passes()[2]),
         ("arena_warm_mb", crate::pager::warm_and_fresh().0 >> 20),
         ("arena_fresh_mb", crate::pager::warm_and_fresh().1 >> 20),
+        ("governor_over_4ms", crate::governor::summary()[4]),
+        ("scheduler_frame_hints", crate::governor::summary()[5]),
+        ("scheduler_bg_hints", crate::governor::summary()[6]),
+        ("scheduler_mmcss", crate::governor::summary()[7]),
+        ("timer_acquires", crate::governor::summary()[8]),
+        ("timer_releases", crate::governor::summary()[9]),
+        ("scheduler_bg_io", crate::governor::summary()[10]),
         ("heap_mapped", crate::heapfeed::direct_totals()[0]),
         ("heap_direct_ranges", crate::heapfeed::direct_totals()[1]),
         ("heap_direct_bytes", crate::heapfeed::direct_totals()[2]),
@@ -17101,6 +17108,7 @@ pub fn on_window_input(f: WindowInput) {
 /// For the procedure of a window (the title's, through `larp-hle`, or
 /// ours), after [`alt_enter`]: what the input side made of `message`.
 pub fn window_input(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    crate::governor::window_focus(hwnd, message);
     WINDOW_INPUT.get().and_then(|f| f(hwnd, message, wparam, lparam))
 }
 
@@ -18921,6 +18929,13 @@ mod mips_retire_batch_tests {
                 "vram_budget_drops",
                 "arena_warm_mb",
                 "arena_fresh_mb",
+                "governor_over_4ms",
+                "scheduler_frame_hints",
+                "scheduler_bg_hints",
+                "scheduler_mmcss",
+                "timer_acquires",
+                "timer_releases",
+                "scheduler_bg_io",
                 "heap_mapped",
                 "heap_direct_ranges",
                 "heap_direct_bytes",
