@@ -1,5 +1,68 @@
 # Changelog
 
+## 2.7.0
+
+### Found
+
+The long 2.6 session averaged 19.3 fps with 523 severe frames in 6,799 seconds.
+Private memory peaked at 34,497 MB and free commit fell to 613 MB. An earlier
+assertion followed 362 MB free. Neither observation proves an allocation failure.
+The two worst pauses included 1,766 and 1,529 ms in submission. Worker activity,
+paging and presenter waits overlapped. Their durations cannot simply be added.
+The 640 by 360 list led 627 sampled rankings. Its longest draw run identifies a
+candidate, not the cost of an individual shader.
+
+### Changes of behaviour
+
+- Retired automatic scale overrides. The player's explicit picture and plugin
+  settings persist. Automatic generation requires 60 qualifying frames above
+  the configured floor (at least 40 fps) for 2x. Explicit modes remain available.
+- Eligible idle upload heaps use mapped writes. DAIRI_HEAP_DIRECT=0 forces staging.
+  Pending copies and unfinished readers still prevent direct writes.
+- DAIRI_COMMIT_RESERVE=0 restores the earlier reserve. DAIRI_STORE_LRU=0 stops
+  recycling equal-size unpinned cache records. Published pipelines stay alive.
+- DAIRI_BARRIER_MERGE=0 disables merge comparisons. DAIRI_PRESERVE_ASYNC=1 keeps
+  the original recording contexts. DAIRI_ASYNC_COMPUTE=0 disables async compute.
+- DAIRI_GOVERNOR_WAKE=1 selects condition waiting instead of a yield.
+  DAIRI_HIGH_RES_TIMER=0 disables the focus timer. DAIRI_BG_IO=1 requests
+  background writer scheduling. DAIRI_PAD_FAST=1 tests shorter active polling.
+- DAIRI_LOG_ASYNC=1 queues ordinary short lines. Direct output can overtake
+  them and a forced exit can lose the tail. Warnings stay synchronous.
+- DAIRI_CARD_SPANS=1 adds first-span samples. DAIRI_AIM_TRACE=0,
+  DAIRI_PAD_TRACE=0, DAIRI_MAP_TRACE=0 and DAIRI_FRAME_HISTORY=0 disable
+  individual traces. Existing card timing controls still apply.
+
+### Launcher
+
+Reports thread count, RAM, adapter count, vendor code and VRAM. Small custom
+pagefiles get a size recommendation. The next launch checks for an assertion
+note. No automatic settings repair or pagefile change.
+
+### What to look at in the next log
+
+Compare matched routes and toggle one switch per run. Check these summary keys.
+
+| Area | Check |
+|---|---|
+| Picture and pacing | image_boost_ups and image_boost_downs stay zero. Check frame_generation_auto_held below 40 fps. |
+| Heap | heap_mapped=1 on eligible hardware, heap_direct_bytes rising, combined heap time below 3 ms and prep below 5 ms |
+| Memory | commit_sweeps under pressure, private below 18 GB and free commit above the configured reserve |
+| Submission | barrier_calls_saved, queue_executes, compute_submissions and card profile first_spans_us. Compare GPU time and verify the same pixels. |
+| CPU | governor_over_4ms and thin_timeouts toward zero. Compare thin_park_us to total submission time. Check timer_acquires and timer_releases across focus changes. |
+| Aim and map | aim_windows_dropped=0, aim_over_50ms=0 and map_pan_over_25ms=0. Compare pad_camera_age_avg_us and pad_fast_polls. |
+| Hitches | over_250ms=0, falling over_100ms and frame_variance_us2. Preserve the assertion note on failure. |
+| Pipelines | Compare cold and warm first_post_startup_ms, pso_post_built, pso_post_loaded, pso_post_waits and pso_post_wait_us. Target zero waits. |
+| Logging | Compare log_writer_us per log_writes with log_async=0 and 1. Formatting is outside this measurement. |
+
+### Not done, and why
+
+No live game, image comparisons, travel markers or cross-adapter traces were
+available. The CPU replay measures synthetic work. It cannot certify GPU time,
+memory, input latency or frame rate. Camera-based prefetch needs a proven
+asset mapping. Shader substitution needs equivalence evidence. Earlier fence
+signals need a verified dependency trace. The disk pipeline cache can still
+miss and the first post-startup interval may be a menu. See docs/v2.7-plan.md.
+
 ## 2.6.0
 
 Full power: more frames from the same PC without touching the picture.
