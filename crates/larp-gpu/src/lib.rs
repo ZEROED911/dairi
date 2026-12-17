@@ -226,7 +226,7 @@ pub fn thread_budget() -> ThreadBudget {
 }
 pub use hostmem::title_wc_heap;
 pub use memline::{on_dstorage_bytes, on_heap_test};
-pub use pressure::{Giver, on_pressure};
+pub use pressure::{Giver, memory_critical, on_pressure};
 pub use wsfloor::total_ram as physical_ram;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

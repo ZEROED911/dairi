@@ -2372,7 +2372,11 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), crate::cardmem::pressure_level(), kept_cap());
+        self.limit = commit_limit(
+            kept_limit(f.target(), crate::cardmem::pressure_level(), kept_cap()),
+            crate::pressure::pressed(),
+            crate::pressure::memory_critical(),
+        );
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2449,6 +2453,21 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+}
+
+/// Kept textures have no live title handle. Use the existing deferred
+/// retirement path even when system commit runs out before VRAM does.
+fn commit_limit(limit: u64, pressed: bool, critical: bool) -> u64 {
+    if critical { 0 } else if pressed { limit.min(256 << 20) } else { limit }
+}
+
+#[test]
+fn system_pressure_only_reduces_the_idle_texture_budget() {
+    for limit in [0, 128 << 20, 512 << 20, 2 << 30] {
+        assert_eq!(commit_limit(limit, false, false), limit);
+        assert_eq!(commit_limit(limit, true, false), limit.min(256 << 20));
+        assert_eq!(commit_limit(limit, true, true), 0);
     }
 }
 

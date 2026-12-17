@@ -268,10 +268,22 @@ fn retention_under_ceiling() -> bool {
     } else {
         was
     };
+    let stopped = stopped || crate::pressure::pressed();
     if stopped {
         UNKEPT_AT_CEILING.fetch_add(1, Ordering::Relaxed);
     }
     !stopped
+}
+
+fn retain_after_make(preload: bool, pressed: bool) -> bool {
+    preload && !pressed
+}
+
+#[test]
+fn pressure_arriving_during_driver_work_cancels_only_speculative_retention() {
+    assert!(!retain_after_make(true, true));
+    assert!(retain_after_make(true, false));
+    assert!(!retain_after_make(false, false));
 }
 
 static MESH_RAM_CHECKS: AtomicU64 = AtomicU64::new(0);
@@ -590,6 +602,10 @@ impl Pending {
             return;
         };
         let compute = made.is_some() && is_compute;
+        // The driver can finish after the pressure transition. Recheck
+        // before publishing an unasked PSO. Once published, peek/ready
+        // borrow the immutable OnceLock and eviction would invalidate draws.
+        let keep_preload = retain_after_make(keep_preload, crate::pressure::pressed());
         let keep = made.is_none() || compute || keep_preload || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;

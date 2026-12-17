@@ -1,5 +1,5 @@
 //! Memory pressure: what the layer gives back when the PC runs out of
-//! commit, judged every memory line (five seconds, `crate::memline`).
+//! commit, checked twice a second on the memory thread (`crate::memline`).
 //!
 //! **Why.** A v2.1.0 session on a 32 GB PC ran with the system's free
 //! commit at 0.6 to 2 GB for most of two hours, with private bytes at
@@ -19,11 +19,11 @@
 //!   freed pages its allocator keeps (`apps/larp`, mimalloc).
 //!
 //! **What it does.** Pressure begins when the system's free commit falls
-//! under [`PRESS_COMMIT_FREE`] or the RAM's share ([`cpu_private`]) passes
+//! under the machine's reserve or the RAM's share ([`cpu_private`]) passes
 //! the ceiling (`crate::pipeline` `compile_commit_ceiling`), and ends when
-//! the free commit is back over [`RELEASE_COMMIT_FREE`] and the share is
+//! the free commit is one GiB above the reserve and the share is
 //! back under nine tenths of the ceiling ([`step`]: no flapping between
-//! lines). While it lasts the arena keeps no free page committed, and each
+//! lines). A critical shortage drains idle card pools, and each
 //! line asks every giver ([`on_pressure`]) to give back what it can. Nothing
 //! the title or a draw needs is given back: only caches that are made again
 //! on a miss.
@@ -35,17 +35,55 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-/// Free commit under which pressure begins, and over which it may end.
-pub(crate) const PRESS_COMMIT_FREE: u64 = 3 << 30;
-pub(crate) const RELEASE_COMMIT_FREE: u64 = 5 << 30;
+const GIB: u64 = 1 << 30;
+static CRITICAL: AtomicBool = AtomicBool::new(false);
+static SWEEPS: AtomicU64 = AtomicU64::new(0);
+
+/// The last known critical state. Consumers may only discard idle caches.
+pub fn memory_critical() -> bool {
+    CRITICAL.load(Relaxed)
+}
+
+pub(crate) fn pressed() -> bool {
+    PRESSED.load(Relaxed)
+}
+
+pub(crate) fn sweeps() -> u64 {
+    SWEEPS.load(Relaxed)
+}
+
+/// Keep two GiB clear on smaller PCs and four on the larger tiers.
+/// The switch restores the former three GiB entry threshold.
+fn reserve(ram: u64, adaptive: bool) -> u64 {
+    if !adaptive { 3 * GIB } else if ram != 0 && ram < 24 * GIB { 2 * GIB } else { 4 * GIB }
+}
+
+fn policy() -> (u64, bool) {
+    static POLICY: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let adaptive = crate::enabled_by_default("LARP_COMMIT_RESERVE");
+        (reserve(crate::wsfloor::total_ram(), adaptive), adaptive)
+    })
+}
+
+fn critical_step(was: bool, free: u64, floor: u64) -> bool {
+    if free == 0 { was } else { free < if was { floor * 3 / 4 } else { floor / 2 } }
+}
+
+/// Between reports: detect a downward crossing. No cache locks or
+/// allocator work for an unchanged tier. Recovery waits for a full line.
+pub(crate) fn crossing(free: u64) -> bool {
+    let (floor, adaptive) = policy();
+    adaptive && free > 0 && ((!pressed() && free < floor) || (!memory_critical() && free < floor / 2))
+}
 
 /// Whether pressure holds after a line: from whether it held, the system's
 /// free commit (0: not known), the RAM's share of the private bytes and
 /// the ceiling (0: none).
-pub(crate) fn step(pressed: bool, commit_free: u64, cpu_private: u64, ceiling: u64) -> bool {
+pub(crate) fn step(pressed: bool, commit_free: u64, cpu_private: u64, ceiling: u64, floor: u64) -> bool {
     let commit_known = commit_free > 0;
-    let hot = (commit_known && commit_free < PRESS_COMMIT_FREE) || (ceiling > 0 && cpu_private > ceiling);
-    let cool = (!commit_known || commit_free >= RELEASE_COMMIT_FREE)
+    let hot = (commit_known && commit_free < floor) || (ceiling > 0 && cpu_private > ceiling);
+    let cool = (commit_known && commit_free >= floor + GIB)
         && (ceiling == 0 || u128::from(cpu_private) * 10 <= u128::from(ceiling) * 9);
     if pressed { !cool } else { hot }
 }
@@ -104,11 +142,15 @@ pub(crate) fn line(private: u64, commit_free: u64) {
     CPU_PRIVATE_MOST.fetch_max(cpu, Relaxed);
     let ceiling = crate::pipeline::commit_ceiling();
     let was = PRESSED.load(Relaxed);
-    let now = step(was, commit_free, cpu, ceiling);
+    let (floor, adaptive) = policy();
+    let now = step(was, commit_free, cpu, ceiling, floor);
+    let critical = adaptive && critical_step(memory_critical(), commit_free, floor);
+    let sweep = CRITICAL.swap(critical, Relaxed) != critical && critical;
     if now != was {
         PRESSED.store(now, Relaxed);
         tracing::info!(
             commit_free_mb = commit_free >> 20,
+            reserve_mb = floor >> 20,
             private_mb = private >> 20,
             card_mb = card_used >> 20,
             ram_share_mb = cpu >> 20,
@@ -125,7 +167,17 @@ pub(crate) fn line(private: u64, commit_free: u64) {
         LINES.fetch_add(1, Relaxed);
     }
     let givers = GIVERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let given = give(now, &givers, crate::pager::pressure);
+    let mut given = give(now, &givers, crate::pager::pressure);
+    if sweep {
+        // The same idle-only paths used on card budget overflow. Neither
+        // holds a cache lock when releasing resources. Once per crossing
+        // to avoid recycling the same scratch heap on every sample.
+        let chunks = crate::host::trim_card_spare_chunks();
+        let heaps = crate::heaps::trim_all_idle_card_spares();
+        given = given.saturating_add(chunks);
+        let count = SWEEPS.fetch_add(1, Relaxed) + 1;
+        tracing::info!(count, heaps, scratch_mb = chunks >> 20, "memory pressure: idle pools drained");
+    }
     GIVEN.fetch_add(given, Relaxed);
     if now && given > 0 {
         tracing::info!(given_mb = given >> 20, "memory pressure: given back");
@@ -137,6 +189,22 @@ mod tests {
     use super::*;
 
     const GB: u64 = 1 << 30;
+
+    #[test]
+    fn scaled_floor_reclaims_before_the_field_crash_and_does_not_flap() {
+        for (ram, floor) in [(16, 2), (31, 4), (32, 4), (64, 4), (0, 4)] {
+            let limit = reserve(ram * GB, true);
+            assert_eq!(limit, floor * GB);
+            assert!(super::step(false, limit - 1, 0, 0, limit));
+            assert!(!super::step(false, limit, 0, 0, limit));
+            assert!(critical_step(false, 362 << 20, limit));
+            assert!(critical_step(false, 613 << 20, limit));
+            assert!(!critical_step(false, limit / 2, limit));
+            assert!(critical_step(true, limit / 2, limit));
+            assert!(!critical_step(true, limit * 3 / 4, limit));
+        }
+        assert_eq!(reserve(32 * GB, false), 3 * GB);
+    }
 
     #[test]
     fn only_nvidia_card_memory_is_taken_out_of_the_private_bytes() {
@@ -151,6 +219,7 @@ mod tests {
 
     #[test]
     fn pressure_begins_low_on_commit_or_over_the_ceiling_and_ends_only_well_clear() {
+        let step = |was, free, cpu, ceiling| super::step(was, free, cpu, ceiling, 4 * GB);
         let ceiling = 19 * GB;
         // The v2.1.0 session's figures: 2 GB of commit free, 33 GB private
         // of which 13 GB the card's: under pressure for the commit alone.
@@ -168,9 +237,9 @@ mod tests {
         // Ends with 5 GB free and the share under 90% of the ceiling.
         assert!(!step(true, 5 * GB, 17 * GB, ceiling));
         assert!(step(true, 5 * GB, 18 * GB, ceiling));
-        // Nothing known: no pressure, and pressure that held ends.
+        // Unknown telemetry must not refill caches under pressure.
         assert!(!step(false, 0, 0, 0));
-        assert!(!step(true, 0, 0, 0));
+        assert!(step(true, 0, 0, 0));
     }
 
     #[test]

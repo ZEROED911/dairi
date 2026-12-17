@@ -110,20 +110,31 @@ fn budget_now(budget: usize, pressed: bool) -> usize {
     if pressed { budget / PRESSED_SHARE } else { budget }
 }
 
+/// The pressure edge can race a cache miss in flight. Check this
+/// under the shard lock too, so an old limit cannot undo a drain.
+fn admission(requested: usize, normal: usize, pressed: bool, critical: bool) -> usize {
+    if critical { 0 } else { requested.min(budget_now(normal, pressed)) }
+}
+
+fn current_room(requested: usize) -> usize {
+    admission(requested, budget(), PRESSED.load(Relaxed), larp_gpu::memory_critical())
+}
+
 /// The memory pressure's giver: under pressure the working set shrinks to
 /// a quarter of its budget, at once and on every insert after; the bytes
 /// it gave back.
 pub(crate) fn pressure(pressed: bool) -> u64 {
     PRESSED.store(pressed, Relaxed);
+    let writer = super::store::pressure(pressed);
     if !pressed {
         return 0;
     }
     let before = held();
-    let room = budget_now(budget(), true);
+    let room = current_room(budget());
     for shard in shards() {
         shard.lock().unwrap_or_else(|e| e.into_inner()).shrink(room);
     }
-    before.saturating_sub(held())
+    before.saturating_sub(held()).saturating_add(writer)
 }
 
 /// Adaptive decoded zlib working-set budget (MiB) scaled by physical RAM:
@@ -223,7 +234,7 @@ pub(super) fn serve(
     request: &Request,
     store: Option<&super::store::Wanted<'_>>,
 ) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
-    serve_with_limit(request, budget_now(budget(), PRESSED.load(Relaxed)), store)
+    serve_with_limit(request, current_room(budget()), store)
 }
 
 fn serve_with_limit(
@@ -282,7 +293,7 @@ fn serve_with_limit(
             bucket
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(key, decoded.clone(), limit);
+                .insert(key, decoded.clone(), current_room(limit));
             return Ok(decoded);
         }
         let decoding = std::time::Instant::now();
@@ -302,7 +313,7 @@ fn serve_with_limit(
         bucket
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, decoded.clone(), limit);
+            .insert(key, decoded.clone(), current_room(limit));
         Ok(decoded)
     })())
 }
@@ -320,6 +331,13 @@ mod tests {
             size: 8,
         }
     }
+    #[test]
+    fn a_decode_started_before_pressure_cannot_refill_a_drained_shard() {
+        assert_eq!(admission(128, 128, true, false), 32);
+        assert_eq!(admission(128, 128, true, true), 0);
+        assert_eq!(admission(32, 128, false, false), 32);
+    }
+
     #[test]
     fn pressure_shrinks_a_shard_to_its_quarter_and_inserts_stay_under_it() {
         let mut cache = Shard::default();

@@ -412,6 +412,20 @@ pub(crate) fn start() {
     });
 }
 
+fn record_pressure(now: &Sample, report: bool) {
+    PRIVATE_MOST.fetch_max(now.private, Relaxed);
+    // Both fields zero means the OS query failed. A true zero commit
+    // reading with physical memory available must still trigger relief.
+    let known = now.avail_commit != 0 || now.avail_phys != 0;
+    if known {
+        COMMIT_FREE_LEAST.fetch_min(now.avail_commit, Relaxed);
+    }
+    let free = if known { now.avail_commit.max(1) } else { 0 };
+    if report || crate::pressure::crossing(free) {
+        crate::pressure::line(now.private, free);
+    }
+}
+
 fn run() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
     // SAFETY: the calling thread's pseudo handle and a valid priority.
@@ -421,13 +435,18 @@ fn run() {
     let mut then = Instant::now();
     let mut lines = 0u64;
     loop {
-        std::thread::sleep(EVERY);
-        let Some(now) = sample() else { continue };
-        PRIVATE_MOST.fetch_max(now.private, Relaxed);
-        if now.avail_commit > 0 {
-            COMMIT_FREE_LEAST.fetch_min(now.avail_commit, Relaxed);
+        // Pressure must not wait five seconds to react. Nine extra
+        // process/system counter pairs per line, off the frame path.
+        const SLICE: Duration = Duration::from_millis(500);
+        for _ in 1..EVERY.as_millis() / SLICE.as_millis() {
+            std::thread::sleep(SLICE);
+            if let Some(check) = sample() {
+                record_pressure(&check, false);
+            }
         }
-        crate::pressure::line(now.private, now.avail_commit);
+        std::thread::sleep(SLICE);
+        let Some(now) = sample() else { continue };
+        record_pressure(&now, true);
         // Most of what the game touches stays in RAM before others' pages
         // (`crate::wsfloor`): the soft faults of v2.3.0 were trims.
         crate::wsfloor::line(now.working_set, now.avail_phys);
