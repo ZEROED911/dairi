@@ -41,6 +41,7 @@ mod scratch;
 mod stats;
 mod store;
 mod waits;
+mod predict;
 
 use stats::{Phase, Served, Stamp};
 
@@ -2268,6 +2269,9 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     };
     if let Some(reader) = owned {
         entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    }
+    if result.is_ok() {
+        predict::observe(entry, request.offset, request.source_size);
     }
     result
 }

@@ -430,7 +430,7 @@ fn exp_flags_in(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
     on
 }
 
-fn enabled_by_default(name: &str) -> bool {
+pub fn enabled_by_default(name: &str) -> bool {
     !env_var(name).is_ok_and(|value| {
         let value = env_value_unquoted(&value);
         value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false")

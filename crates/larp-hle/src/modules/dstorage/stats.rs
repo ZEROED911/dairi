@@ -317,5 +317,6 @@ mod on {
             take(&REFUSED)
         );
         store::report();
+        super::predict::report();
     }
 }
