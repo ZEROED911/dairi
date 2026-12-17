@@ -2599,6 +2599,14 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         })?;
+        tracing::info!(
+            async_preserved = crate::preserve_async(),
+            barrier_batch = crate::barriers::barrier_batch_enabled(),
+            early_title_signals = early_title_signals(),
+            heap_ring = crate::staging::card_ring_enabled(),
+            gpu_detile_wide = crate::detile_gpu::wide_enabled(),
+            "GPU path settings"
+        );
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::compute_type(),
             ..Default::default()

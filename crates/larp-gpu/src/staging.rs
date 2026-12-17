@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static CARD_RING_SLOTS: AtomicU64 = AtomicU64::new(0);
 static CARD_RING_ARENAS: AtomicU64 = AtomicU64::new(0);
 
-fn card_ring_enabled() -> bool {
+pub(crate) fn card_ring_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| crate::enabled_opt_in("DAIRI_HEAP_RING"))
 }

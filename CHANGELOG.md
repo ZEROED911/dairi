@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.7.1 (unreleased)
+
+### Found
+
+Several sessions lost the device just after gameplay began. A later run
+completed 37,503 frames with preserved contexts off and no recorded activity
+from the other four paths. The failing runs lacked debug-layer details.
+
+### Changes
+
+- Keep preserved compute contexts, barrier batching, early signals, the staging
+  ring and wide detiles opt-in. Their respective switches are DAIRI_PRESERVE_ASYNC,
+  DAIRI_BARRIER_BATCH, DAIRI_EARLY_TITLE_SIGNALS, DAIRI_HEAP_RING and
+  DAIRI_GPU_DETILE_WIDE. Set one to 1 to isolate it. Batching requires merge.
+- Match compute texture layouts to SDK constants and correct the sync and
+  access masks for ray tracing and unordered access clears.
+
+### What to check in the next log
+
+Check GPU path settings before gameplay and watch for device removal.
+Compare a baseline with only DAIRI_PRESERVE_ASYNC=1 under the debug layer.
+
+### Not done and why
+
+The synthetic compute copy passed on WARP. The original gameplay barrier
+sequence is unavailable, so the cause of the field crash remains unconfirmed.
+
 ## 2.7.0
 
 ### Found

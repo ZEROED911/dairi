@@ -505,12 +505,12 @@ pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
 /// Why compute does not detile mip `mip` of `layout` (a [`DETILES`] index),
 /// none when it does ([`supports`]).
 fn unsupported(layout: &Layout, mip: u32) -> Option<usize> {
+    unsupported_for(layout, mip, wide_enabled())
+}
+
+pub(crate) fn wide_enabled() -> bool {
     static WIDE: OnceLock<bool> = OnceLock::new();
-    unsupported_for(
-        layout,
-        mip,
-        *WIDE.get_or_init(|| crate::enabled_opt_in("DAIRI_GPU_DETILE_WIDE")),
-    )
+    *WIDE.get_or_init(|| crate::enabled_opt_in("DAIRI_GPU_DETILE_WIDE"))
 }
 
 fn unsupported_for(layout: &Layout, mip: u32, wide: bool) -> Option<usize> {
