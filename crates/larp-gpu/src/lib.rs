@@ -228,7 +228,7 @@ pub fn thread_budget_for(topo: CpuTopology) -> ThreadBudget {
 /// Extra CPU capacity belongs to host translators with their own TLS shards.
 pub fn preserve_async() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| enabled_by_default("DAIRI_PRESERVE_ASYNC") && queues::async_compute())
+    *KEEP.get_or_init(|| enabled_opt_in("DAIRI_PRESERVE_ASYNC") && queues::async_compute())
 }
 
 fn assign_host_slots(mut budget: ThreadBudget, preserve: bool) -> ThreadBudget {
@@ -429,6 +429,16 @@ fn exp_flags_in(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
         .collect();
     on.sort();
     on
+}
+
+/// An opt-in switch: on only when set to `1`, `on` or `true`.
+/// 2.7.1: the new GPU paths that took the device down on the first
+/// gameplay frame in the field are opt-in until each is proven there.
+pub fn enabled_opt_in(name: &str) -> bool {
+    env_var(name).is_ok_and(|value| {
+        let value = env_value_unquoted(&value);
+        value == "1" || value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true")
+    })
 }
 
 pub fn enabled_by_default(name: &str) -> bool {

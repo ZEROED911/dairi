@@ -1082,6 +1082,14 @@ fn barrier_merge_setting(value: Option<&str>) -> bool {
     !matches!(value.map(str::trim), Some("0"))
 }
 
+/// 2.7's folding of duplicate waits and joining of texture barrier runs
+/// across batches: opt-in (`DAIRI_BARRIER_BATCH=1`) since 2.7.1, after the
+/// field's device removal on the first gameplay frame. Also needs the merge.
+fn barrier_batch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_opt_in("DAIRI_BARRIER_BATCH") && barrier_merge_enabled())
+}
+
 /// Whether the same-sync merge and subsumption in [`dedup_globals`] run
 /// (default on; `LARP_BARRIER_MERGE=0` turns them off for A/B runs,
 /// leaving only the exact-duplicate removal and `FULL` collapse).
@@ -1730,9 +1738,9 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
     let mut i = 0;
     let mut textures = Vec::new();
     while let Some(batch) = batches.get(i) {
-        if i > 0 && barrier_merge_enabled() && duplicate_wait(&batches[i-1], batch) {
+        if i > 0 && barrier_batch_enabled() && duplicate_wait(&batches[i-1], batch) {
             saved += 1;
-        } else if barrier_merge_enabled() && texture_run(batch)
+        } else if barrier_batch_enabled() && texture_run(batch)
             && batches.get(i + 1).is_some_and(|next| can_join_textures(&batch.textures, next))
         {
             textures.clear();

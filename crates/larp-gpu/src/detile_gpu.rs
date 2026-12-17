@@ -509,7 +509,7 @@ fn unsupported(layout: &Layout, mip: u32) -> Option<usize> {
     unsupported_for(
         layout,
         mip,
-        *WIDE.get_or_init(|| crate::enabled_by_default("DAIRI_GPU_DETILE_WIDE")),
+        *WIDE.get_or_init(|| crate::enabled_opt_in("DAIRI_GPU_DETILE_WIDE")),
     )
 }
 

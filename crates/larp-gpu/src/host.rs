@@ -5112,7 +5112,7 @@ static EARLY_RELAY_SIGNALS: AtomicU64 = AtomicU64::new(0);
 
 fn early_title_signals() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::enabled_by_default("DAIRI_EARLY_TITLE_SIGNALS"))
+    *ENABLED.get_or_init(|| crate::enabled_opt_in("DAIRI_EARLY_TITLE_SIGNALS"))
 }
 
 // Land through the first ready signal before merging any unrelated later
