@@ -298,7 +298,10 @@ impl Drop for Front {
 
 impl Front {
     #[cfg(test)]
-    pub(super) fn fixture_program(this: This, pipeline: This, compute: bool, target: u64, rect: RECT) {
+    pub(super) fn fixture_program(
+        this: This, pipeline: This, compute: bool, target: u64, rect: RECT,
+        bindings: Option<(This, [u64; 2], u64)>,
+    ) {
         front(this).begin(0, pipeline);
         if !compute {
             topology(this, 4);
@@ -309,7 +312,21 @@ impl Front {
             scissors(this, 1, &rect);
             targets(this, 1, &target, 0, std::ptr::null());
         }
-        for _ in 0..48 {
+        if let Some((heap, _, output)) = bindings && compute {
+            heaps(this, 1, &heap);
+            compute_uav(this, 1, output);
+        }
+        for i in 0..32 {
+            if let Some((_, inputs, _)) = bindings {
+                if i % 16 == 0 {
+                    let address = inputs[(i / 16) as usize];
+                    root_view(this, compute, false, 0, address);
+                    root_view(this, compute, false, 3, address);
+                }
+                if compute {
+                    compute_constant(this, 2, i, 0);
+                }
+            }
             if compute { dispatch(this, 1, 1, 1); } else { draw(this, 3, 1, 0, 0); }
         }
     }

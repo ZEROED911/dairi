@@ -2004,6 +2004,12 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// The replay cache keeps the slot reserved between submissions. The
+    /// next hit must resolve and hold the original shadow before executing it.
+    pub(crate) fn unpin_replay_uav(&self, index: u32) {
+        drop(self.replace_kept(index, None));
+    }
+
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
     /// root UAV with a size, whose accesses past it do nothing instead of

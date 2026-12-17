@@ -203,6 +203,43 @@ pub(crate) struct Translated {
     plan: OnceLock<Arc<host::Plan>>,
 }
 
+#[cfg(test)]
+pub(crate) fn replay_stage(compute: bool) -> host::Stage {
+    use larp_shader::{HwStage, RootType};
+    let translated = Translated {
+        host: larp_shader::emit::HostShader {
+            stage: if compute { HwStage::Cs } else { HwStage::Ps },
+            dxil: Vec::new(),
+            user_data: if compute {
+                vec![larp_shader::emit::UserData { index: 0, slot: 2, root: RootType::Constants, dword: 0 }]
+            } else {
+                Vec::new()
+            },
+            samplers: Vec::new(), static_samplers: Vec::new(),
+            root_cbvs: vec![0], root_srvs: vec![3],
+            root_uavs: if compute { vec![1] } else { Vec::new() },
+            root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0,
+            lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new(),
+        },
+        used: Vec::new(), stores: compute, stores_by_address: false, stores_images: false,
+        threads: compute.then_some([1, 1, 1]), replaced: false,
+        dxil: Mutex::new(None), plan: OnceLock::new(),
+    };
+    let plan = translated.plan();
+    let shader = Arc::new(Shader {
+        stage: if compute { "cs" } else { "ps" },
+        hash: "bench".into(), cull: false, container: Vec::new(),
+        builder_spilled: OnceLock::new(), translated: OnceLock::from(Some(translated)),
+        unreplaced: OnceLock::new(), quad: OnceLock::new(),
+    });
+    host::Stage {
+        shader, plan, root_cbvs: vec![(0, 0)], root_srvs: vec![(3, 3)],
+        root_uavs: if compute { vec![(1, 1)] } else { Vec::new() },
+        user_data: compute.then_some((2, 1)), walks_listed: false, heap_structures: false,
+        quad: false, fallback: false,
+    }
+}
+
 impl Translated {
     /// Moves `host.dxil` into the sheddable slot and records its bytes in `KEPT`.
     fn store_dxil(&mut self) {

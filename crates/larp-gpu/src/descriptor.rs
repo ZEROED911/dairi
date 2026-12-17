@@ -114,6 +114,11 @@ impl Heap {
             .as_deref()
     }
 
+    pub(crate) fn host_shared(&self) -> Option<&Arc<host::HostHeap>> {
+        self.host()?;
+        self.host.get()?.as_ref()
+    }
+
     /// The handle of descriptor `index` of this heap.
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
         let step = u64::from(increment(self.desc.kind)?);
@@ -142,6 +147,19 @@ impl Heap {
 const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
+
+#[cfg(test)]
+pub(crate) fn replay_view_heap() -> This {
+    #[repr(C)]
+    struct Description { desc: HeapDesc, placement: Placement }
+    let description = Description {
+        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
+        placement: Placement { address: 0, size: 0 },
+    };
+    let mut heap = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &description.desc, &HEAP_IIDS[0], &mut heap), crate::object::S_OK);
+    heap
+}
 
 #[cfg(test)]
 pub(crate) fn test_view_heap() -> Box<Heap> {

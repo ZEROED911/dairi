@@ -374,6 +374,50 @@ mod tests {
         program_fixture(true);
     }
 
+    struct ProgramBuffer(crate::resource::Memory);
+
+    impl ProgramBuffer {
+        const SIZE: u64 = 256;
+
+        fn new() -> Self {
+            let buffer = Self(crate::resource::Memory::zeroed(Self::SIZE, 256).unwrap());
+            crate::shadow::register(buffer.address() as usize, buffer.address(), Self::SIZE);
+            buffer
+        }
+
+        fn address(&self) -> u64 {
+            self.0.address()
+        }
+
+        fn replace_shadow(&self) {
+            let address = self.address();
+            let old = crate::shadow::find(address, 1).unwrap();
+            crate::shadow::unregister(address as usize, address);
+            crate::shadow::register(address as usize, address, Self::SIZE);
+            let fresh = crate::shadow::find(address, 1).unwrap();
+            assert!(!Arc::ptr_eq(&old, &fresh));
+            assert_ne!(old.gpu(address), fresh.gpu(address));
+        }
+
+        fn write(&self, value: u32) {
+            // SAFETY: aligned, private test memory; earlier executions have landed.
+            unsafe { (self.address() as *mut u32).write(value) };
+        }
+
+        fn check_output(&self, first: u32, second: u32) {
+            // SAFETY: synchronous submission completed the readback to these 32 words.
+            let words = unsafe { std::slice::from_raw_parts(self.address() as *const u32, 32) };
+            assert_eq!(&words[..16], &[first; 16]);
+            assert_eq!(&words[16..], &[second; 16]);
+        }
+    }
+
+    impl Drop for ProgramBuffer {
+        fn drop(&mut self) {
+            crate::shadow::unregister(self.address() as usize, self.address());
+        }
+    }
+
     fn program_fixture(merge: bool) {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D::{ID3DBlob, Fxc::D3DCompile};
@@ -383,9 +427,43 @@ mod tests {
         crate::host::set_offline_probe(true);
         let host = crate::host::host().unwrap();
         let device = &host.device;
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 1, ..Default::default()
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR::default() },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1, pDescriptorRanges: &range,
+                } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 1, RegisterSpace: 0, Num32BitValues: 1,
+                } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR::default() },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let root_desc = if merge {
+            D3D12_ROOT_SIGNATURE_DESC::default()
+        } else {
+            D3D12_ROOT_SIGNATURE_DESC { NumParameters: params.len() as u32, pParameters: params.as_ptr(), ..Default::default() }
+        };
         let root: ID3D12RootSignature = unsafe {
             let mut blob = None;
-            D3D12SerializeRootSignature(&D3D12_ROOT_SIGNATURE_DESC::default(),
+            D3D12SerializeRootSignature(&root_desc,
                 D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
             let blob = blob.unwrap();
             device.CreateRootSignature(0,
@@ -403,9 +481,23 @@ mod tests {
         let code = |b: &ID3DBlob| unsafe {
             D3D12_SHADER_BYTECODE { pShaderBytecode: b.GetBufferPointer(), BytecodeLength: b.GetBufferSize() }
         };
-        let cs = compile(b"[numthreads(1,1,1)] void main() {}", s!("cs_5_0"));
+        let cs = compile(if merge {
+            b"[numthreads(1,1,1)] void main() {}"
+        } else {
+            b"cbuffer Input : register(b0) { uint value; };
+              cbuffer Index : register(b1) { uint index; };
+              ByteAddressBuffer raw : register(t0);
+              RWByteAddressBuffer output : register(u0);
+              [numthreads(1,1,1)] void main() { output.Store(4 * index, raw.Load(0) == value ? value : 0); }"
+        }, s!("cs_5_0"));
         let vs = compile(b"float4 main(uint n:SV_VertexID):SV_Position { return float4(n==2?3:-1,n==1?3:-1,0,1); }", s!("vs_5_0"));
-        let ps = compile(b"float main():SV_Target { return 1; }", s!("ps_5_0"));
+        let ps = compile(if merge {
+            b"float main():SV_Target { return 1; }"
+        } else {
+            b"cbuffer Input : register(b0) { uint value; };
+              ByteAddressBuffer raw : register(t0);
+              float main():SV_Target { return raw.Load(0) == value ? value / 255.0 : 0; }"
+        }, s!("ps_5_0"));
         let graphics: ID3D12PipelineState = unsafe {
             let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
@@ -446,17 +538,17 @@ mod tests {
         for (compute, pso) in [(false, graphics), (true, compute)] {
             let pipeline = Texture(crate::pipeline::fixture(crate::pipeline::host::HostPipeline {
                 compute, mesh: false, pso_unk: pso.cast().ok(), pso, root: root.clone(),
-                root_unk: root.cast().ok(), stages: Vec::new(), slots: 0, inputs: [].into(),
+                root_unk: root.cast().ok(), stages: if merge { Vec::new() } else { vec![crate::pipeline::replay_stage(compute)] }, slots: 0, inputs: [].into(),
                 input_ranges: [(0, 0); 32], rects: crate::pipeline::host::RectMode::None,
                 name: "bench".into(), state: String::new(), samples: 1, sample_mask: u32::MAX,
                 quad_stage: false, card_name: OnceLock::new(), group_base: None,
             }));
-            let prepare = |eligible, handle| {
+            let prepare = |eligible, handle, bindings| {
                 let mut front = super::super::boxed(0, std::ptr::null(), Made::Front);
                 let this: This = (&mut *front as *mut List).cast_const().cast();
                 thin::Front::fixture_program(this, pipeline.0, compute, handle, RECT {
                     left: 0, top: 0, right: 64, bottom: 4,
-                });
+                }, bindings);
                 super::super::detach(&thin::submitted(&[this], eligible))
             };
             let execute = |(lists, order): (Vec<super::super::Detached>, Vec<usize>)| {
@@ -472,16 +564,16 @@ mod tests {
                 let other_handle = other_descriptor.as_mut_ptr() as u64;
                 crate::descriptor::create_rtv(std::ptr::null(), other.0, std::ptr::null(), other_handle);
                 for handle in [handle, other_handle] {
-                    execute(prepare(true, handle));
-                    execute(prepare(true, handle));
+                    execute(prepare(true, handle, None));
+                    execute(prepare(true, handle, None));
                 }
-                let (lists, order) = prepare(true, handle);
+                let (lists, order) = prepare(true, handle, None);
                 let mut left = crate::queue::Ahead::fixture_head(lists, order);
-                let (lists, order) = prepare(true, handle);
+                let (lists, order) = prepare(true, handle, None);
                 let mut same = crate::queue::Ahead::fixture_head(lists, order);
                 assert!(!left.try_append(&mut same));
                 execute(same.fixture_parts());
-                let (lists, order) = prepare(true, other_handle);
+                let (lists, order) = prepare(true, other_handle, None);
                 let mut right = crate::queue::Ahead::fixture_head(lists, order);
                 assert!(left.try_append(&mut right));
                 let merged = left.fixture_parts();
@@ -489,36 +581,81 @@ mod tests {
                 let before = crate::cardprofile::totals();
                 execute(merged);
                 assert_eq!(crate::cardprofile::totals()[0] - before[0], 1);
-                crate::barriers::verify_ordered_targets(host, [&a.texture, &b.texture]);
+                crate::barriers::verify_ordered_targets(host, [(&a.texture, 255), (&b.texture, 255)]);
                 println!("two independent render target submissions merged into one");
                 break;
             }
-            let sample = |eligible| {
+            let other = Texture::with_flags(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            let mut other_descriptor = [0u64; 16];
+            let other_handle = other_descriptor.as_mut_ptr() as u64;
+            crate::descriptor::create_rtv(std::ptr::null(), other.0, std::ptr::null(), other_handle);
+            assert!(crate::resource::host_copy(other.0).is_some());
+            let heap = Texture(crate::descriptor::replay_view_heap());
+            let inputs = [ProgramBuffer::new(), ProgramBuffer::new()];
+            let outputs = [ProgramBuffer::new(), ProgramBuffer::new()];
+            let sample = |eligible, variant: usize, value| {
+                inputs[variant].write(value);
+                inputs[1 - variant].write(value + 1);
+                outputs[variant].write(0);
+                let bindings = (heap.0, [inputs[variant].address(), inputs[1 - variant].address()], outputs[variant].address());
                 let began = std::time::Instant::now();
-                let (lists, order) = prepare(eligible, handle);
+                let work = prepare(eligible, [handle, other_handle][variant], Some(bindings));
                 let elapsed = began.elapsed();
-                let native = lists[0].host().list.as_raw();
-                let cached = lists[0].host().program_replay.is_some();
-                let runs: Vec<_> = order.iter().map(|&i| lists[i].host()).collect();
-                host.execute(&runs);
-                super::super::recycle(lists, &order);
+                let native = work.0[0].host().list.as_raw();
+                let cached = work.0[0].host().program_replay.is_some();
+                execute(work);
+                if compute {
+                    outputs[variant].check_output(value, value + 1);
+                }
                 (native, cached, elapsed)
             };
-            assert!(!sample(true).1);
-            let (sealed, cached, _) = sample(true);
+
+            assert!(!sample(true, 0, 20).1);
+            let (sealed, cached, _) = sample(true, 0, 21);
             assert!(cached);
-            assert_eq!(sample(true).0, sealed);
+            assert_eq!(sample(true, 0, 22).0, sealed);
+            assert!(!sample(true, 1, 30).1);
+            let (alternate, cached, _) = sample(true, 1, 31);
+            assert!(cached);
+            assert_ne!(alternate, sealed);
+            assert_eq!(sample(true, 1, 32).0, alternate);
+            assert_eq!(sample(true, 0, 23).0, sealed);
+
             let mut sums = [std::time::Duration::ZERO; 2];
-            for _ in 0..12 {
-                for eligible in [false, true, true, false] {
-                    let (native, cached, elapsed) = sample(eligible);
+            for i in 0..6 {
+                for (offset, eligible) in [false, true, true, false].into_iter().enumerate() {
+                    let (native, cached, elapsed) = sample(eligible, 0, 40 + i * 4 + offset as u32);
                     assert_eq!(cached, eligible);
                     if eligible { assert_eq!(native, sealed); }
                     sums[usize::from(eligible)] += elapsed;
                 }
             }
-            println!("program compute={compute} prep_us {:.2} -> {:.2}",
-                sums[0].as_secs_f64() * 1e6 / 24.0, sums[1].as_secs_f64() * 1e6 / 24.0);
+
+            inputs[0].replace_shadow();
+            if compute {
+                outputs[0].replace_shadow();
+            }
+            let (replacement, cached, _) = sample(true, 0, 95);
+            assert!(cached);
+            assert_ne!(replacement, sealed, "the same title address now names another GPU buffer");
+            assert_eq!(sample(true, 0, 96).0, replacement);
+            let bindings = (heap.0, [inputs[0].address(), inputs[1].address()], outputs[0].address());
+            let pending = prepare(true, handle, Some(bindings));
+            assert_eq!(pending.0[0].host().list.as_raw(), replacement);
+            let second = prepare(true, handle, Some(bindings));
+            assert_ne!(second.0[0].host().list.as_raw(), replacement);
+            execute(pending);
+            execute(second);
+            if compute {
+                outputs[0].check_output(96, 97);
+            }
+            if !compute {
+                let a = crate::resource::host_copy(target.0).unwrap();
+                let b = crate::resource::host_copy(other.0).unwrap();
+                crate::barriers::verify_ordered_targets(host, [(&a.texture, 97), (&b.texture, 33)]);
+            }
+            println!("program rebind compute={compute} ops=32 prep_us {:.2} -> {:.2}",
+                sums[0].as_secs_f64() * 1e6 / 12.0, sums[1].as_secs_f64() * 1e6 / 12.0);
         }
         assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
         if let Some(info) = &info {
@@ -534,7 +671,7 @@ mod tests {
                 let text = String::from_utf8_lossy(bytes);
                 // The readback allocator makes a capability query. The newer
                 // SDK's advisory for that query does not concern recorded work.
-                if merge && message.ID.0 == 989
+                if message.ID.0 == 989
                     && message.Severity == D3D12_MESSAGE_SEVERITY_WARNING
                     && text.starts_with("ID3D12Device::CheckFeatureSupport is superseded")
                 {

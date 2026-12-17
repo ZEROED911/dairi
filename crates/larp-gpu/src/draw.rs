@@ -2504,15 +2504,14 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     let len = shadow.left(address).min(1 << 16);
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
-    let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
-        shadow.refresh(list, address, len, ask);
+        refresh_root_cbv(list, shadow, address, size);
         return Some(gpu);
     }
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
     if shadow.owned() {
-        shadow.refresh(list, address, len, ask);
+        refresh_root_cbv(list, shadow, address, size);
         if let Some(gpu) = list.card_constants(shadow, address, len) {
             inc_card_constants(6);
             return Some(gpu);
@@ -2522,6 +2521,57 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
     Some(gpu)
+}
+
+fn refresh_root_cbv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64) {
+    let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
+    shadow.refresh(list, address, shadow.left(address).min(1 << 16), ask);
+}
+
+fn refresh_root_uav(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, writes: bool) {
+    let len = shadow.left(address);
+    #[cfg(feature = "diagnostics")]
+    crate::rootsize::used(true, address, 0, len, len);
+    shadow.refresh(list, address, len, Ask::sizeless(Who::RootUav));
+    if writes {
+        shadow.gpu_writes(list, address, len);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplayRoot {
+    Cbv,
+    Srv { biased: bool },
+    Uav { writes: bool },
+}
+
+impl ReplayRoot {
+    /// Only bindings backed by a live shadow can outlive a translated list.
+    /// Upload blocks, null substitutes, and copies made for alignment go through bind.
+    pub(crate) fn resolve(self, address: u64) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64)> {
+        if crate::shadow::in_null_page(address) {
+            return None;
+        }
+        let shadow = crate::heapfeed::copy_holding(address, 1).cloned()
+            .or_else(|| crate::shadow::find_with_span(address, 1).map(|(shadow, ..)| shadow))?;
+        let gpu = shadow.gpu(address);
+        let bias = shadow.offset(address) & 15;
+        let native = match self {
+            Self::Cbv if gpu % 256 == 0 => gpu,
+            Self::Srv { biased } if biased || bias == 0 => gpu - bias,
+            Self::Uav { .. } if shadow.host_shape().1.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) => gpu - bias,
+            _ => return None,
+        };
+        Some((shadow, native))
+    }
+
+    pub(crate) fn refresh(self, list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64) {
+        match self {
+            Self::Cbv => refresh_root_cbv(list, shadow, address, size),
+            Self::Srv { .. } => refresh_root_srv(list, shadow, address, size, shadow.left(address)),
+            Self::Uav { writes } => refresh_root_uav(list, shadow, address, writes),
+        }
+    }
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -4346,6 +4396,32 @@ impl State {
         true
     }
 
+    /// Transfers only the UAV slots actually named in the closed native list.
+    /// A failed match leaves the slots with the ordinary recording.
+    pub(crate) fn take_replay_uavs(
+        &mut self,
+        heap: usize,
+        expected: &[(u64, std::sync::Weak<crate::shadow::Shadow>)],
+    ) -> Option<Vec<u32>> {
+        if self.dynamic.len() != self.root_uav_slots.len()
+            || self.root_uav_slots.len() != expected.len()
+        {
+            return None;
+        }
+        let mut slots = Vec::with_capacity(expected.len());
+        for (address, shadow) in expected {
+            let (index, current) = self.root_uav_slots.get(&(heap, *address, 0))?;
+            if current.as_ref().is_none_or(|copy| std::sync::Arc::as_ptr(copy) != shadow.as_ptr())
+                || !self.dynamic.contains(&(heap, *index, 1))
+            {
+                return None;
+            }
+            slots.push(*index);
+        }
+        self.dynamic.clear();
+        Some(slots)
+    }
+
     /// Binds a root UAV: a raw unordered access view of the title buffer's
     /// host copy from `address` on, as a one-view table (a null view
     /// without an address, without a host copy shaders can write, or at an
@@ -4365,15 +4441,6 @@ impl State {
                 return None;
             }
             Some(s)
-        };
-        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
-            let len = s.left(a);
-            #[cfg(feature = "diagnostics")]
-            crate::rootsize::used(true, a, 0, len, s.left(a));
-            s.refresh(list, a, len, Ask::sizeless(Who::RootUav));
-            if writes {
-                s.gpu_writes(list, a, len);
-            }
         };
         let heap = match self.heaps[0] {
             0 => None,
@@ -4418,7 +4485,7 @@ impl State {
             }
         };
         if let Some((a, s)) = &shadow {
-            ready(*a, s);
+            refresh_root_uav(list, s, *a, writes);
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.

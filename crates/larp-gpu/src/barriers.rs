@@ -1946,7 +1946,7 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
 #[cfg(test)]
 pub(crate) fn verify_ordered_targets(
     host: &crate::host::Host,
-    targets: [&windows::Win32::Graphics::Direct3D12::ID3D12Resource; 2],
+    targets: [(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u8); 2],
 ) {
     use crate::hostmem::Pool;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -1956,7 +1956,7 @@ pub(crate) fn verify_ordered_targets(
     const FOOTPRINT: usize = 512 + 2 * ROW;
     let readback = host.read_back_buffer(Pool::FedHeap, (2 * FOOTPRINT) as u64).unwrap();
     let list = host.new_list().unwrap();
-    let to_copy = targets.map(|texture| Batch::new(&[], &[Texture {
+    let to_copy = targets.map(|(texture, _)| Batch::new(&[], &[Texture {
         sync: [SYNC_RENDER_TARGET, SYNC_COPY],
         access: [D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32, ACCESS_COPY_SOURCE],
         layout: [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE],
@@ -1965,7 +1965,7 @@ pub(crate) fn verify_ordered_targets(
         flags: 0,
     }]));
     assert_eq!(record_ordered_batches(&list.list7, &to_copy), 1);
-    for (i, texture) in targets.iter().enumerate() {
+    for (i, (texture, _)) in targets.iter().enumerate() {
         let mut src = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::ManuallyDrop::new(Some((*texture).clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -1997,9 +1997,9 @@ pub(crate) fn verify_ordered_targets(
     unsafe {
         readback.Map(0, Some(&range), Some(&mut bytes)).unwrap();
         let bytes = std::slice::from_raw_parts(bytes.cast::<u8>(), range.End);
-        for base in [0, FOOTPRINT] {
+        for (i, (_, expected)) in targets.iter().enumerate() {
             for row in 0..4 {
-                assert_eq!(&bytes[base + row * ROW..][..64], &[255; 64]);
+                assert_eq!(&bytes[i * FOOTPRINT + row * ROW..][..64], &[*expected; 64]);
             }
         }
         readback.Unmap(0, Some(&D3D12_RANGE::default()));
