@@ -36,10 +36,10 @@ fn decode_reuses_thread_local_scratch() {
     let src = [0u8; 4096];
     let mut dst = vec![0u8; 16 * 16];
     // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.
-    let _ = decode(7, &src, &mut dst, &tables);
+    let _ = decode_impl(7, &src, &mut dst, &tables, true);
     let cap_first = RECORDS.with(|s| s.borrow().capacity());
     assert!(cap_first >= 16 * 32);
-    let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
+    let _ = decode_impl(1, &src, &mut dst[..8 * 8], &tables, true);
     let cap_second = RECORDS.with(|s| s.borrow().capacity());
     assert_eq!(cap_second, cap_first);
 }
@@ -392,6 +392,45 @@ fn simd_matches_scalar_all_bc_formats() {
         decode_impl(bc, &src, &mut dst_ref, &t, false).unwrap();
         decode(bc, &src, &mut dst_simd, &t).unwrap();
         assert_eq!(dst_simd, dst_ref, "BC{bc} realistic full decode mismatch");
+    }
+}
+
+#[test]
+fn fast_backend_matches_reference_on_terminated_streams() {
+    use fast_bcpack::{encode::{Fragment, encode_lanes}, format::Mode};
+
+    let reference = Tables::parse_with(BUILTIN, false).unwrap();
+    let fast = fast_bcpack::Tables::parse(BUILTIN).unwrap();
+    let modes = [(1, Mode::Bc1), (3, Mode::Bc3), (4, Mode::Bc4),
+                 (5, Mode::Bc5), (6, Mode::Bc6h), (7, Mode::Bc7)];
+    for (bc, mode) in modes {
+        for blocks in [1, 17, 256] {
+            let per = mode.symbols_per_block();
+            let mut lanes = vec![vec![Fragment { symbols: vec![0; blocks * per], q: 0, z: 0 }];
+                                 mode.alphabet_bits().len()];
+            if bc == 7 {
+                let control = reference.ctrl7.iter().position(|&word| word != 0).unwrap() as u16;
+                for row in lanes[15][0].symbols.chunks_exact_mut(2) {
+                    row.copy_from_slice(&[control & 31, control >> 5]);
+                }
+            }
+            let source = encode_lanes(mode.alphabet_bits(), &lanes).unwrap();
+            let mut expected = vec![0; blocks * mode.block_bytes()];
+            let mut actual = vec![0; expected.len()];
+            // The existing encoder uses one extra zero per lane for the
+            // reference backend's end-of-stream convention.
+            let (_, widths, _) = bc_params(bc);
+            let legacy_lanes = widths.iter().zip(&lanes).map(|(&width, fragments)| {
+                let mut symbols = fragments[0].symbols.iter().map(|&v| v as u8).collect::<Vec<_>>();
+                symbols.push(0);
+                encode_fragment(&reference, width, 0, 0, true, &symbols).into()
+            }).collect();
+            let legacy_source = interleave_lanes(&reference, widths, per, blocks, legacy_lanes, None);
+            decode_impl(bc, &legacy_source, &mut expected, &reference, false).unwrap();
+            fast_bcpack::decode(bc, &source, &mut actual, &fast)
+                .unwrap_or_else(|error| panic!("BC{bc} blocks={blocks}: {error}"));
+            assert_eq!(actual, expected, "BC{bc} blocks={blocks}");
+        }
     }
 }
 

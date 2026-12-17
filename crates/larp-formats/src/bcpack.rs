@@ -41,7 +41,7 @@ const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 /// What decides this decoder's output: its source and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
 /// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+pub const IDENTITY: [&[u8]; 3] = [include_bytes!("bcpack.rs"), BUILTIN, fast_bcpack::VERSION.as_bytes()];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -88,6 +88,8 @@ struct Bc7Ix {
 
 /// The format's constant tables.
 pub struct Tables {
+    fast: Option<Box<fast_bcpack::Tables>>,
+    old_bc7: bool,
     freq: [[u32; BUCKETS]; MODELS],
     /// Each bucket's first slot; 65536 past the model's last, and one more
     /// 65536 at the end so a bucket always has a next start.
@@ -297,6 +299,8 @@ impl Tables {
             })
             .collect();
         Ok(Tables {
+            fast: fast_enabled().then(|| fast_bcpack::Tables::parse(bytes).ok()).flatten().map(Box::new),
+            old_bc7,
             freq,
             start,
             bucket,
@@ -330,6 +334,11 @@ pub fn old_bc7_reading() -> bool {
     std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
+/// The fast backend is enabled unless DAIRI_BCPACK_FAST=0.
+pub fn fast_enabled() -> bool {
+    std::env::var_os("DAIRI_BCPACK_FAST").is_none_or(|v| v != "0")
+}
+
 const MAX_RETAINED_RECORDS: usize = 8 << 20;
 
 thread_local! {
@@ -340,6 +349,14 @@ thread_local! {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    if let Some(fast) = &tables.fast
+        && (bc != 7 || !tables.old_bc7)
+        && fast_bcpack::decode(bc, src, dst, fast).is_ok()
+    {
+        return Ok(());
+    }
+    // Keep compatibility with streams the original decoder accepts, and
+    // preserve the optional legacy BC7 dictionary mode.
     decode_impl(bc, src, dst, tables, true)
 }
 
