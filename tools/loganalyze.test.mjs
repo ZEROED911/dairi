@@ -18,3 +18,19 @@ test('same build restarts, snapshots and missing readings',async()=>{
   assert.match(diff(a,b),/fps_avg \| 24 \| 41 \| 17 \| >=40 \| met/)
   assert.match(diff(a,b),/prep_ms .*unknown/)
 })
+
+test('missing measurements stay unknown and sampled spans stay separate',async()=>{
+  const [a,b]=await analyze(['DAIRI-BUILD-ID:abc;', 'card profile: top=',
+    'SESSION SUMMARY: aim_windows=0 aim_max_us=0',
+    'DAIRI-BUILD-ID:def;', 'card profile: top=',
+    'card profile: barrier_calls_per_frame=12 top=1) 5.00ms graphics longest_run=1x"pixel 6800ca4531a415e8" first_spans_us=[120 compute 1111111111111111]',
+    'SESSION SUMMARY: aim_windows=3 aim_max_us=47000 pso_post_waits=2 frames=10 queue_executes=200'])
+  assert.equal(a.metrics.barrier_calls_per_frame,undefined)
+  assert.equal(a.metrics.aim_worst_ms,undefined)
+  assert.equal(b.metrics.barrier_calls_per_frame,12)
+  assert.equal(b.metrics.aim_worst_ms,47)
+  assert.equal(b.metrics.executes_per_frame,20)
+  assert.equal(b.spans['compute-1111111111111111'].sum,120)
+  assert.deepEqual(Object.keys(b.lists),['- pixel-6800ca4531a415e8'])
+  assert.match(report(b),/pso_post_waits=2/)
+})

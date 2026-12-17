@@ -26,7 +26,8 @@ function finish(s) {
   if (v.secs>0) v.severe_per_min=v.severe_hitches*60/v.secs
   if (v.cpu_detiles+v.gpu_detiles>0) v.cpu_detile_pct=100*v.cpu_detiles/(v.cpu_detiles+v.gpu_detiles)
   if (v.frames>0 && v.queue_executes!=null) v.executes_per_frame=v.queue_executes/v.frames
-  if (s.cards) v.barrier_calls_per_frame=s.barriers/s.cards
+  if (s.barrierSamples) v.barrier_calls_per_frame=s.barriers/s.barrierSamples
+  if (v.aim_windows>0 && v.aim_max_us>0) v.aim_worst_ms=Math.max(v.aim_worst_ms??0,v.aim_max_us/1000)
   if (s.prepCount) v.heap_total_ms=((s.parts.heap?.sum??0)+(s.parts.heap_early?.sum??0))/s.prepCount
   for (const [k,n] of Object.entries(v)) if(!Number.isFinite(n)) delete v[k]
   return s
@@ -39,7 +40,7 @@ export async function analyze(lines) {
     const build=/DAIRI-BUILD-ID:([\w.-]+);/.exec(line)
     if (build) {
       s={line:i,id:build[1], metrics:{}, status:'incomplete', causes:Object.create(null), parts:Object.create(null),
-        spans:Object.create(null), lists:Object.create(null), cards:0, barriers:0, prepCount:0, memory:[], aim:[], psoStalls:0, waits:0, maxPso:0, peak:[]}
+        spans:Object.create(null), lists:Object.create(null), cards:0, barrierSamples:0, barriers:0, prepCount:0, memory:[], aim:[], psoStalls:0, waits:0, maxPso:0, peak:[]}
       runs.push(s)
     }
     if (!s) continue
@@ -73,7 +74,8 @@ export async function analyze(lines) {
       for(const [,k,t,c] of line.matchAll(/(\w+)=([\d.]+)\/([\d.]+)/g)) add(s.parts,k,+t,+c)
     } else if (line.includes('card profile:')) {
       s.cards++
-      s.barriers+=fields(line.split(' top=')[0]).barrier_calls_per_frame??0
+      const calls=fields(line.split(' top=')[0]).barrier_calls_per_frame
+      if (calls!=null) { s.barrierSamples++; s.barriers+=calls }
       const items=line.split(' top=')[1]?.split(' | ')??[]
       for(const [j,item] of items.entries()) {
         const t=/\)\s+([\d.]+)ms/.exec(item)
@@ -99,7 +101,7 @@ export async function analyze(lines) {
 export function report(s) {
   const m=s.memory, curve=m.filter((_,i)=>i%Math.ceil(m.length/6)===0||i===m.length-1)
   const top=t=>Object.entries(t).sort((a,b)=>b[1].sum-a[1].sum).slice(0,10)
-  const selected=Object.entries(s.metrics).filter(([k])=>k in goals||/^(secs|frames|severe_hitches|image_boost_ups|psos_live|pso_waits|frame_variance_us2|logger_\w+)$/.test(k))
+  const selected=Object.entries(s.metrics).filter(([k])=>k in goals||/^(secs|frames|severe_hitches|image_boost_ups|psos_live|pso_waits|frame_variance_us2|first_post_startup_ms|over_100ms|over_250ms|commit_sweeps|compute_submissions|barrier_calls_saved|(?:logger|log|pso_post|heap_direct|pad|aim|map_pan|thin|scheduler|timer|frame_generation)_\w+)$/.test(k))
   return [
     'Lines '+s.line+'-'+s.end+' '+s.id+' '+s.status+' limit='+(s.limit??'?'),
     selected.map(([k,v])=>k+'='+round(v)).join(' '),
