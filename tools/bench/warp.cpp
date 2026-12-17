@@ -257,14 +257,216 @@ int raster_pair(ID3D12Device* device, ID3D12InfoQueue* info, const char* const* 
     return mismatches || !nonzero || errors?1:0;
 }
 
+Buffer committed_buffer(ID3D12Device* dev, size_t size, D3D12_HEAP_TYPE heap,
+                        D3D12_RESOURCE_STATES state, bool uav = false) {
+    D3D12_HEAP_PROPERTIES props{};
+    props.Type=heap;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width=size;
+    desc.Height=desc.SampleDesc.Count=1;
+    desc.DepthOrArraySize=desc.MipLevels=1;
+    desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (uav) desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    Buffer resultBuffer;
+    CHECK(dev->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&desc,state,nullptr,IID_PPV_ARGS(&resultBuffer)));
+    return resultBuffer;
+}
+
+void replay_dxr(ID3D12Device* dev, bool required) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
+    CHECK(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options)));
+    if (options.RaytracingTier == D3D12_RAYTRACING_TIER_NOT_SUPPORTED) {
+        if (required) throw std::runtime_error("WARP DXR unavailable");
+        puts("DXR replay skipped: WARP ray tracing unavailable");
+        return;
+    }
+    ComPtr<ID3D12Device5> dxr;
+    CHECK(dev->QueryInterface(IID_PPV_ARGS(&dxr)));
+    Lane lane;
+    lane.init(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    ComPtr<ID3D12GraphicsCommandList4> cmd;
+    CHECK(lane.cmd.As(&cmd));
+    ComPtr<ID3D12Fence> fence;
+    CHECK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    auto submit = [&](UINT64 value) {
+        lane.submit(fence.Get(), value);
+        CHECK(fence->SetEventOnCompletion(value, nullptr));
+        CHECK(dev->GetDeviceRemovedReason());
+        CHECK(lane.alloc->Reset());
+        CHECK(lane.cmd->Reset(lane.alloc.Get(), nullptr));
+    };
+    constexpr unsigned vertexCount = 3 * 128;
+    std::vector<float> positions(vertexCount * 3 * 2);
+    for (unsigned pose = 0; pose < 2; ++pose) {
+        for (unsigned t = 0; t < vertexCount / 3; ++t) {
+            const float x = float(t % 16) * 2.f;
+            const float y = float(t / 16) * 2.f;
+            const float z = float(pose);
+            const float triangle[] = {x, y, z, x + 1.f, y, z, x, y + 1.f, z};
+            memcpy(positions.data() + pose * vertexCount * 3 + t * 9, triangle, sizeof(triangle));
+        }
+    }
+    auto vertices = committed_buffer(dev, positions.size() * sizeof(float), D3D12_HEAP_TYPE_UPLOAD,
+                           D3D12_RESOURCE_STATE_GENERIC_READ);
+    D3D12_RANGE none{};
+    void* data = nullptr;
+    CHECK(vertices->Map(0, &none, &data));
+    memcpy(data, positions.data(), positions.size() * sizeof(float));
+    vertices->Unmap(0, nullptr);
+
+    D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
+    geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+    geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+    geometry.Triangles.VertexCount = vertexCount;
+    geometry.Triangles.VertexBuffer = {vertices->GetGPUVirtualAddress(), 3 * sizeof(float)};
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+    build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    build.Inputs.NumDescs = 1;
+    build.Inputs.pGeometryDescs = &geometry;
+    const auto flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+                       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+    build.Inputs.Flags = flags;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
+    dxr->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &sizes);
+    printf("DXR tier=%u prebuild=%llu scratch=%llu update_scratch=%llu\n",
+           unsigned(options.RaytracingTier), sizes.ResultDataMaxSizeInBytes,
+           sizes.ScratchDataSizeInBytes, sizes.UpdateScratchDataSizeInBytes);
+    if (!sizes.ResultDataMaxSizeInBytes)
+        throw std::runtime_error("invalid DXR prebuild sizes");
+    auto asBuffer = [&](UINT64 bytes) {
+        return committed_buffer(dev, bytes, D3D12_HEAP_TYPE_DEFAULT,
+                      D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true);
+    };
+    auto original = asBuffer(sizes.ResultDataMaxSizeInBytes);
+    auto bounded = asBuffer(sizes.ResultDataMaxSizeInBytes);
+    auto scratch = committed_buffer(dev, sizes.ScratchDataSizeInBytes > sizes.UpdateScratchDataSizeInBytes
+                              ? sizes.ScratchDataSizeInBytes : sizes.UpdateScratchDataSizeInBytes,
+                          D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
+    auto post = committed_buffer(dev, 4 * sizeof(UINT64), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
+    auto readback = committed_buffer(dev, 4 * sizeof(UINT64), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC query{
+        post->GetGPUVirtualAddress(), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE
+    };
+    auto uav = [&](ID3D12Resource* resource) {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barrier.UAV.pResource = resource;
+        cmd->ResourceBarrier(1, &barrier);
+    };
+    auto readSizes = [&](UINT64 value, UINT64 (&reportedSizes)[4]) {
+        auto toRead = transition(post.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->ResourceBarrier(1, &toRead);
+        cmd->CopyResource(readback.Get(), post.Get());
+        auto toWrite = transition(post.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        cmd->ResourceBarrier(1, &toWrite);
+        submit(value);
+        CHECK(readback->Map(0, nullptr, &data));
+        memcpy(reportedSizes, data, sizeof(reportedSizes));
+        readback->Unmap(0, &none);
+    };
+    D3D12_RESOURCE_BARRIER prepare[] = {
+        transition(scratch.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        transition(post.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+    };
+    cmd->ResourceBarrier(_countof(prepare), prepare);
+    build.DestAccelerationStructureData = original->GetGPUVirtualAddress();
+    build.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+    cmd->BuildRaytracingAccelerationStructure(&build, 1, &query);
+    uav(original.Get());
+    uav(scratch.Get());
+    UINT64 reported[4]{};
+    readSizes(1, reported);
+    const UINT64 initialSize = reported[0];
+    if (!initialSize || initialSize > sizes.ResultDataMaxSizeInBytes)
+        throw std::runtime_error("invalid initial DXR compacted size");
+
+    build.Inputs.Flags = flags | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    build.SourceAccelerationStructureData = build.DestAccelerationStructureData;
+    geometry.Triangles.VertexBuffer.StartAddress += vertexCount * 3 * sizeof(float);
+    query.DestBuffer += sizeof(UINT64);
+    cmd->BuildRaytracingAccelerationStructure(&build, 1, &query);
+    uav(original.Get());
+    uav(scratch.Get());
+    const auto originalAddress = original->GetGPUVirtualAddress();
+    const auto boundedAddress = bounded->GetGPUVirtualAddress();
+    // The CPU has the initial size only. The refit, its query and compaction
+    // all execute on the GPU before the CPU reads the refit's size.
+    const auto compact = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT;
+    cmd->CopyRaytracingAccelerationStructure(boundedAddress, originalAddress, compact);
+    uav(bounded.Get());
+    query.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE;
+    query.DestBuffer += sizeof(UINT64);
+    cmd->EmitRaytracingAccelerationStructurePostbuildInfo(&query, 1, &boundedAddress);
+    readSizes(2, reported);
+    const UINT64 refitSize = reported[1];
+    if (!refitSize || refitSize > sizes.ResultDataMaxSizeInBytes || reported[2] != refitSize)
+        throw std::runtime_error("DXR compaction did not match the refit size");
+
+    auto cloned = asBuffer(sizes.ResultDataMaxSizeInBytes);
+    const auto clonedAddress = cloned->GetGPUVirtualAddress();
+    build.DestAccelerationStructureData = build.SourceAccelerationStructureData = boundedAddress;
+    geometry.Triangles.VertexBuffer.StartAddress = vertices->GetGPUVirtualAddress();
+    cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+    uav(bounded.Get());
+    uav(scratch.Get());
+    cmd->CopyRaytracingAccelerationStructure(clonedAddress, boundedAddress,
+                                            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+    uav(cloned.Get());
+    query.DestBuffer += sizeof(UINT64);
+    cmd->EmitRaytracingAccelerationStructurePostbuildInfo(&query, 1, &clonedAddress);
+
+    // A static structure can use the exact compacted footprint.
+    build.SourceAccelerationStructureData = 0;
+    build.DestAccelerationStructureData = originalAddress;
+    build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+    query.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
+    query.DestBuffer = post->GetGPUVirtualAddress();
+    cmd->BuildRaytracingAccelerationStructure(&build, 1, &query);
+    uav(original.Get());
+    readSizes(3, reported);
+    const UINT64 staticSize = reported[0];
+    const UINT64 cloneSize = reported[3];
+    if (cloneSize != refitSize || !staticSize || staticSize > sizes.ResultDataMaxSizeInBytes)
+        throw std::runtime_error("invalid refitted clone or static compacted size");
+    auto exact = asBuffer(staticSize);
+    const auto exactAddress = exact->GetGPUVirtualAddress();
+    cmd->CopyRaytracingAccelerationStructure(exactAddress, originalAddress, compact);
+    uav(exact.Get());
+    query.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE;
+    cmd->EmitRaytracingAccelerationStructurePostbuildInfo(&query, 1, &exactAddress);
+    readSizes(4, reported);
+    if (reported[0] != staticSize)
+        throw std::runtime_error("static DXR compaction did not match its query");
+    printf("DXR build=%llu refit=%llu reserve=%llu cloned=%llu static=%llu\n",
+           initialSize, refitSize, sizes.ResultDataMaxSizeInBytes, cloneSize, reported[0]);
+}
+
+UINT64 validation_warnings(ID3D12InfoQueue* info) {
+    UINT64 warnings = 0;
+    if (info) for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
+        SIZE_T bytes = 0;
+        CHECK(info->GetMessage(i, nullptr, &bytes));
+        std::vector<char> storage(bytes);
+        auto message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+        CHECK(info->GetMessage(i, message, &bytes));
+        if (message->Severity <= D3D12_MESSAGE_SEVERITY_WARNING && warnings++ < 5)
+            fprintf(stderr, "%s\n", message->pDescription);
+    }
+    return warnings;
+}
+
 int main(int argc, char** argv) try {
     bool validate = !(argc > 1 && std::string(argv[1]) == "--no-debug");
     if (!validate) { argc--; argv++; }
     bool negative = argc==2 && std::string(argv[1])=="--negative";
+    const bool dxrOnly = argc==2 && std::string(argv[1])=="--dxr";
     const bool probeWindow = argc==2 && std::string(argv[1])=="--present";
     const bool invalidHandoff = argc==2 && std::string(argv[1])=="--invalid-handoff";
     if (invalidHandoff && !validate) throw std::runtime_error("handoff control requires validation");
-    if (!negative && !probeWindow && !invalidHandoff && argc != 1 && argc != 5) throw std::runtime_error("expected reference.dxil candidate.dxil input.bin expected.bin");
+    if (!dxrOnly && !negative && !probeWindow && !invalidHandoff && argc != 1 && argc != 5) throw std::runtime_error("expected reference.dxil candidate.dxil input.bin expected.bin");
     ComPtr<ID3D12Debug1> debug;
     if (validate) {
         CHECK(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
@@ -314,20 +516,16 @@ int main(int argc, char** argv) try {
         }
     }
     if (expected.size()>65535ull*64*4) throw std::runtime_error("single dispatch exceeded");
-    auto buffer = [&](size_t size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state, bool uav=false) {
-        D3D12_HEAP_PROPERTIES props{};
-        props.Type=heap;
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width=size;
-        desc.Height=desc.SampleDesc.Count=1;
-        desc.DepthOrArraySize=desc.MipLevels=1;
-        desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (uav) desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        Buffer resultBuffer;
-        CHECK(dev->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&desc,state,nullptr,IID_PPV_ARGS(&resultBuffer)));
-        return resultBuffer;
+    auto buffer = [&](size_t size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state, bool uav = false) {
+        return committed_buffer(dev.Get(), size, heap, state, uav);
     };
+    if (!negative && !probeWindow && !invalidHandoff && argc != 5) replay_dxr(dev.Get(), dxrOnly);
+    if (dxrOnly) {
+        const auto warnings = validation_warnings(info.Get());
+        printf("DXR validation=%d warnings_or_errors=%llu\n", validate, warnings);
+        return warnings ? 1 : 0;
+    }
+
     auto upload=buffer(input.size(),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
     auto data=buffer(input.size(),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON);
     auto back=buffer(expected.size()*2,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
@@ -774,17 +972,7 @@ int main(int argc, char** argv) try {
     DestroyWindow(window);
     printf("waitable flip chain first frame ready; interval 1 present accepted\n");
     }
-    UINT64 errors=0;
-    if(info) for(UINT64 i=0;i<info->GetNumStoredMessages();i++) {
-        SIZE_T size=0;
-        CHECK(info->GetMessage(i,nullptr,&size));
-        std::vector<char> storage(size);
-        auto msg=reinterpret_cast<D3D12_MESSAGE*>(storage.data());
-        CHECK(info->GetMessage(i,msg,&size));
-        if(msg->Severity<=D3D12_MESSAGE_SEVERITY_WARNING){
-            if(errors++<5) fprintf(stderr,"%s\n",msg->pDescription);
-        }
-    }
+    const auto errors = validation_warnings(info.Get());
     CHECK(back->Map(0,nullptr,&mapped));
     size_t bad=0;
     for(size_t i=0;i<2*expected.size();i++) {
