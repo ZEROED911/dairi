@@ -51,6 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
+use std::collections::BinaryHeap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -331,7 +333,7 @@ const SCRATCH_CAP: usize = 4 << 20;
 /// Maximum cached-RAM scratch buffered per shard between submissions before
 /// falling back to the unlocked direct staging path for that piece.
 const SHARD_SCRATCH_CAP: usize = 1 << 20;
-/// Maximum length of a single coalesced upload span (caps both `block_buf` and
+/// Maximum length of a single coalesced upload span (caps both fallback assembly and
 /// per-block upload staging allocation even under sparse 1-byte writes).
 const MAX_SPAN_BYTES: u64 = 256 << 10;
 /// Maximum total gap bytes bridged across one flush batch.
@@ -425,6 +427,7 @@ struct CoalescedBlock {
     end: u64,
     first: usize,
     count: usize,
+    snapshot_bytes: u64,
     has_overlap: bool,
 }
 
@@ -506,12 +509,17 @@ fn coalesce_spans_into<W: SmallEntry>(
         } else {
             false
         };
-        if !merged {
-            out.push(CoalescedBlock { start: w_at, end: w_end, first: idx, count: 1, has_overlap: false });
+        if merged {
+            out.last_mut().unwrap().snapshot_bytes += u64::from(w.len());
+        } else {
+            out.push(CoalescedBlock {
+                start: w_at, end: w_end, first: idx, count: 1,
+                snapshot_bytes: u64::from(w.len()), has_overlap: false,
+            });
         }
     }
     // Split any oversized overlap chain into strictly disjoint `<= max_span`
-    // windows so `block_buf` and upload staging stay bounded while preserving
+    // windows so fallback assembly and upload staging stay bounded while preserving
     // chronological last-writer-wins semantics across the shared `group`.
     let cap = max_span.max(1);
     if out.iter().any(|b| b.end - b.start > cap) {
@@ -528,6 +536,7 @@ fn coalesce_spans_into<W: SmallEntry>(
                         end: next,
                         first: b.first,
                         count: b.count,
+                        snapshot_bytes: b.snapshot_bytes,
                         has_overlap: b.has_overlap,
                     });
                     cur = next;
@@ -597,6 +606,7 @@ fn assemble_block_with<'a, W: SmallEntry>(
     }
 }
 
+#[cfg(test)]
 fn assemble_block(
     span_start: u64,
     span_end: u64,
@@ -613,6 +623,120 @@ fn assemble_block(
         |w| &scratch[w.scratch_off as usize..w.scratch_off as usize + w.len as usize],
         read_gap,
     );
+}
+
+/// Bounded metadata used to resolve overlapping snapshots before a mapped write.
+/// Very dense overlap chains retain the bounded byte-buffer assembly path.
+const OVERLAP_WRITE_LIMIT: usize = 2048;
+// Short writes cost less to merge in cached memory. A write-combined copy
+// benchmark favors resolving winners directly for larger snapshots.
+const DIRECT_OVERLAP_MIN_AVG_BYTES: u64 = 1024;
+
+struct OverlapScratch {
+    active: BinaryHeap<(u64, usize)>,
+    bytes: Vec<u8>,
+}
+
+impl OverlapScratch {
+    const fn new() -> Self {
+        Self { active: BinaryHeap::new(), bytes: Vec::new() }
+    }
+}
+
+/// Visit each final run in address order. The highest capture sequence wins
+/// among snapshots covering the current address. Expired snapshots below the
+/// winner can stay queued until they reach the top.
+fn winning_runs<W: SmallEntry>(
+    span: Range<u64>,
+    group: &[W],
+    active: &mut BinaryHeap<(u64, usize)>,
+    mut emit: impl FnMut(Range<u64>, Option<&W>),
+) {
+    debug_assert!(active.is_empty());
+    debug_assert!(group.is_sorted_by_key(SmallEntry::at));
+    let end = |w: &W| w.at() + u64::from(w.len());
+    let mut cursor = span.start;
+    let mut run_start = cursor;
+    let mut run_winner: Option<usize> = None;
+    let mut next = 0;
+    while cursor < span.end {
+        while let Some(w) = group.get(next).filter(|w| w.at() <= cursor) {
+            if end(w) > cursor {
+                active.push((w.order_key(), next));
+            }
+            next += 1;
+        }
+        while active.peek().is_some_and(|&(_, index)| end(&group[index]) <= cursor) {
+            active.pop();
+        }
+        let winner = active.peek().map(|&(_, index)| index);
+        if winner != run_winner {
+            if run_start < cursor {
+                emit(run_start..cursor, run_winner.map(|index| &group[index]));
+            }
+            run_start = cursor;
+            run_winner = winner;
+        }
+        let next_write = group.get(next).map_or(span.end, SmallEntry::at);
+        let winner_end = winner.map_or(span.end, |index| end(&group[index]));
+        cursor = span.end.min(next_write).min(winner_end);
+    }
+    if run_start < span.end {
+        emit(run_start..span.end, run_winner.map(|index| &group[index]));
+    }
+    active.clear();
+}
+
+/// The caller owns the mapped destination for the whole block. Snapshot runs
+/// and CPU-owned gaps fill it left to right, without a second pass over the bytes.
+unsafe fn write_overlapping_block<'a, W: SmallEntry>(
+    block: &CoalescedBlock,
+    group: &mut [W],
+    scratch: &mut OverlapScratch,
+    bytes_of: impl Fn(&W) -> &'a [u8],
+    heap_start: usize,
+    mapped: *mut u8,
+) {
+    let len = (block.end - block.start) as usize;
+    if let [first, .., last] = group
+        && first.at() == last.at()
+        && last.at() == block.start
+        && u64::from(last.len()) == block.end - block.start
+    {
+        // Equal starts are already sorted by capture order. The newest whole
+        // snapshot makes every prior write in the block irrelevant.
+        let src = &bytes_of(last)[..len];
+        // SAFETY: the snapshot and the exclusively held mapping are disjoint.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), mapped, len) };
+        return;
+    }
+    // The winner sweep saves traffic on larger snapshots and sustains that
+    // advantage for smaller writes when there are many overlapping captures.
+    let min_avg = if group.len() < 64 { SMALL_MAX as u64 } else { DIRECT_OVERLAP_MIN_AVG_BYTES };
+    if group.len() > OVERLAP_WRITE_LIMIT || block.snapshot_bytes < min_avg * group.len() as u64 {
+        if scratch.bytes.capacity() < len {
+            scratch.bytes.reserve_exact(len - scratch.bytes.len());
+        }
+        assemble_block_with(block.start, block.end, group, &mut scratch.bytes, bytes_of, |at, bytes| {
+            take(heap_start + at as usize, bytes.as_mut_ptr(), bytes.len());
+        });
+        // SAFETY: the assembled block is exactly the length of the live upload range.
+        unsafe { std::ptr::copy_nonoverlapping(scratch.bytes.as_ptr(), mapped, scratch.bytes.len()) };
+        return;
+    }
+    winning_runs(block.start..block.end, group, &mut scratch.active, |range, winner| {
+        let len = (range.end - range.start) as usize;
+        // SAFETY: winning_runs yields disjoint subranges within the live upload range.
+        let dst = unsafe { mapped.add((range.start - block.start) as usize) };
+        if let Some(w) = winner {
+            let at = (range.start - w.at()) as usize;
+            let src = &bytes_of(w)[at..at + len];
+            // SAFETY: the snapshot and mapped destination are disjoint.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, len) };
+        } else {
+            take(heap_start + range.start as usize, dst, len);
+        }
+    });
 }
 
 /// Compacts `scratch` in-place to retain only the bytes referenced by `pending`,
@@ -692,7 +816,7 @@ struct Feed {
     pending_max_end: u64,
     coalesced_blocks: Vec<CoalescedBlock>,
     scratch: Vec<u8>,
-    block_buf: Vec<u8>,
+    overlap: OverlapScratch,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -719,7 +843,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     pending_max_end: 0,
     coalesced_blocks: Vec::new(),
     scratch: Vec::new(),
-    block_buf: Vec::new(),
+    overlap: OverlapScratch::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -959,13 +1083,12 @@ impl Feed {
                     cursor = w.at + u64::from(w.len);
                 }
             } else {
-                assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
-                    take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
-                });
-                // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                // written sequentially in one burst.
+                // SAFETY: the staging piece exclusively owns the whole block.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
+                    write_overlapping_block(block, group, &mut self.overlap, |w| {
+                        let at = w.scratch_off as usize;
+                        &self.scratch[at..at + w.len as usize]
+                    }, heap_start, data);
                 }
             }
             self.push_queued(piece, block.start, block_len as u64);
@@ -985,10 +1108,7 @@ impl Feed {
         if self.scratch.capacity() > SCRATCH_CAP {
             self.scratch.shrink_to(SCRATCH_CAP / 2);
         }
-        if self.block_buf.capacity() > MAX_SPAN_BYTES as usize {
-            self.block_buf.clear();
-            self.block_buf.shrink_to(65536);
-        }
+
         Ok(())
     }
 
@@ -1207,7 +1327,7 @@ struct SubmitCoalescer {
     overlap_writes: Vec<ShardedSmallWrite>,
     scratch_pool: Vec<Vec<u8>>,
     blocks: Vec<CoalescedBlock>,
-    block_buf: Vec<u8>,
+    overlap: OverlapScratch,
     skip_ranges: Vec<(usize, usize)>,
     conflict_spans: Vec<(u64, u64)>,
     conflict_seqs: Vec<u64>,
@@ -1221,7 +1341,7 @@ static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
     overlap_writes: Vec::new(),
     scratch_pool: Vec::new(),
     blocks: Vec::new(),
-    block_buf: Vec::new(),
+    overlap: OverlapScratch::new(),
     skip_ranges: Vec::new(),
     conflict_spans: Vec::new(),
     conflict_seqs: Vec::new(),
@@ -1422,7 +1542,7 @@ fn flush_sharded_batch(
     staging: &mut Staging,
     mapped: Option<(usize, usize)>,
     blocks: &mut Vec<CoalescedBlock>,
-    block_buf: &mut Vec<u8>,
+    overlap: &mut OverlapScratch,
     queued: &mut Vec<Queued>,
     made: &mut Option<Made>,
 ) {
@@ -1484,24 +1604,13 @@ fn flush_sharded_batch(
                 cursor = w.at + u64::from(w.len);
             }
         } else {
-            assemble_block_with(
-                block.start,
-                block.end,
-                group,
-                block_buf,
-                |w| {
-                    let src = &scratches[usize::from(w.shard)];
-                    let off = w.scratch_off as usize;
-                    &src[off..off + usize::from(w.len)]
-                },
-                |gap_at, dst| {
-                    take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
-                },
-            );
-            // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-            // written sequentially in one burst.
+            // SAFETY: the staging piece or checked direct range owns this block.
             unsafe {
-                std::ptr::copy_nonoverlapping(block_buf.as_ptr(), data, block_len);
+                write_overlapping_block(block, group, overlap, |w| {
+                    let src = &scratches[usize::from(w.shard)];
+                    let at = w.scratch_off as usize;
+                    &src[at..at + usize::from(w.len)]
+                }, heap_start, data);
             }
         }
         let Some(Piece { buffer, offset, arena, .. }) = piece else { continue };
@@ -3471,7 +3580,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             overlap_writes,
             scratch_pool,
             blocks,
-            block_buf,
+            overlap,
             skip_ranges,
             conflict_spans,
             conflict_seqs,
@@ -3502,7 +3611,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 staging,
                 mapped,
                 blocks,
-                block_buf,
+                overlap,
                 &mut queued,
                 &mut made,
             );
@@ -3529,7 +3638,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                         staging,
                         None,
                         blocks,
-                        block_buf,
+                        overlap,
                         &mut queued,
                         &mut made,
                     );
@@ -3547,7 +3656,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                     staging,
                     None,
                     blocks,
-                    block_buf,
+                    overlap,
                     &mut queued,
                     &mut made,
                 );
@@ -3565,10 +3674,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 buf.shrink_to(SHARD_SCRATCH_CAP / 2);
             }
         }
-        if block_buf.capacity() > MAX_SPAN_BYTES as usize {
-            block_buf.clear();
-            block_buf.shrink_to(65536);
-        }
+
         conflict_seqs.clear();
     }
     drop(sc);
@@ -3665,7 +3771,7 @@ mod coalesce_tests {
         flush_sharded_batch(
             &mut writes, &scratch, 0, &[(7, 9)], 16, 1, &mut staging,
             Some((mapped.as_mut_ptr() as usize, mapped.len())),
-            &mut Vec::new(), &mut Vec::new(), &mut queued, &mut None,
+            &mut Vec::new(), &mut OverlapScratch::new(), &mut queued, &mut None,
         );
         assert!(queued.is_empty());
         assert_eq!(mapped, [0xa5, 34, 34, 34, 34, 17, 17, 0xa5, 0xa5, 34, 34, 34, 34, 0xa5]);
@@ -3708,6 +3814,70 @@ mod coalesce_tests {
             vec![192, 224]
         );
         assert_eq!((blocks[2].start, blocks[2].end, blocks[2].has_overlap), (2000, 2016, false));
+    }
+
+    #[test]
+    fn upload_writes_each_final_byte_once_across_split_overlap_blocks() {
+        let title: Vec<u8> = (0..40).collect();
+        let scratch: Vec<u8> = (100..142).collect();
+        let mut writes = [
+            SmallWrite { at: 4, scratch_off: 0, len: 16 },
+            SmallWrite { at: 8, scratch_off: 16, len: 4 },
+            SmallWrite { at: 31, scratch_off: 20, len: 10 },
+            SmallWrite { at: 26, scratch_off: 30, len: 12 },
+        ];
+        let mut want = title.clone();
+        for w in writes {
+            let src = w.scratch_off as usize;
+            let dst = w.at as usize;
+            let len = w.len as usize;
+            let end = (dst + len).min(want.len());
+            want[dst..end].copy_from_slice(&scratch[src..src + end - dst]);
+        }
+        let mut actual = [0u8; 40];
+        let mut active = BinaryHeap::new();
+        writes.sort_unstable_by_key(|w| (w.at, w.order_key()));
+        for span in [0..10, 10..34, 34..40] {
+            let mut cursor = span.start;
+            let end = span.end;
+            winning_runs(span, &writes, &mut active, |run, winner| {
+                assert_eq!(run.start, cursor);
+                cursor = run.end;
+                let len = (run.end - run.start) as usize;
+                let src = match winner {
+                    Some(w) => {
+                        let at = w.scratch_off as usize + (run.start - w.at) as usize;
+                        &scratch[at..at + len]
+                    }
+                    None => &title[run.start as usize..run.end as usize],
+                };
+                actual[run.start as usize..run.end as usize].copy_from_slice(src);
+            });
+            assert_eq!(cursor, end);
+        }
+        assert_eq!(actual.as_slice(), want);
+
+        let mut same_range = [
+            SmallWrite { at: 4, scratch_off: 0, len: 4 },
+            SmallWrite { at: 4, scratch_off: 16, len: 4 },
+        ];
+        let block = CoalescedBlock {
+            start: 4, end: 8, first: 0, count: 2, snapshot_bytes: 8, has_overlap: true,
+        };
+        let mut output = [0; 4];
+        // SAFETY: the output is a live four-byte mapping stand-in and both
+        // snapshots fully cover it. There are no gaps to read from the heap.
+        unsafe {
+            write_overlapping_block(
+                &block, &mut same_range, &mut OverlapScratch::new(),
+                |w| {
+                    let at = w.scratch_off as usize;
+                    &scratch[at..at + w.len as usize]
+                },
+                0, output.as_mut_ptr(),
+            );
+        }
+        assert_eq!(output, scratch[16..20]);
     }
 
     #[test]

@@ -269,6 +269,7 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    gpu_upload_supported: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -2630,10 +2631,22 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let nvidia = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+        let mut upload_options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        let upload_query = device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut upload_options).cast(),
+            size_of_val(&upload_options) as u32,
+        );
+        let gpu_upload_supported = upload_query.is_ok() && upload_options.GPUUploadHeapSupported.as_bool();
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        tracing::info!(
+            vendor = adapter_desc.as_ref().map_or(0, |d| d.VendorId),
+            adapter = adapter_desc.as_ref().map_or(0, |d| d.DeviceId),
+            queried = upload_query.is_ok(),
+            supported = gpu_upload_supported,
+            "host GPU upload capability"
+        );
+        let nvidia = adapter_desc.is_some_and(|d| d.VendorId == 0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
@@ -2668,6 +2681,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            gpu_upload_supported,
         })
     }
 }
@@ -16836,19 +16850,7 @@ impl Host {
     }
 
     pub(crate) fn card_mapped_supported(&self) -> bool {
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        *SUPPORTED.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
-        })
+        self.gpu_upload_supported
     }
 
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
@@ -16876,23 +16878,28 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let read = D3D12_RANGE::default();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
+                    b.Map(0, Some(&raw const read), Some(&mut data))
                 })
         };
         match made {
-            Ok(()) => Some((
+            Ok(()) if !data.is_null() => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
             )),
+            Ok(()) => {
+                tracing::warn!(size, "host buffers: GPU upload mapping returned a null address");
+                None
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
                 None
