@@ -256,6 +256,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if changed {
         tracing::info!(locked, "mouse aiming: LookInputBlock camera-look lock state changed");
     }
+    if !block_locked {
+        crate::modules::gameinput::padline::live_camera();
+    }
     if block_locked {
         if locked {
             discard_raw();
@@ -1385,6 +1388,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                         std::mem::transmute(base + MAP_ADD_TARGET_DELTA);
                     let _ = add(cam, &d.0);
                     after_pan_or_zoom(base, handler, cam);
+                    larp_gpu::inputtrace::map_pan();
                 }
             }
             if wheel != 0 && MAP_ZOOM_HOOKED.load(Ordering::Relaxed) {

@@ -20,8 +20,11 @@
 //! `DAIRI_PAD_LATE=0` turns the timed poll off.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use larp_gpu::inputtrace;
 
 use super::{PadState, now};
 
@@ -78,9 +81,9 @@ impl Rhythm {
         if self.n < 4 {
             return None;
         }
-        let mut v = self.intervals[..self.n].to_vec();
-        v.sort_unstable();
-        Some(u64::from(v[v.len() / 2]))
+        let mut v = self.intervals;
+        v[..self.n].sort_unstable();
+        Some(u64::from(v[self.n / 2]))
     }
 
     /// When the title's next read is due after `now`, if it reads at a rhythm
@@ -131,7 +134,6 @@ struct Line {
     uses: Vec<u32>,
     timed_polls: u64,
     rhythm: Rhythm,
-    polled_at: u64,
 }
 
 static LINE: Mutex<Line> = Mutex::new(Line {
@@ -145,7 +147,6 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     uses: Vec::new(),
     timed_polls: 0,
     rhythm: Rhythm { last: 0, intervals: [0; RHYTHM], n: 0, at: 0 },
-    polled_at: 0,
 });
 
 /// The title's next read, as learnt (µs since start).
@@ -181,7 +182,6 @@ pub(super) fn polled(pad: &PadState) {
     let mut l = line();
     l.polls += 1;
     l.timed_polls += u64::from(timed);
-    l.polled_at = at;
     let (x, y) = (pad.right_x, pad.right_y);
     let reach = (x * x + y * y).sqrt();
     l.bins[bin(reach)] += 1;
@@ -200,13 +200,42 @@ pub(super) fn polled(pad: &PadState) {
     l.last = Some((at, x, y));
 }
 
+// No new reads of title structures on the hub's locked path. A moving
+// stick's timestamp follows the actual current reading to the next live
+// camera, never a newer poll the title has not seen.
+static STICK_POLL: AtomicU64 = AtomicU64::new(0);
+static AIM_HELD: AtomicBool = AtomicBool::new(false);
+static VEHICLE_HELD: AtomicBool = AtomicBool::new(false);
+static FAST_UNTIL: AtomicU64 = AtomicU64::new(0);
+static FAST: LazyLock<bool> = LazyLock::new(|| {
+    larp_gpu::env_var("DAIRI_PAD_FAST").is_ok_and(|v| {
+        matches!(larp_gpu::env_value_unquoted(&v).to_ascii_lowercase().as_str(), "1" | "on" | "true")
+    })
+});
+
 /// The title read the pad's current reading.
-pub(super) fn used() {
+pub(super) fn used(pad: &PadState, polled_at: u64) {
     let at = now();
+    if inputtrace::aim_enabled() {
+        // Hysteresis on the joined trigger. The camera checks the context,
+        // since brakes, map zoom and aim share this input.
+        if pad.left_trigger > 0.25 {
+            AIM_HELD.store(true, Ordering::Release);
+        } else if pad.left_trigger < 0.15 {
+            AIM_HELD.store(false, Ordering::Release);
+        }
+    }
+    if inputtrace::pad_enabled() || *FAST {
+        let moving = pad.right_x.abs().max(pad.right_y.abs()) > 0.1;
+        STICK_POLL.store(if moving { polled_at } else { 0 }, Ordering::Release);
+        if !moving {
+            FAST_UNTIL.store(0, Ordering::Relaxed);
+        }
+    }
+
     let mut l = line();
-    let since = at.saturating_sub(l.polled_at);
-    if l.polled_at != 0 {
-        push(&mut l.uses, since);
+    if polled_at != 0 {
+        push(&mut l.uses, at.saturating_sub(polled_at));
     }
     l.rhythm.read(at);
     NEXT_READ.store(l.rhythm.next_after(at).unwrap_or(0), Ordering::Relaxed);
@@ -221,6 +250,66 @@ pub(super) fn next_read() -> Option<u64> {
     (next != 0).then_some(next)
 }
 
+/// The title's native drive-by action, independent of LT (brake).
+pub(crate) fn vehicle_aim(active: bool) {
+    if inputtrace::aim_enabled() {
+        VEHICLE_HELD.store(active, Ordering::Release);
+    }
+}
+
+fn entering_aim(held: bool, vehicle: bool, playing: bool, on_foot: impl FnOnce() -> bool) -> bool {
+    playing && (vehicle || (held && on_foot()))
+}
+
+/// At an unlocked camera update, before consuming any mouse counts. There
+/// is no second stick injection here. The title still applies its own
+/// deadzone, acceleration, inversion and response curve exactly once.
+pub(crate) fn live_camera() {
+    static WAS_HELD: AtomicBool = AtomicBool::new(false);
+    let held = AIM_HELD.load(Ordering::Acquire);
+    let vehicle = VEHICLE_HELD.load(Ordering::Acquire);
+    let down = held || vehicle;
+    let rising = !WAS_HELD.swap(down, Ordering::Relaxed) && down;
+    let polled_at = STICK_POLL.swap(0, Ordering::AcqRel);
+    if !rising && polled_at == 0 {
+        return;
+    }
+    let at = now();
+    let playing = !super::f10_open()
+        && crate::mouselook::menu_or_paused().is_none()
+        && !crate::mouselook::radial_wheel_active();
+    if rising && entering_aim(held, vehicle, playing, || {
+        matches!(crate::vehicle::seat(), crate::vehicle::Seat::None | crate::vehicle::Seat::Passenger)
+    }) {
+        inputtrace::aim_start();
+    }
+    if playing && polled_at != 0 {
+        inputtrace::pad_camera(at.saturating_sub(polled_at));
+        if *FAST {
+            // A short lease prevents a paused camera keeping the input
+            // thread at high rate. Renew only while the stick is moving.
+            FAST_UNTIL.store(at.saturating_add(125_000), Ordering::Relaxed);
+        }
+    } else {
+        FAST_UNTIL.store(0, Ordering::Relaxed);
+    }
+}
+
+fn high_rate(at: u64, until: u64, in_menu: impl FnOnce() -> bool) -> bool {
+    at < until && !in_menu()
+}
+
+pub(super) fn poll_period(at: u64, normal: Duration, least: Duration) -> u64 {
+    if high_rate(at, FAST_UNTIL.load(Ordering::Relaxed), || {
+        super::f10_open() || crate::mouselook::menu_or_paused().is_some()
+    }) {
+        inputtrace::fast_poll();
+        least.as_micros() as u64
+    } else {
+        normal.as_micros() as u64
+    }
+}
+
 /// The median and 99th of `v`, sorted in place.
 fn p50_p99(v: &mut [u32]) -> (u32, u32) {
     if v.is_empty() {
@@ -233,10 +322,16 @@ fn p50_p99(v: &mut [u32]) -> (u32, u32) {
 
 /// The line, and the sums back to zero.
 pub(super) fn report() {
-    let mut l = line();
-    if l.polls == 0 {
-        return;
-    }
+    // Never sort or write the log with the lock that the title's
+    // current-reading path takes. Keep continuity across reports.
+    let mut l = {
+        let mut live = line();
+        if live.polls == 0 {
+            return;
+        }
+        let next = Line { rhythm: live.rhythm, last: live.last, ..Line::default() };
+        std::mem::replace(&mut *live, next)
+    };
     let (step, _) = p50_p99(&mut l.steps);
     let (dt, dt99) = p50_p99(&mut l.dts);
     let (rate, _) = p50_p99(&mut l.rates);
@@ -259,10 +354,6 @@ pub(super) fn report() {
         late = late_on(),
         "pad: the last 5 s (right stick reach bins <0.1 <0.3 <0.6 <0.9 rest; step and rate per poll while it moves)"
     );
-    let rhythm = l.rhythm;
-    let polled_at = l.polled_at;
-    let last = l.last;
-    *l = Line { rhythm, polled_at, last, ..Line::default() };
 }
 
 #[cfg(test)]
@@ -302,6 +393,24 @@ mod tests {
         assert_eq!(wait_us(500, 0, Some(1_500), poll, least), (7_500, false));
         // No rhythm: the regular poll.
         assert_eq!(wait_us(1_000, 0, None, poll, least), (7_000, false));
+    }
+
+    #[test]
+    fn a_brake_or_menu_press_never_arms_an_aim_window() {
+        assert!(!entering_aim(true, false, true, || false));
+        assert!(!entering_aim(true, true, false, || panic!("no seat query on menus")));
+        assert!(entering_aim(true, false, true, || true));
+        assert!(entering_aim(false, true, true, || panic!("native action")));
+    }
+
+    #[test]
+    fn faster_sampling_yields_to_menus_and_expires_without_another_camera() {
+        assert!(high_rate(124_999, 125_000, || false));
+        assert!(!high_rate(124_999, 125_000, || true));
+        assert!(!high_rate(125_000, 125_000, || panic!("expired")));
+        assert!(!high_rate(0, 0, || panic!("off")));
+        // The regular two-millisecond poll still respects the lower bound.
+        assert_eq!(wait_us(100, 0, Some(900), 2_000, 2_000), (1_900, false));
     }
 
     #[test]

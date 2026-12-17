@@ -643,6 +643,7 @@ unsafe fn subscribe_keyboard(base: usize) {
 }
 
 fn reset_slot_states() {
+    crate::modules::gameinput::padline::vehicle_aim(false);
     for s in &SLOT_BTN_STATE {
         s.store(0, Ordering::Relaxed);
     }
@@ -1457,6 +1458,9 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings) {
         in_world && vk_down(cfg.dive),                // SLOT_DIVE
         vehicle_aim_allowed && vk_down(cfg.vehicle_aim), // SLOT_VEHICLE_AIM
     ];
+
+    // This native action bypasses the joined pad's left trigger.
+    crate::modules::gameinput::padline::vehicle_aim(desired[SLOT_VEHICLE_AIM]);
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
     let set: extern "win64" fn(usize, *mut f32, u32, *const u32, f32) =

@@ -2169,10 +2169,12 @@ pub fn log_session_summary() {
 /// The session's frames so far and its summary line as it would be now.
 fn summary_now() -> (u64, String) {
     let session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let mut streaming = streaming_counters();
+    streaming.extend(crate::inputtrace::summary());
     let line = session.line(
         SEVERE_HITCHES.load(Ordering::Relaxed),
         frame_time_lows(),
-        &streaming_counters(),
+        &streaming,
         &crate::exp_flags_on(),
     );
     (session.frames, line)
@@ -15331,6 +15333,8 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            crate::inputtrace::frame(dt_us, h_us[HITCH_PREP], h_us[HITCH_PSO_WAIT],
+                DSTORAGE_READ_KINDS[0].load(Ordering::Relaxed), DSTORAGE_READS[0].load(Ordering::Relaxed));
             let started_up = !crate::pipeline::startup_active();
             if started_up {
                 note_frame_time(u64::from(dt_us));

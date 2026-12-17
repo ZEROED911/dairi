@@ -160,6 +160,12 @@ static BUSY: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 
 
 /// Frames presented since the last [`busy_take`].
 static BUSY_FRAMES: AtomicU64 = AtomicU64::new(0);
+static GRAPHICS_TICKS: AtomicU64 = AtomicU64::new(0);
+static GRAPHICS_HZ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn landed_graphics() -> (u64, u64) {
+    (GRAPHICS_TICKS.load(Ordering::Relaxed), GRAPHICS_HZ.load(Ordering::Relaxed))
+}
 
 /// The session's card busy time a frame on the graphics queue, by report:
 /// the sum of the reports' microseconds, how many reports, the most.
@@ -167,6 +173,9 @@ static BUSY_SESSION: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Adds a landed list's span, `first` to `last` in its queue's ticks.
 fn busy_add(queue: usize, first: u64, last: u64) {
+    if queue == 0 {
+        GRAPHICS_TICKS.fetch_add(last.saturating_sub(first), Ordering::Relaxed);
+    }
     BUSY[queue][0].fetch_add(last.saturating_sub(first), Ordering::Relaxed);
     BUSY[queue][1].fetch_add(1, Ordering::Relaxed);
 }
@@ -213,6 +222,7 @@ pub(crate) fn busy_take() -> Option<Busy> {
     let host = crate::host::host()?;
     let queues = [0, 1].map(|q| {
         let hz = host.queue_clock(q).map_or(0, |(_, hz)| hz);
+        if q == 0 { GRAPHICS_HZ.store(hz, Ordering::Relaxed); }
         (busy_ms(taken[q][0], hz, frames), taken[q][1] as f64 / frames as f64)
     });
     let us = (queues[0].0 * 1e3) as u64;

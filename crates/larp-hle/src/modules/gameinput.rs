@@ -43,7 +43,7 @@ pub(crate) use mnk::aim_settings;
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
-mod padline;
+pub(crate) mod padline;
 mod script;
 mod sdl;
 mod stats;
@@ -985,6 +985,9 @@ struct Slot {
 }
 
 struct State {
+    // Time of the poll supplying the current reading. Reading::timestamp
+    // advances only on change, even if a held stick was sampled again.
+    polled_at: u64,
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -1040,6 +1043,7 @@ impl Hub {
             rumble_pending: AtomicBool::new(false),
             source: Mutex::new(source),
             state: Mutex::new(State {
+                polled_at: 0,
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -1077,7 +1081,7 @@ impl Hub {
                     from,
                     at,
                     padline::next_read(),
-                    POLL.as_micros() as u64,
+                    padline::poll_period(from, POLL, POLL_LEAST),
                     POLL_LEAST.as_micros() as u64,
                 );
                 if POLL_WAKE.wait(Duration::from_micros(wait)) {
@@ -1132,6 +1136,7 @@ impl Hub {
     /// Returns the time it waited for the hub's locks and the time the
     /// title's callbacks took.
     fn poll(&self) -> (Duration, Duration) {
+        let polled_at = now();
         stats::poll_begins();
         let mut lock_wait = Duration::ZERO;
         let (pads, ps_slots, keys) = {
@@ -1187,6 +1192,7 @@ impl Hub {
         let asked = Instant::now();
         let mut state = self.state();
         lock_wait += asked.elapsed();
+        state.polled_at = polled_at;
         let events = state.poll(&self.devices, pad, keys);
         drop(state);
         stats::polled();
@@ -1424,8 +1430,8 @@ fn counted(state: &State, device: Option<usize>, found: Option<&Ref>, current: b
             let index = unsafe { (*r.device).index };
             let newest = state.slots[index].sequence;
             stats::pad_reading(index, r.sequence, r.timestamp, newest, current);
-            if current && index == PAD {
-                padline::used();
+            if current && index == PAD && let Value::Pad(pad) = &r.value {
+                padline::used(pad, state.polled_at);
             }
         }
         Some(_) => {}

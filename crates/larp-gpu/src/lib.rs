@@ -91,6 +91,7 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 pub mod framehistory;
+pub mod inputtrace;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
