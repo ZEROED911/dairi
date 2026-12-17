@@ -831,7 +831,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
-            made = crate::list::thin_submitted(lists);
+            made = crate::list::thin_submitted(lists, !this.is_null());
             &made[..]
         } else {
             lists

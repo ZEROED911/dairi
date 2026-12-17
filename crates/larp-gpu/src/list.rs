@@ -398,26 +398,35 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+        if host.replay.is_some() {
+            replay::landed(host);
             continue;
         }
-        // As the title's reset does: what the list kept for its commands
-        // goes; and its allocators' leases.
-        host.release();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
-            if idle.0.len() == IDLE_MOST.0 {
-                IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
-            }
-        } else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+        keep_idle(host);
+    }
+}
+
+fn keep_idle(host: crate::host::HostList) {
+    debug_assert!(host.replay.is_none());
+    if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+        return;
+    }
+    // As the title's reset does: what the list kept for its commands
+    // goes; and its allocators' leases.
+    host.release();
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        idle.0.push(Idle(host, bytes));
+        idle.1 += bytes;
+        if idle.0.len() == IDLE_MOST.0 {
+            IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
         }
+    } else {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::HostListsOver, 1);
     }
 }
 
@@ -960,6 +969,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
+    reset_bookkeeping(this);
+    with_state(this, |host, state| {
+        host.reset();
+        crate::cardzones::own(host, crate::cardzones::START);
+        state.reset(pipeline);
+    });
+    S_OK
+}
+
+fn reset_bookkeeping(this: This) {
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -976,12 +995,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    with_state(this, |host, state| {
-        host.reset();
-        crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
-    });
-    S_OK
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -1274,27 +1287,15 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         return;
     };
     if let (Some(to), Some(from)) = (
-        crate::resource::host_resource(dst),
-        crate::resource::host_resource(src),
+        crate::resource::host_copy(dst),
+        crate::resource::host_copy(src),
     ) {
         if unlike(dst, src) {
             return;
         }
-        // A source the title fills holds what its statements put there
-        // (diagnostics: a use before any, counted).
-        #[cfg(feature = "diagnostics")]
-        if crate::texture::title_written(from) {
-            crate::texture::used(src);
-        }
-        uses(list, dst, COPY_DEST);
-        uses(list, src, COPY_SOURCE);
-        crate::texture::host_written(dst);
-        #[cfg(feature = "diagnostics")]
-        list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-        list.note_gpu_work();
-        list.bump_indirect_epoch();
+        note_texture_copy(list, dst, src, &to, &from);
         // SAFETY: an open list and live textures.
-        unsafe { list.list.CopyResource(to, from) };
+        unsafe { list.list.CopyResource(&to.texture, &from.texture) };
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -1302,6 +1303,28 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     {
         list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
     }
+}
+
+fn note_texture_copy(
+    list: &crate::host::HostList,
+    dst: This,
+    src: This,
+    to: &std::sync::Arc<crate::resource::HostTexture>,
+    from: &std::sync::Arc<crate::resource::HostTexture>,
+) {
+    // A source the title fills holds what its statements put there
+    // (diagnostics: a use before any, counted).
+    #[cfg(feature = "diagnostics")]
+    if crate::texture::title_written(&from.texture) {
+        crate::texture::used(src);
+    }
+    list.uses(dst, to, COPY_DEST);
+    list.uses(src, from, COPY_SOURCE);
+    crate::texture::host_written(dst);
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
+    list.note_gpu_work();
+    list.bump_indirect_epoch();
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
@@ -3121,6 +3144,7 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
+pub(crate) mod replay;
 mod thin;
 
 /// Whether list calls are written down and translated by threads of ours
@@ -3137,8 +3161,8 @@ pub(crate) fn thin_frame(now: std::time::Instant, prep_us: u64, thin_wait_us: u6
 
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
-pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
-    thin::submitted(lists)
+pub(crate) fn thin_submitted(lists: &[This], can_detach: bool) -> Vec<This> {
+    thin::submitted(lists, can_detach)
 }
 
 /// Before the title rewrites a global block's table (the caller lets one

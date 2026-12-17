@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use super::*;
 
+pub(crate) static DEVICE: OnceLock<ID3D12Device> = OnceLock::new();
+
 pub(crate) struct QueueGate(ID3D12Fence, Sender<()>);
 
 impl QueueGate {

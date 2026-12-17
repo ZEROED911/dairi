@@ -166,6 +166,13 @@ fn deferring() -> bool {
 /// A frame the title presented (`crate::host`'s meter): with
 /// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
 pub(crate) fn frame(now: std::time::Instant, prep_us: u64, thin_wait_us: u64) {
+    thread_local! {
+        static REPLAY_REPORT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+    if REPLAY_REPORT.get().is_none_or(|next| now >= next) {
+        REPLAY_REPORT.set(Some(now + std::time::Duration::from_secs(5)));
+        super::replay::report();
+    }
     let _ = update_pacer_ema(prep_us, thin_wait_us);
     if !AUTO.get().copied().unwrap_or(false) {
         return;
@@ -256,6 +263,7 @@ pub(super) struct Front {
     seen_refs: [[usize; 2]; SEEN_REFS_SETS],
     closed: bool,
     submitted: bool,
+    copy_candidate: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -270,6 +278,7 @@ impl Default for Front {
             seen_refs: [[0; 2]; SEEN_REFS_SETS],
             closed: false,
             submitted: false,
+            copy_candidate: false,
             unrecorded: Vec::new(),
         }
     }
@@ -327,6 +336,7 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.copy_candidate = kind == 0 && pipeline.is_null() && super::replay::enabled();
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -336,9 +346,17 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        if self.copy_candidate {
+            let eligible = matches!(op, RESET | CLOSE)
+                || op == Plain::COPY_RESOURCE as u64
+                || op == Plain::COPY_RESOURCE_X as u64 && args[2] == 0;
+            if !eligible || self.words.len() + args.len() + 2 > super::replay::MAX_WORDS {
+                self.copy_candidate = false;
+            }
+        }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= adaptive_chunk_limit() {
+        if !self.copy_candidate && self.words.len() >= adaptive_chunk_limit() {
             self.hand_over();
         }
     }
@@ -348,6 +366,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.copy_candidate = false;
         let limit = adaptive_chunk_limit();
         let needed = 1 + args.len() + blobs.iter().map(|b| b.len().div_ceil(8)).sum::<usize>();
         if !self.words.is_empty() && self.words.len().saturating_add(needed) > limit {
@@ -372,6 +391,7 @@ impl Front {
     }
 
     fn hand_over(&mut self) {
+        self.copy_candidate = false;
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
@@ -417,7 +437,22 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
-        self.hand_over();
+        if !self.copy_candidate || self.words.len() < super::replay::MIN_WORDS {
+            self.hand_over();
+        }
+    }
+
+    fn prepare_submit(&mut self, recording: &Recording, eligible: bool) {
+        if !self.copy_candidate {
+            return;
+        }
+        if eligible && !REWRITING.get() && super::replay::install(&self.words, recording) {
+            self.copy_candidate = false;
+            self.words.clear();
+            release_refs(std::mem::take(&mut self.refs));
+        } else {
+            self.hand_over();
+        }
     }
 }
 
@@ -944,6 +979,21 @@ impl Recording {
         }
     }
 
+    pub(super) fn replay_back(&self) -> This {
+        let mut inner = held(&self.inner);
+        if inner.back == 0 {
+            inner.back = back_list(self.kind) as usize;
+            self.back_ptr.store(inner.back, Release);
+        }
+        inner.back as This
+    }
+
+    pub(super) fn replay_done(&self) {
+        held(&self.inner).closed = true;
+        self.done.store(true, Release);
+        self.moved.notify_all();
+    }
+
     fn done(&self) -> bool {
         self.done.load(Acquire)
     }
@@ -1292,6 +1342,12 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
+            // Replay recordings go to the cache only when a detached flight lands.
+            // Discard a recording that could not be detached before pooling its wrapper.
+            let back = unsafe { &mut *(inner.back as *mut List) };
+            if back.host.as_ref().is_some_and(|host| host.replay.is_some()) {
+                back.host = super::spare_list();
+            }
             const BACKS_MOST: usize = 256;
             let keep = {
                 let mut backs = held(&BACKS);
@@ -1480,7 +1536,11 @@ pub(crate) fn submitted_as(this: This) -> This {
     if !is_front(this) {
         return this;
     }
-    match &front(this).recording {
+    let front = front(this);
+    if front.copy_candidate {
+        front.hand_over();
+    }
+    match &front.recording {
         Some(recording) => recording.back(),
         None => this,
     }
@@ -1494,7 +1554,7 @@ pub(crate) fn submitted_as(this: This) -> This {
 /// blocking submission to the front of [`READY`] ahead of next-frame lists,
 /// and lets the submitting thread steal & translate any queued recording in
 /// the batch before ever sleeping on a condvar.
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+pub(crate) fn submitted(lists: &[This], can_detach: bool) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
     thread_local! {
         static SUBMIT_SLOTS: std::cell::RefCell<Vec<(Option<Arc<Recording>>, This)>> =
@@ -1511,7 +1571,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     let mut pending = SUBMIT_PENDING.take();
     pending.clear();
-    for &l in lists {
+    for (index, &l) in lists.iter().enumerate() {
         if !is_front(l) {
             slots.push((None, l));
             continue;
@@ -1520,6 +1580,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         front.close();
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
+            let single = can_detach && front.copy_candidate
+                && !lists[..index].contains(&l) && !lists[index + 1..].contains(&l);
+            front.prepare_submit(&recording, single);
             if !recording.done() {
                 pending.push(recording.clone());
             }
@@ -1763,7 +1826,7 @@ macro_rules! plain {
     ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
-        enum Plain { $($op),* , END }
+        pub(super) enum Plain { $($op),* , END }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let f = front(this);
             $(Word::retain($a, f);)*

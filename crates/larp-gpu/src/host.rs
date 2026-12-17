@@ -2571,7 +2571,13 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        #[cfg(test)]
+        if let Some(chosen) = wait_test_support::DEVICE.get() {
+            device = Some(chosen.clone());
+        }
+        if device.is_none() {
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Before any swap chain is made (skip Streamline in offline probe or when Intel XeSS FG is requested).
         if !offline && !crate::xefg::on() {
@@ -2778,6 +2784,8 @@ pub(crate) struct HostList {
     /// True when this host list is backed by a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
     /// allocator (`LARP_ASYNC_COMPUTE=1`).
     pub(crate) compute: bool,
+    /// A closed texture-copy recording on its own allocator.
+    pub(crate) replay: Option<crate::list::replay::Recording>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -7973,6 +7981,7 @@ impl Host {
                 list,
                 list7,
                 compute: is_compute,
+                replay: None,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 used_lately_copy: Default::default(),
@@ -12529,7 +12538,7 @@ impl HostList {
     /// opened since: it holds nothing, and its allocator may have been
     /// reset, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
-        self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
+        self.replay.is_none() && self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
     }
 
     /// Opens `list` (this list or its list behind: `side`, a
@@ -12564,6 +12573,11 @@ impl HostList {
 
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
+    pub(crate) fn clear_replay(&self) {
+        debug_assert!(self.replay.is_some());
+        self.clear();
+    }
+
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
@@ -12589,7 +12603,9 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
-        self.zones.reset();
+        if self.replay.is_none() {
+            self.zones.reset();
+        }
         if dirty & DIRTY_NAMED != 0 {
             self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
             for u in &self.used_lately_copy {
