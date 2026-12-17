@@ -736,6 +736,17 @@ impl Layout {
         Ok(base + self.row(m, y, z) + self.column(m, x))
     }
 
+    /// Within a thin tiled block, the offset contributed by a single x or y bit.
+    pub fn thin_tile_terms(&self) -> Option<[[u32; 8]; 2]> {
+        if self.thick || self.block[0] > 256 || self.block[1] > 256 {
+            return None;
+        }
+        let axes = &self.table.as_ref()?.0.axes;
+        Some(core::array::from_fn(|axis| core::array::from_fn(|bit| {
+            if 1 << bit < self.block[axis] { axes[axis][1 << bit] } else { 0 }
+        })))
+    }
+
     /// The part of an address that depends on the row (and depth in a
     /// thick block).
     fn row(&self, m: &Mip, y: u32, z: u32) -> u64 {
