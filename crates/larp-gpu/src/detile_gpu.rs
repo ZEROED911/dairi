@@ -9,13 +9,15 @@ use windows::core::s;
 
 use crate::hostmem::Pool;
 
+const PARAM_COUNT: usize = 27;
+
 const SHADER: &str = r#"
 cbuffer Params : register(b0) {
     uint width, height, row_pitch, bpe;
     uint block_w_log2, block_h_log2, blocks_per_row, block_bytes;
     uint x0, x1, x2, x3, x4, x5, x6, x7;
     uint y0, y1, y2, y3, y4, y5, y6, y7;
-    uint tail_x, tail_y;
+    uint tail_x, tail_y, source_base;
 };
 ByteAddressBuffer tiled : register(t0);
 RWByteAddressBuffer out_bytes : register(u0);
@@ -35,6 +37,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     src |= ((y & 4) != 0 ? y2 : 0) | ((y & 8) != 0 ? y3 : 0);
     src |= ((y & 16) != 0 ? y4 : 0) | ((y & 32) != 0 ? y5 : 0);
     src |= ((y & 64) != 0 ? y6 : 0) | ((y & 128) != 0 ? y7 : 0);
+    src -= source_base;
     uint dst = oy * row_pitch + ox * bpe;
     if (bpe == 8) out_bytes.Store2(dst, tiled.Load2(src));
     else out_bytes.Store4(dst, tiled.Load4(src));
@@ -117,6 +120,11 @@ pub(crate) const CPU_READ: usize = 7;
 const CPU_SMALL: usize = 8;
 const CPU_TAIL: usize = 9;
 static WIDE_PIECES: AtomicU64 = AtomicU64::new(0);
+static TAIL_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn tail_bytes_saved() -> u64 {
+    TAIL_BYTES_SAVED.load(Ordering::Relaxed)
+}
 
 pub(crate) fn wide_pieces() -> u64 {
     WIDE_PIECES.load(Ordering::Relaxed)
@@ -250,7 +258,7 @@ fn make_pass() -> windows::core::Result<Pass> {
 
 fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
     let params = [
-        crate::host::root_param_constants(0, 26),
+        crate::host::root_param_constants(0, PARAM_COUNT as u32),
         crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
         crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
     ];
@@ -288,7 +296,7 @@ pub(crate) struct Prepared {
     output_at: u64,
     _scratch: Arc<Scratch<ID3D12Resource>>,
     pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    params: [u32; 26],
+    params: [u32; PARAM_COUNT],
 }
 
 impl Prepared {
@@ -311,17 +319,24 @@ pub(crate) fn prepare(
         DETILES[why].fetch_add(1, Ordering::Relaxed);
         None
     };
-    if !enabled() || pass().is_none() {
+    if !enabled() {
         return declined(DECLINED_OFF);
     }
     if let Some(why) = unsupported(layout, mip) {
         return declined(why);
     }
-    if source.len() > u32::MAX as usize {
-        return declined(DECLINED_LAYOUT);
+    if pass().is_none() {
+        return declined(DECLINED_OFF);
     }
     let host = crate::host::host()?;
-    let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
+    let mut params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
+    let row_bytes = u64::from(params[0]) * u64::from(params[3]);
+    let last_row = u64::from(params[1].checked_sub(1)?) * u64::from(params[2]);
+    if row_bytes > u64::from(params[2]) || last_row.checked_add(row_bytes)? > output_bytes {
+        return declined(CPU_FOOTPRINT);
+    }
+    let extent = source.len();
+    let source = select_source(layout, mip, source, &mut params, tail_window_enabled())?;
     let Some((output, output_at, scratch)) =
         output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size))
     else {
@@ -332,6 +347,9 @@ pub(crate) fn prepare(
     };
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };
+    if layout.mips[mip as usize].tail.is_some() {
+        TAIL_BYTES_SAVED.fetch_add((extent - source.len()) as u64, Ordering::Relaxed);
+    }
     footprint.Offset = output_at;
     if unsupported_for(layout, mip, false).is_some() {
         WIDE_PIECES.fetch_add(1, Ordering::Relaxed);
@@ -347,13 +365,71 @@ pub(crate) fn prepare(
     })
 }
 
-fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 26]> {
+fn tail_window_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_DETILE_TAIL_WINDOW"))
+}
+
+/// The fixed and possible output bits of one coordinate interval. Each
+/// coordinate's low bits can change up to its first differing prefix bit.
+fn address_bits(start: u32, end: u32, terms: &[u32]) -> (u32, u32) {
+    let variable = u32::MAX.checked_shr((start ^ end).leading_zeros()).unwrap_or(0);
+    let fixed = start & !variable;
+    let possible = fixed | variable;
+    let mut low = 0;
+    let mut high = 0;
+    for (bit, &term) in terms.iter().enumerate() {
+        let mask = 1 << bit;
+        if fixed & mask != 0 {
+            low |= term;
+        }
+        if possible & mask != 0 {
+            high |= term;
+        }
+    }
+    (low, high)
+}
+
+/// The mip tail lies in one tile. Upload only the byte interval that can
+/// be addressed by this rectangle and pass its base to the shader.
+fn select_source<'a>(
+    layout: &Layout,
+    mip: u32,
+    source: &'a [u8],
+    params: &mut [u32; PARAM_COUNT],
+    compact: bool,
+) -> Option<&'a [u8]> {
+    let m = layout.mips.get(mip as usize)?;
+    let extent = if m.tail.is_some() {
+        layout.alignment
+    } else {
+        u64::from(m.pitch).checked_mul(u64::from(m.rows))?.checked_mul(u64::from(params[3]))?
+    };
+    let source = source.get(..usize::try_from(extent).ok()?)?;
+    if extent > u64::from(u32::MAX) {
+        return None;
+    }
+    if !compact || m.tail.is_none() {
+        return Some(source);
+    }
+    let x_end = params[24].checked_add(params[0].checked_sub(1)?)?;
+    let y_end = params[25].checked_add(params[1].checked_sub(1)?)?;
+    let (x_lo, x_hi) = address_bits(params[24], x_end, &params[8..16]);
+    let (y_lo, y_hi) = address_bits(params[25], y_end, &params[16..24]);
+    let start = x_lo | y_lo;
+    let end = (x_hi | y_hi).checked_add(params[3])?;
+    let compact = source.get(start as usize..end as usize)?;
+    params[26] = start;
+    Some(compact)
+}
+
+fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; PARAM_COUNT]> {
     if !supports(layout, mip) {
         return None;
     }
     let m = &layout.mips[mip as usize];
     let [xs, ys] = layout.thin_tile_terms()?;
-    let mut params = [0u32; 26];
+    let mut params = [0u32; PARAM_COUNT];
     params[..8].copy_from_slice(&[
         m.width,
         m.height,
@@ -423,7 +499,7 @@ unsafe fn record_all_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepare
         list.SetComputeRootSignature(&pass.root);
         list.SetPipelineState(&pass.pipeline);
         for p in prepared {
-            list.SetComputeRoot32BitConstants(0, 26, p.params.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, PARAM_COUNT as u32, p.params.as_ptr().cast(), 0);
             list.SetComputeRootShaderResourceView(1, p.raw.GetGPUVirtualAddress() + p.raw_at);
             list.SetComputeRootUnorderedAccessView(
                 2,
@@ -510,7 +586,7 @@ fn unsupported(layout: &Layout, mip: u32) -> Option<usize> {
 
 pub(crate) fn wide_enabled() -> bool {
     static WIDE: OnceLock<bool> = OnceLock::new();
-    *WIDE.get_or_init(|| crate::enabled_opt_in("DAIRI_GPU_DETILE_WIDE"))
+    *WIDE.get_or_init(|| crate::enabled_by_default("DAIRI_GPU_DETILE_WIDE"))
 }
 
 fn unsupported_for(layout: &Layout, mip: u32, wide: bool) -> Option<usize> {
@@ -963,13 +1039,6 @@ mod tests {
                         &texture_desc,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     );
-                    let raw = buffer(
-                        &device,
-                        D3D12_HEAP_TYPE_UPLOAD,
-                        layout.size,
-                        D3D12_RESOURCE_FLAG_NONE,
-                        D3D12_RESOURCE_STATE_GENERIC_READ,
-                    );
                     let make_output = |size| {
                         Some(buffer(
                             &device,
@@ -999,13 +1068,19 @@ mod tests {
                         seed ^= seed << 5;
                         *byte = seed as u8;
                     }
+                    let mut params = parameters(&layout, mip, row_pitch as u32).expect("parameters");
+                    let input = select_source(&layout, mip, &tiled[m.offset as usize..], &mut params, true)
+                        .expect("input window");
+                    if m.tail.is_some() && m.width * m.height <= 4 {
+                        assert!(input.len() < layout.alignment as usize);
+                    }
+                    let raw = buffer(
+                        &device, D3D12_HEAP_TYPE_UPLOAD, input.len() as u64,
+                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
+                    );
                     let mut ptr = std::ptr::null_mut();
                     raw.Map(0, None, Some(&mut ptr)).expect("map upload");
-                    std::ptr::copy_nonoverlapping(
-                        tiled[m.offset as usize..].as_ptr(),
-                        ptr.cast::<u8>(),
-                        tiled.len() - m.offset as usize,
-                    );
+                    std::ptr::copy_nonoverlapping(input.as_ptr(), ptr.cast::<u8>(), input.len());
                     raw.Unmap(0, None);
                     let prepared = Prepared {
                         raw,
@@ -1017,7 +1092,7 @@ mod tests {
                             Offset: output_at,
                             ..footprint
                         },
-                        params: parameters(&layout, mip, row_pitch as u32).expect("parameters"),
+                        params,
                     };
                     let alloc: ID3D12CommandAllocator = device
                         .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)

@@ -1899,6 +1899,7 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("dstorage_store_hits", DSTORAGE_STORE[0].load(Ordering::Relaxed)),
         ("dstorage_store_saved_ms", DSTORAGE_STORE[1].load(Ordering::Relaxed) / 1_000_000),
         ("gpu_detiles_wide", crate::detile_gpu::wide_pieces()),
+        ("gpu_detile_tail_bytes_saved", crate::detile_gpu::tail_bytes_saved()),
         ("gpu_detiles", crate::detile_gpu::totals()[0]),
         ("cpu_detiles", crate::detile_gpu::totals()[1]),
         ("detile_no_scratch", crate::detile_gpu::totals()[2]),
