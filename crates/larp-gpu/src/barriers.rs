@@ -1763,7 +1763,13 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 }
 
 fn record_native(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+    let mut groups = [D3D12_BARRIER_GROUP::default(); 2];
+    let count = barrier_groups(&mut groups, globals, textures);
+    // SAFETY: the groups borrow valid slices for the duration of the call.
+    unsafe { list7.Barrier(&groups[..count]) };
+}
+
+fn barrier_groups(groups: &mut [D3D12_BARRIER_GROUP], globals: &[Global], textures: &[Texture]) -> usize {
     let mut count = 0;
     if !globals.is_empty() {
         groups[count] = D3D12_BARRIER_GROUP {
@@ -1781,10 +1787,7 @@ fn record_native(list7: &ID3D12GraphicsCommandList7, globals: &[Global], texture
         };
         count += 1;
     }
-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
-    // call, and the textures they borrow are held by the caller.
-    unsafe { list7.Barrier(&groups[..count]) };
+    count
 }
 
 /// One title barrier call, in its original order and group boundaries.
@@ -1866,7 +1869,51 @@ fn texture_runs_stop_at_dependency_boundaries() {
     assert!(!can_join_textures(&first, &Batch::new(&[], &[t])));
 }
 
+/// The API orders barriers by call, group, then entry. Preserve each
+/// group's contents and order, including across possibly aliased textures.
+fn record_ordered_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) -> usize {
+    const MOST_GROUPS: usize = 32;
+    let mut groups = [D3D12_BARRIER_GROUP::default(); MOST_GROUPS];
+    let mut used = 0;
+    let mut calls = 0;
+    let flush = |groups: &[D3D12_BARRIER_GROUP]| {
+        // SAFETY: valid groups in their original order. Their backing slices
+        // are in batches, kept alive until all native calls return.
+        unsafe { list.Barrier(groups) };
+    };
+    for (i, batch) in batches.iter().enumerate() {
+        if i > 0 && duplicate_wait(&batches[i - 1], batch) {
+            continue;
+        }
+        let boundary = batch.globals.iter().copied().any(has_split)
+            || batch.textures.iter().any(|t| t.discards_contents() || t.sync.iter().any(|s| s & SYNC_SPLIT != 0));
+        if used != 0 && (boundary || used + 2 > groups.len()) {
+            flush(&groups[..used]);
+            calls += 1;
+            used = 0;
+        }
+        if boundary {
+            batch.record(list);
+            calls += 1;
+        } else {
+            used += barrier_groups(&mut groups[used..], &batch.globals, &batch.textures);
+        }
+    }
+    if used != 0 {
+        flush(&groups[..used]);
+        calls += 1;
+    }
+    calls
+}
+
 pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) {
+    if batches.len() > 1 && barrier_batch_enabled()
+        && (!crate::queues::async_compute() || unsafe { list.GetType() } !=
+            windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE)
+    {
+        crate::cardprofile::saved(batches.len() - record_ordered_batches(list, batches));
+        return;
+    }
     let mut saved = 0;
     let mut i = 0;
     let mut textures = Vec::new();
@@ -1894,6 +1941,70 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
     if saved != 0 {
         crate::cardprofile::saved(saved);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn verify_ordered_targets(
+    host: &crate::host::Host,
+    targets: [&windows::Win32::Graphics::Direct3D12::ID3D12Resource; 2],
+) {
+    use crate::hostmem::Pool;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
+
+    const ROW: usize = 256;
+    const FOOTPRINT: usize = 512 + 2 * ROW;
+    let readback = host.read_back_buffer(Pool::FedHeap, (2 * FOOTPRINT) as u64).unwrap();
+    let list = host.new_list().unwrap();
+    let to_copy = targets.map(|texture| Batch::new(&[], &[Texture {
+        sync: [SYNC_RENDER_TARGET, SYNC_COPY],
+        access: [D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32, ACCESS_COPY_SOURCE],
+        layout: [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE],
+        resource: texture.as_raw(),
+        sub: WHOLE,
+        flags: 0,
+    }]));
+    assert_eq!(record_ordered_batches(&list.list7, &to_copy), 1);
+    for (i, texture) in targets.iter().enumerate() {
+        let mut src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some((*texture).clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            ..Default::default()
+        };
+        let mut dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(readback.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: (i * FOOTPRINT) as u64,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8_UNORM, Width: 64, Height: 4, Depth: 1, RowPitch: ROW as u32,
+                    },
+                },
+            },
+        };
+        unsafe {
+            list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            std::mem::ManuallyDrop::drop(&mut src.pResource);
+            std::mem::ManuallyDrop::drop(&mut dst.pResource);
+        }
+    }
+    list.note_gpu_work();
+    list.close();
+    host.execute(&[&list]);
+    let mut bytes: *mut std::ffi::c_void = std::ptr::null_mut();
+    let range = D3D12_RANGE { Begin: 0, End: 2 * FOOTPRINT };
+    unsafe {
+        readback.Map(0, Some(&range), Some(&mut bytes)).unwrap();
+        let bytes = std::slice::from_raw_parts(bytes.cast::<u8>(), range.End);
+        for base in [0, FOOTPRINT] {
+            for row in 0..4 {
+                assert_eq!(&bytes[base + row * ROW..][..64], &[255; 64]);
+            }
+        }
+        readback.Unmap(0, Some(&D3D12_RANGE::default()));
+    }
+    println!("two barrier calls merged into one, exact pixels=512");
 }
 
 impl Batch {

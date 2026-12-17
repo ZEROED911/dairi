@@ -328,6 +328,7 @@ fn submit_cut(this: This, lists: &[This]) {
 /// Ported from LarpCity PR #5706 (GPL-3.0-or-later), adapted to VODKA's
 /// queue (`VecDeque<Held>` with the `WAITING_LEN` mirror).
 pub(crate) struct Ahead {
+    frame: u64,
     queue: usize,
     to: usize,
     head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
@@ -345,12 +346,62 @@ impl Ahead {
         let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
         Ahead {
+            frame: crate::frame::current(),
             queue: this as usize,
             to: crate::queues::for_kind(queue(this).kind),
             head,
             tail,
             lists: lists.len(),
         }
+    }
+
+    /// Only lists with immutable bindings and provably separate targets
+    /// can overlap across a former ExecuteCommandLists boundary.
+    pub(crate) fn try_append(&mut self, next: &mut Self) -> bool {
+        const MOST_LISTS: usize = 64;
+        if self.queue != next.queue || self.to != next.to || self.frame != next.frame
+            || !self.tail.is_empty() || !next.tail.is_empty()
+            || self.lists + next.lists > MOST_LISTS
+        {
+            return false;
+        }
+        let ([(left, left_order)], [(right, right_order)]) =
+            (self.head.as_mut_slice(), next.head.as_mut_slice())
+        else {
+            return false;
+        };
+        if left.is_empty() || right.is_empty()
+            || left.len() != left_order.len() || right.len() != right_order.len()
+            || !left.iter().all(|a| {
+                a.host().program_replay.as_ref().is_some_and(|a| right.iter().all(|b| {
+                    b.host().program_replay.as_ref().is_some_and(|b| a.independent_of(b))
+                }))
+            })
+        {
+            return false;
+        }
+        let base = left.len();
+        left.append(right);
+        left_order.extend(right_order.drain(..).map(|i| base + i));
+        self.lists += next.lists;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_head(lists: Vec<crate::list::Detached>, order: Vec<usize>) -> Self {
+        Self {
+            frame: crate::frame::current(),
+            queue: 1,
+            to: crate::queues::GRAPHICS,
+            lists: order.len(),
+            head: vec![(lists, order)],
+            tail: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_parts(mut self) -> (Vec<crate::list::Detached>, Vec<usize>) {
+        self.head.pop().unwrap()
     }
 
     pub(crate) fn lists(&self) -> usize {

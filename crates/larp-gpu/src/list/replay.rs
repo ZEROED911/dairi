@@ -365,6 +365,16 @@ mod tests {
     #[test]
     #[ignore = "native D3D12 draw and dispatch replay benchmark"]
     fn bench_translated_program_replay() {
+        program_fixture(false);
+    }
+
+    #[test]
+    #[ignore = "native ordered submission and barrier benchmark"]
+    fn bench_merged_program_submissions() {
+        program_fixture(true);
+    }
+
+    fn program_fixture(merge: bool) {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D::{ID3DBlob, Fxc::D3DCompile};
         use windows::core::s;
@@ -441,15 +451,51 @@ mod tests {
                 name: "bench".into(), state: String::new(), samples: 1, sample_mask: u32::MAX,
                 quad_stage: false, card_name: OnceLock::new(), group_base: None,
             }));
-            let sample = |eligible| {
+            let prepare = |eligible, handle| {
                 let mut front = super::super::boxed(0, std::ptr::null(), Made::Front);
                 let this: This = (&mut *front as *mut List).cast_const().cast();
                 thin::Front::fixture_program(this, pipeline.0, compute, handle, RECT {
                     left: 0, top: 0, right: 64, bottom: 4,
                 });
+                super::super::detach(&thin::submitted(&[this], eligible))
+            };
+            let execute = |(lists, order): (Vec<super::super::Detached>, Vec<usize>)| {
+                let runs: Vec<_> = order.iter().map(|&i| lists[i].host()).collect();
+                host.execute(&runs);
+                super::super::recycle(lists, &order);
+            };
+            if merge {
+                let other = Texture::with_flags(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+                let a = crate::resource::host_copy(target.0).unwrap();
+                let b = crate::resource::host_copy(other.0).unwrap();
+                let mut other_descriptor = [0u64; 16];
+                let other_handle = other_descriptor.as_mut_ptr() as u64;
+                crate::descriptor::create_rtv(std::ptr::null(), other.0, std::ptr::null(), other_handle);
+                for handle in [handle, other_handle] {
+                    execute(prepare(true, handle));
+                    execute(prepare(true, handle));
+                }
+                let (lists, order) = prepare(true, handle);
+                let mut left = crate::queue::Ahead::fixture_head(lists, order);
+                let (lists, order) = prepare(true, handle);
+                let mut same = crate::queue::Ahead::fixture_head(lists, order);
+                assert!(!left.try_append(&mut same));
+                execute(same.fixture_parts());
+                let (lists, order) = prepare(true, other_handle);
+                let mut right = crate::queue::Ahead::fixture_head(lists, order);
+                assert!(left.try_append(&mut right));
+                let merged = left.fixture_parts();
+                assert_eq!(merged.1, [0, 1]);
+                let before = crate::cardprofile::totals();
+                execute(merged);
+                assert_eq!(crate::cardprofile::totals()[0] - before[0], 1);
+                crate::barriers::verify_ordered_targets(host, [&a.texture, &b.texture]);
+                println!("two independent render target submissions merged into one");
+                break;
+            }
+            let sample = |eligible| {
                 let began = std::time::Instant::now();
-                let runs = thin::submitted(&[this], eligible);
-                let (lists, order) = super::super::detach(&runs);
+                let (lists, order) = prepare(eligible, handle);
                 let elapsed = began.elapsed();
                 let native = lists[0].host().list.as_raw();
                 let cached = lists[0].host().program_replay.is_some();
@@ -476,7 +522,29 @@ mod tests {
         }
         assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
         if let Some(info) = &info {
-            assert_eq!(unsafe { info.GetNumStoredMessages() }, 0);
+            let mut unexpected = 0;
+            for i in 0..unsafe { info.GetNumStoredMessages() } {
+                let mut size = 0;
+                unsafe { info.GetMessage(i, None, &mut size) }.unwrap();
+                let mut buffer = vec![0u64; size.div_ceil(8)];
+                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                unsafe { info.GetMessage(i, Some(message), &mut size) }.unwrap();
+                let message = unsafe { &*message };
+                let bytes = unsafe { std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength) };
+                let text = String::from_utf8_lossy(bytes);
+                // The readback allocator makes a capability query. The newer
+                // SDK's advisory for that query does not concern recorded work.
+                if merge && message.ID.0 == 989
+                    && message.Severity == D3D12_MESSAGE_SEVERITY_WARNING
+                    && text.starts_with("ID3D12Device::CheckFeatureSupport is superseded")
+                {
+                    continue;
+                }
+                unexpected += 1;
+                eprintln!("D3D12 id={} severity={} {}", message.ID.0, message.Severity.0,
+                    text.trim_end_matches(char::from(0)));
+            }
+            assert_eq!(unexpected, 0);
         }
     }
 

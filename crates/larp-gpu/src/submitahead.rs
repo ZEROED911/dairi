@@ -274,16 +274,30 @@ fn worker() {
         use windows::Win32::System::Threading::*;
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
+    let merge = crate::enabled_by_default("DAIRI_SUBMIT_MERGE");
     loop {
-        let (work, at) = {
+        let (work, at, calls) = {
             let mut line = lock();
             while line.queue.is_empty() {
                 WORKER_SLEEPING.store(true, Release);
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
                 WORKER_SLEEPING.store(false, Release);
             }
-            let Some((work, at)) = line.queue.pop_front() else { continue };
-            (work, at)
+            let Some((mut work, at)) = line.queue.pop_front() else { continue };
+            let mut calls = 1;
+            if merge && let Work::Lists(batch) = &mut work {
+                // Only take work already waiting. A queued signal or wait is
+                // a Work::Call and ends the batch without any delay.
+                while calls < SOFT_DEPTH {
+                    let Some((Work::Lists(next), _)) = line.queue.front_mut() else { break };
+                    if !batch.try_append(next) {
+                        break;
+                    }
+                    line.queue.pop_front();
+                    calls += 1;
+                }
+            }
+            (work, at, calls)
         };
         let delay = at.elapsed().as_micros() as u64;
         add(RUNS, 1);
@@ -301,7 +315,7 @@ fn worker() {
         add(RUN_US, began.elapsed().as_micros() as u64);
         let wake_waiters = {
             let mut line = lock();
-            line.done += 1;
+            line.done += calls as u64;
             DONE.store(line.done, SeqCst);
             WAITERS.load(Acquire) > 0
         };

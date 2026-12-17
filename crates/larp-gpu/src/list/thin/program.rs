@@ -56,6 +56,15 @@ pub(crate) struct Key {
     pso: ID3D12PipelineState,
     root: ID3D12RootSignature,
     targets: Box<[Weak<HostTexture>]>,
+    separate_targets: bool,
+}
+
+impl Key {
+    pub(crate) fn independent_of(&self, other: &Self) -> bool {
+        self.separate_targets && other.separate_targets && self.targets.iter().all(|a| {
+            other.targets.iter().all(|b| !Weak::ptr_eq(a, b))
+        })
+    }
 }
 
 impl Drop for Key {
@@ -191,6 +200,7 @@ impl<'a> Probe<'a> {
             pso: self.pipeline.pso.clone(),
             root: self.pipeline.root.clone(),
             targets: self.targets.iter().map(|(_, copy)| Arc::downgrade(copy)).collect(),
+            separate_targets: self.targets.iter().all(|(title, _)| crate::resource::committed_texture(*title)),
         })
     }
 }

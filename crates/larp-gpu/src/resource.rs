@@ -2187,6 +2187,11 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
     hosted(this, false).map(|made| made.0)
 }
 
+/// These title textures always get separate committed host allocations.
+pub(crate) fn committed_texture(this: This) -> bool {
+    !this.is_null() && matches!(resource(this).backing, Backing::Committed(_))
+}
+
 /// Whether `this` is one of our resources (a pointer the title hands back).
 pub(crate) fn is_resource(this: This) -> bool {
     // SAFETY: the caller's pointer is an object of ours or null.

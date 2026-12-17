@@ -267,6 +267,7 @@ pub(super) struct Front {
     submitted: bool,
     copy_candidate: bool,
     program_candidate: bool,
+    program_ops: u8,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -283,6 +284,7 @@ impl Default for Front {
             submitted: false,
             copy_candidate: false,
             program_candidate: false,
+            program_ops: 0,
             unrecorded: Vec::new(),
         }
     }
@@ -359,6 +361,7 @@ impl Front {
         self.submitted = false;
         self.copy_candidate = kind == 0 && pipeline.is_null() && super::replay::enabled();
         self.program_candidate = kind == 0 && program::enabled();
+        self.program_ops = 0;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -418,6 +421,9 @@ impl Front {
         self.program_candidate = self.program_candidate
             && self.words.len() + words <= program::MAX_WORDS
             && program::packet(op);
+        if self.program_candidate && matches!(op, n if n == Plain::DRAW as u64 || n == Plain::DISPATCH as u64) {
+            self.program_ops += 1;
+        }
     }
 
     fn hand_over(&mut self) {
@@ -468,6 +474,7 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
+        self.program_candidate &= self.program_ops >= 2;
         if !self.program_candidate && (!self.copy_candidate || self.words.len() < super::replay::MIN_WORDS) {
             self.hand_over();
         }
