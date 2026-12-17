@@ -7,6 +7,7 @@
 //! program when something with an effect (an export, a branch) needs it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Module, Rmw, Term, V, pred};
@@ -37,7 +38,22 @@ use super::meshexact::MeshExact;
 
 type Why = &'static str;
 
+static UAV_FENCES_ELIDED: AtomicU64 = AtomicU64::new(0);
+static LEGACY_ZEROS_ELIDED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn exact_lowering_totals() -> [u64; 2] {
+    [UAV_FENCES_ELIDED.load(Relaxed), LEGACY_ZEROS_ELIDED.load(Relaxed)]
+}
+
 fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
+    let exact_fold = !fast && super::shader_opt() & super::FOLD_LEGACY_ZERO != 0;
+    let [a, b] = [a, b].map(|value| {
+        if exact_fold && let Some(product) = m.legacy_zero_product(value) {
+            LEGACY_ZEROS_ELIDED.fetch_add(1, Relaxed);
+            return product;
+        }
+        value
+    });
     let product = m.bin(block, Bin::Mul, a, b);
     if fast {
         return product;
@@ -47,7 +63,7 @@ fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     // check only the non-constant factor when one factor is a finite non-zero normal constant;
     // for two dynamic operands fall through to the 2-compare baseline instead of emitting
     // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
-    if host_float_bits() & 2 != 0 {
+    if host_float_bits() & 2 != 0 || exact_fold {
         let nonzero_normal = |x: V| m.float_k(x).is_some_and(|k| k.is_normal());
         let asked = if nonzero_normal(a) {
             Some(b)
@@ -107,6 +123,104 @@ fn legacy_product_fast_path_emits_one_instruction() {
         let infinity = module.f32(f32::INFINITY.to_bits());
         assert_eq!(legacy_product(&mut module, block, zero, infinity, fast), result);
     }
+}
+
+fn potential_uav_access(i: &Inst) -> bool {
+    matches!(
+        i.fields,
+        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Smem { .. }
+    )
+}
+
+/// Propagate outstanding storage accesses through the native CFG. A barrier
+/// that remains in the host program drains the incoming work, even when
+/// reached from a loop back edge. Treat loads as possible UAV reads.
+fn analyze_uav_fences(p: &Program, omitted: &HashSet<usize>) -> Option<HashSet<Site>> {
+    let mut starts_dirty = vec![false; p.blocks.len()];
+    let mut has_barrier = vec![false; p.blocks.len()];
+    let mut dirty_exits = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        let mut dirty = false;
+        for i in &block.insts {
+            if super::sites::Synthetic::of(&i.machine).is_some() {
+                // Internal replacements may introduce operations hidden in the native CFG.
+                return None;
+            }
+            if i.name() == "s_barrier" && !omitted.contains(&b) {
+                has_barrier[b] = true;
+                dirty = false;
+            } else if potential_uav_access(i) {
+                dirty = true;
+            }
+        }
+        if dirty {
+            dirty_exits.push(b);
+        }
+    }
+    while let Some(b) = dirty_exits.pop() {
+        for next in p.blocks[b].exit.successors() {
+            if !std::mem::replace(&mut starts_dirty[next], true) && !has_barrier[next] {
+                dirty_exits.push(next);
+            }
+        }
+    }
+
+    let mut fences = HashSet::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        if !has_barrier[b] {
+            continue;
+        }
+        let mut dirty = starts_dirty[b];
+        for (n, i) in block.insts.iter().enumerate() {
+            if i.name() == "s_barrier" {
+                if std::mem::take(&mut dirty) {
+                    fences.insert((b, n));
+                }
+            } else if potential_uav_access(i) {
+                dirty = true;
+            }
+        }
+    }
+    Some(fences)
+}
+
+#[test]
+fn uav_fences_follow_branches_loops_and_omitted_barriers() {
+    let words = [0xe070_0000u32, 0x8000_0000, 0xbf8a_0000, 0xbf81_0000];
+    let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let mut p = crate::ir::build(&code, false, 4).unwrap();
+    let insts: Vec<_> = p.blocks.iter().flat_map(|b| b.insts.iter().cloned()).collect();
+    let store = insts.iter().find(|i| i.name() == "buffer_store_dword").unwrap().clone();
+    let fence = insts.iter().find(|i| i.name() == "s_barrier").unwrap().clone();
+    let block = |insts, exit| crate::ir::Block { offset: 0, preds: Vec::new(), phis: Vec::new(), insts, exit };
+    p.blocks = vec![
+        block(vec![], Exit::Branch { taken: 1, not_taken: 2 }),
+        block(vec![store.clone()], Exit::Jump(2)),
+        block(vec![fence.clone(), fence.clone()], Exit::Branch { taken: 3, not_taken: 4 }),
+        block(vec![store], Exit::Jump(2)),
+        block(vec![fence], Exit::End),
+    ];
+    assert_eq!(analyze_uav_fences(&p, &HashSet::new()), Some(HashSet::from([(2, 0)])));
+    assert_eq!(analyze_uav_fences(&p, &HashSet::from([2])), Some(HashSet::from([(4, 0)])));
+}
+
+#[test]
+fn guarded_multiply_unwraps_only_a_non_amplifying_product() {
+    let mut m = Module::default();
+    let b = m.new_block();
+    let ty = m.float();
+    let ptr = m.global("guarded_input", ty, 3);
+    let input = m.load(b, ptr);
+    let zero = m.f32(0);
+    let test = m.cmp(b, pred::OEQ, input, zero);
+    let small = m.f32(0.25f32.to_bits());
+    let scaled = m.bin(b, Bin::Mul, input, small);
+    let guarded = m.select(b, test, zero, scaled);
+    assert_eq!(m.legacy_zero_product(guarded), Some(scaled));
+    let large = m.f32(2.0f32.to_bits());
+    let doubled = m.bin(b, Bin::Mul, input, large);
+    let guarded = m.select(b, test, zero, doubled);
+    assert_eq!(m.legacy_zero_product(guarded), None);
 }
 
 /// The ten class bits are sNaN, qNaN, -inf, -normal, -subnormal, -0,
@@ -1070,7 +1184,9 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
+    /// None retains the whole-program fence. Otherwise only these barriers
+    /// have pending UAV accesses on a path entering the barrier.
+    uav_fences: Option<HashSet<Site>>,
     writes_uavs: bool,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
@@ -3338,8 +3454,8 @@ impl<'a> Lower<'a> {
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
+            (potential_uav_access(i) && (i.name().contains("store") || i.name().contains("atomic")))
+                || super::sites::Synthetic::of(&i.machine).is_some()
         });
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
@@ -3586,6 +3702,13 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let uav_fences = if !writes_uavs {
+            Some(HashSet::new())
+        } else if super::shader_opt() & super::PRECISE_UAV_FENCES != 0 {
+            analyze_uav_fences(p, &no_barrier)
+        } else {
+            None
+        };
         let own_bits: super::own_bits::OwnBits = match &exchange {
             Some((_, false, _)) if !LOCAL_WAVES.get() => {
                 super::own_bits::find(p, x.st)
@@ -3683,6 +3806,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
+            uav_fences,
             writes_uavs,
             src0: None,
             console_lanes,
@@ -8298,7 +8422,11 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let uav = self.writes_uavs && self.uav_fences.as_ref().is_none_or(|fences| fences.contains(&(b, i)));
+                if self.writes_uavs && !uav {
+                    UAV_FENCES_ELIDED.fetch_add(1, Relaxed);
+                }
+                let mode = if uav { 1 | 2 | 8 } else { 1 | 8 };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;

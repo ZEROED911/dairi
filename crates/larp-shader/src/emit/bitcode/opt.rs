@@ -96,6 +96,13 @@ pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+pub(crate) const EARLY_RECIPROCALS: u32 = 1 << 16;
+static RECIPROCALS_MOVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn reciprocals_moved() -> u64 {
+    RECIPROCALS_MOVED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -760,6 +767,51 @@ impl Module {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
+        }
+        if passes & EARLY_RECIPROCALS != 0 {
+            self.schedule_reciprocals();
+        }
+    }
+
+    /// Give long-latency reciprocals their inputs early. Stay in the same
+    /// block and inside a short run of scalar arithmetic. The division and
+    /// every consuming instruction keep their arithmetic and operands.
+    fn schedule_reciprocals(&mut self) {
+        let mut moved = 0;
+        for b in 0..self.blocks.len() {
+            for n in 0..self.blocks[b].body.len() {
+                let id = self.blocks[b].body[n];
+                let Op::Bin(Bin::UDiv | Bin::SDiv, numerator, denominator) = self.insts[id as usize].op else {
+                    continue;
+                };
+                if self.float_k(numerator) != Some(1.0) {
+                    continue;
+                }
+                let mut at = n;
+                while at > n.saturating_sub(16) {
+                    let prior = self.blocks[b].body[at - 1];
+                    if denominator == V::Inst(prior) {
+                        break;
+                    }
+                    let arithmetic = match &self.insts[prior as usize].op {
+                        Op::Bin(Bin::UDiv | Bin::SDiv, _, _) => false,
+                        Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Select(..) => true,
+                        Op::Call(f, _) => self.funcs[*f as usize].name == "dx.op.tertiary.f32",
+                        _ => false,
+                    };
+                    if !arithmetic {
+                        break;
+                    }
+                    at -= 1;
+                }
+                if at < n {
+                    self.blocks[b].body[at..=n].rotate_right(1);
+                    moved += 1;
+                }
+            }
+        }
+        if moved != 0 {
+            RECIPROCALS_MOVED.fetch_add(moved, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -3552,6 +3604,37 @@ impl Module {
     fn op_of(&self, v: V) -> Option<&Op> {
         let V::Inst(i) = v else { return None };
         Some(&self.insts[i as usize].op)
+    }
+
+    /// A previous legacy multiply can canonicalize zero before its product.
+    /// When a subsequent guarded multiply tests the result for zero anyway,
+    /// it can use the raw product of a normal, non-amplifying constant.
+    pub(in crate::emit) fn legacy_zero_product(&self, value: V) -> Option<V> {
+        let value = if let Some(&Op::Cast(Cast::Bitcast, bits)) = self.op_of(value)
+            && let Some(&Op::Cast(Cast::Bitcast, float)) = self.op_of(bits)
+        {
+            float
+        } else {
+            value
+        };
+        let &Op::Select(test, zero, raw) = self.op_of(value)? else { return None };
+        if self.float_k(zero)?.to_bits() != 0 {
+            return None;
+        }
+        let &Op::Cmp(pred::OEQ, a, b) = self.op_of(test)? else { return None };
+        let x = if self.float_k(a) == Some(0.0) {
+            b
+        } else if self.float_k(b) == Some(0.0) {
+            a
+        } else {
+            return None;
+        };
+        let &Op::Bin(Bin::Mul, a, b) = self.op_of(raw)? else { return None };
+        let constant = if a == x { b } else if b == x { a } else { return None };
+        let factor = self.float_k(constant)?;
+        // If an input is flushed to zero by the first comparison, the
+        // scaled value cannot become normal before the second comparison.
+        (factor.is_normal() && factor.abs() <= 1.0).then_some(raw)
     }
 
     /// The two host tables store dwords, which lowering may read as float

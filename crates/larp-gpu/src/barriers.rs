@@ -1703,30 +1703,31 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         && unsafe { list7.GetType() }
             == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
     if on_compute {
-        let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
-        let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
-        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
-        let mut count = 0;
-        if !g.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: g.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
-            };
-            count += 1;
+        thread_local! {
+            static COMPUTE: std::cell::RefCell<(Vec<Global>, Vec<Texture>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
         }
-        if !t.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_TEXTURE,
-                NumBarriers: t.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
-            };
-            count += 1;
-        }
-        // SAFETY: an open compute list; `g` and `t` outlive the call.
-        unsafe { list7.Barrier(&groups[..count]) };
-        return;
+        COMPUTE.with_borrow_mut(|(g, t)| {
+            g.extend(globals.iter().map(sanitize_compute_global));
+            t.extend(textures.iter().map(sanitize_compute_texture));
+            record_native(list7, g, t);
+            g.clear();
+            t.clear();
+            // Keep ordinary one- and two-entry batches warm without retaining
+            // memory from an unusually large title group on every worker.
+            if g.capacity() > 64 {
+                *g = Vec::new();
+            }
+            if t.capacity() > 64 {
+                *t = Vec::new();
+            }
+        });
+    } else {
+        record_native(list7, globals, textures);
     }
+}
+
+fn record_native(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1780,13 +1781,37 @@ fn only_identical_unsplit_waits_can_fold() {
 
 fn texture_run(batch: &Batch) -> bool {
     batch.globals.is_empty() && !batch.textures.is_empty() && batch.textures.iter().all(|t| {
-        t.flags == 0 && !t.sync.contains(&SYNC_SPLIT)
+        t.flags == 0 && t.sync.iter().all(|sync| sync & SYNC_SPLIT == 0)
     })
+}
+
+fn disjoint_subresources(a: [u32; 6], b: [u32; 6]) -> bool {
+    match (a[1] == 0, b[1] == 0) {
+        (true, true) => a[0] != ALL_SUBRESOURCES && b[0] != ALL_SUBRESOURCES && a[0] != b[0],
+        (false, false) => a.chunks_exact(2).zip(b.chunks_exact(2)).any(|(a, b)| {
+            a[1] != 0 && b[1] != 0
+                && (u64::from(a[0]) + u64::from(a[1]) <= u64::from(b[0])
+                    || u64::from(b[0]) + u64::from(b[1]) <= u64::from(a[0]))
+        }),
+        // Compare flat indices to ranges only with the resource's shape known.
+        _ => false,
+    }
 }
 
 fn can_join_textures(textures: &[Texture], next: &Batch) -> bool {
     texture_run(next) && textures.len() + next.textures.len() <= 64
-        && next.textures.iter().all(|t| textures.iter().all(|seen| seen.resource != t.resource))
+        && next.textures.iter().all(|t| textures.iter().all(|seen| {
+            seen.resource != t.resource || disjoint_subresources(seen.sub, t.sub)
+        }))
+}
+
+#[test]
+fn texture_runs_keep_overlapping_ranges_separate() {
+    assert!(disjoint_subresources([0, 1, 0, 1, 0, 1], [0, 1, 1, 1, 0, 1]));
+    assert!(!disjoint_subresources([0, 1, 0, 2, 0, 1], [0, 1, 1, 1, 0, 1]));
+    assert!(!disjoint_subresources(WHOLE, [1, 0, 0, 0, 0, 0]));
+    assert!(!disjoint_subresources([0, 1, 0, 1, 0, 1], [1, 0, 0, 0, 0, 0]));
+    assert!(disjoint_subresources([0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]));
 }
 
 #[test]
@@ -1809,10 +1834,12 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
     let mut saved = 0;
     let mut i = 0;
     let mut textures = Vec::new();
+    let merge_waits = barrier_merge_enabled();
+    let join_textures = barrier_batch_enabled();
     while let Some(batch) = batches.get(i) {
-        if i > 0 && barrier_batch_enabled() && duplicate_wait(&batches[i - 1], batch) {
+        if i > 0 && merge_waits && duplicate_wait(&batches[i - 1], batch) {
             saved += 1;
-        } else if barrier_batch_enabled() && texture_run(batch)
+        } else if join_textures && texture_run(batch)
             && batches.get(i + 1).is_some_and(|next| can_join_textures(&batch.textures, next))
         {
             textures.clear();

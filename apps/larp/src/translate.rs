@@ -572,18 +572,16 @@ fn check(
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
         t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
     }
-    // `LARP_EMIT_DUMP` with `--list`: every emitted shader as a file.
-    if t.list
-        && let Ok(dir) = std::env::var("LARP_EMIT_DUMP")
-    {
+    // A validated dump carries the validator signature needed for replay.
+    let dump_path = t.list.then(|| std::env::var("LARP_EMIT_DUMP").ok()).flatten().map(|dir| {
         let name: String = label()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        let _ = std::fs::write(
-            format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
-            &shader.dxil,
-        );
+        format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..])
+    });
+    if checks.validator.is_none() && let Some(path) = &dump_path {
+        let _ = std::fs::write(path, &shader.dxil);
     }
     if let Some((h, stub_ps)) = checks.host {
         let made = match shader.stage {
@@ -607,6 +605,9 @@ fn check(
     };
     match v.validate(&mut shader.dxil) {
         Ok(()) => {
+            if let Some(path) = dump_path {
+                let _ = std::fs::write(path, &shader.dxil);
+            }
             *counter(t, shader.stage, 2) += 1;
             if t.list {
                 t.lines.push(format!("{}  validated", label()));

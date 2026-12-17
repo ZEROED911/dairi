@@ -190,6 +190,14 @@ pub fn loop_report() -> bool {
 
 /// Use the host's float multiply for the legacy multiply family.
 const FAST_MUL_LEGACY: u32 = 256;
+const PRECISE_UAV_FENCES: u32 = 16_384;
+const FOLD_LEGACY_ZERO: u32 = 32_768;
+
+/// The exact lowering rewrites taken since process start.
+pub fn exact_lowering_totals() -> [u64; 3] {
+    let [fences, zeros] = lower::exact_lowering_totals();
+    [fences, zeros, bitcode::opt::reciprocals_moved()]
+}
 
 /// Enable LLVM/DXIL fast-math flags (`fast`) on f32 arithmetic and lower
 /// f32/f16 max/min, med3, fract, f32-to-f16, and mad/mac to direct hardware
@@ -220,6 +228,9 @@ pub(crate) const FAST_FP: u32 = 512;
 ///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
 ///   interval scan loop rewriting.
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
+///   16384 UAV fences only where work can reach the barrier since a prior fence.
+///   32768 remove consumed legacy multiply zero guards.
+///   65536 schedule independent reciprocals earlier.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -237,7 +248,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
+    let all = bitcode::opt::ALL | bitcode::opt::EARLY_RECIPROCALS | FAST_MUL_LEGACY | FAST_FP | PRECISE_UAV_FENCES | FOLD_LEGACY_ZERO;
     parsed.map_or(all, |n| n & all)
 }
 
