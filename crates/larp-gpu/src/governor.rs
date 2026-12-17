@@ -13,24 +13,21 @@
 //!   the frame waits on), near-frame (ours that the next frame needs soon:
 //!   the list workers) and background (streaming ahead, pipelines built
 //!   ahead, upload release).
-//! * A thread of its own (`larp-governor`) reads, ten times a second, how
-//!   many processors are idle (the system's idle time), and once a second
-//!   how many processors the frame-critical threads used ([`demand`], their
-//!   processor time over the second, rounded up), and the background ones.
-//! * A background worker, between two pieces of work, asks [`pace`]: while
-//!   the submission is being prepared and fewer processors are idle than
-//!   the frame-critical threads use, or the worker is past
-//!   [`workers_for`] (the processors left after frame-critical work), it parks
-//!   briefly. Preparation ending or a new demand read lets it check again.
-//!   Work the title already waits for never parks here.
+//! * A thread of its own samples system idle time and the registered threads.
+//!   Recent frame and recording demand reserves processors across prep bursts.
+//! * Between jobs, background workers outside the current capacity park during
+//!   submission prep. They recheck when prep ends, storage demand arrives, or
+//!   processor capacity improves. Jobs the title is waiting on bypass pacing.
 //! * Every five seconds the governor reports CPU time, waits and wakeups.
 //!
 //! `DAIRI_GOVERNOR=0` turns the waits off (the measure and the line stay).
 //! `DAIRI_GOVERNOR_WAKE=0` restores the single scheduler yield.
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::collections::HashMap;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 /// What a thread is to the frame.
@@ -51,19 +48,29 @@ pub const YIELD_MOST: Duration = Duration::from_millis(4);
 /// Threads registered at most; past it a thread is not measured.
 const MOST: usize = 1024;
 
-/// Between two readings of idle processors.
-const LOOK: Duration = Duration::from_millis(100);
+const LOOK: Duration = Duration::from_millis(200);
+const DEMAND_SAMPLES: usize = 5;
 
-static REGISTRY: Mutex<Vec<(u32, Class)>> = Mutex::new(Vec::new());
+static REGISTRATIONS: Mutex<Option<SyncSender<ThreadSample>>> = Mutex::new(None);
+static TITLE: [AtomicU32; MOST] = [const { AtomicU32::new(0) }; MOST];
 
-thread_local! {
-    static MINE: Cell<Option<Class>> = const { Cell::new(None) };
+/// One coherent snapshot of available processors (tenths) and frame demand.
+static CPU_LOAD: AtomicU64 = AtomicU64::new(u32::MAX as u64);
+
+fn cpu_load() -> (u32, u32) {
+    let snapshot = CPU_LOAD.load(Relaxed);
+    (snapshot as u32, (snapshot >> 32) as u32)
 }
 
-/// Processors idle in the last [`LOOK`], tenths.
-static FREE_TENTHS: AtomicU32 = AtomicU32::new(u32::MAX);
-/// Processors the frame-critical threads used in the last second, rounded up.
-static DEMAND: AtomicU32 = AtomicU32::new(0);
+fn publish_load(free: u32, demand: u32) {
+    let old = CPU_LOAD.swap((u64::from(demand) << 32) | u64::from(free), Relaxed);
+    let (old_free, old_demand) = (old as u32, (old >> 32) as u32);
+    let shortfall = |free: u32, demand: u32| demand.saturating_mul(10).saturating_sub(free).div_ceil(10);
+    if demand < old_demand || shortfall(free, demand) < shortfall(old_free, old_demand) {
+        WAKE.ended();
+    }
+}
+
 /// Yields, their microseconds, the longest one, those the end of the
 /// preparing woke; for the five-second line (taken) and the session (kept).
 static YIELDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -102,8 +109,6 @@ pub(crate) fn window_focus(hwnd: *mut std::ffi::c_void, message: u32) {
         changed(hwnd as usize, message == WM_SETFOCUS);
     }
 }
-static STARTED: AtomicBool = AtomicBool::new(false);
-
 fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::enabled_by_default("DAIRI_GOVERNOR"))
@@ -115,35 +120,50 @@ fn cpus() -> u32 {
 
 /// Registers the calling thread, once (a second call changes its class).
 pub fn register(class: Class) {
-    MINE.with(|m| m.set(Some(class)));
     // SAFETY: a plain query of the calling thread.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-    put(id, class);
-    start();
-}
-
-/// A thread the title's image made (the layer's `CreateThread`): frame-critical.
-pub fn note_title_thread(id: u32) {
-    if id != 0 {
-        put(id, Class::FrameCritical);
-        TITLE.lock().unwrap_or_else(|e| e.into_inner()).push(id);
-        start();
+    if let Some(thread) = ThreadSample::open(id, class) {
+        put(thread);
     }
 }
 
-static TITLE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// A thread the title's image made (the layer's `CreateThread`): frame-critical.
+pub fn note_title_thread(thread: BorrowedHandle<'_>) {
+    use windows_sys::Win32::Foundation::DuplicateHandle;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetThreadId, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE};
+    // SAFETY: the borrowed handle stays open while we query and duplicate it.
+    let (id, handle) = unsafe {
+        let id = GetThreadId(thread.as_raw_handle());
+        let process = GetCurrentProcess();
+        let mut handle = std::ptr::null_mut();
+        if id == 0 || DuplicateHandle(
+            process, thread.as_raw_handle(), process, &mut handle,
+            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE, 0, 0,
+        ) == 0 {
+            return;
+        }
+        (id, OwnedHandle::from_raw_handle(handle))
+    };
+    put(ThreadSample::new(id, Class::FrameCritical, true, handle));
+}
 
 /// Whether the title's image made the thread (for the hitch lines' names).
 pub(crate) fn is_title_thread(id: u32) -> bool {
-    TITLE.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+    id != 0 && TITLE.iter().any(|slot| slot.load(Relaxed) == id)
 }
 
-fn put(id: u32, class: Class) {
-    let mut r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = r.iter_mut().find(|e| e.0 == id) {
-        entry.1 = class;
-    } else if r.len() < MOST {
-        r.push((id, class));
+fn put(thread: ThreadSample) {
+    let mut registrations = REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if registrations.is_none() {
+        let (send, receive) = sync_channel(MOST);
+        if std::thread::Builder::new().name("larp-governor".into()).spawn(move || run(receive)).is_err() {
+            return;
+        }
+        *registrations = Some(send);
+    }
+    if let Some(send) = registrations.as_ref() {
+        // Keep registrations bounded even if the sampler is descheduled.
+        let _ = send.try_send(thread);
     }
 }
 
@@ -155,14 +175,14 @@ pub fn workers_for(cpus: u32, demand: u32, configured: usize) -> usize {
 
 /// The same, as measured now.
 pub fn allowed_workers(configured: usize) -> usize {
-    workers_for(cpus(), DEMAND.load(Relaxed), configured)
+    workers_for(cpus(), cpu_load().1, configured)
 }
 
-/// Whether a background worker waits: only while the submission is being
-/// prepared, and then if it is past the workers allowed or fewer
-/// processors are idle than the frame-critical threads use.
+/// Stay within the pool's capacity and park one additional worker for each
+/// processor the frame needs beyond the measured idle capacity.
 pub fn should_yield(preparing: bool, free_tenths: u32, demand: u32, worker: usize, allowed: usize) -> bool {
-    preparing && (worker >= allowed || free_tenths < demand.saturating_mul(10))
+    let shortfall = demand.saturating_mul(10).saturating_sub(free_tenths).div_ceil(10);
+    preparing && worker >= allowed.saturating_sub(shortfall as usize)
 }
 
 /// From a background worker between two pieces of work: `worker` is its
@@ -178,13 +198,8 @@ pub fn pace_until(worker: usize, configured: usize, stop: impl Fn() -> bool) {
         return;
     }
     let ask = || {
-        !stop() && should_yield(
-            crate::host::preparing(),
-            FREE_TENTHS.load(Relaxed),
-            DEMAND.load(Relaxed),
-            worker,
-            allowed_workers(configured),
-        )
+        let (free, demand) = cpu_load();
+        !stop() && should_yield(crate::host::preparing(), free, demand, worker, workers_for(cpus(), demand, configured))
     };
     if !ask() {
         return;
@@ -335,35 +350,65 @@ pub(crate) fn summary() -> [u64; 11] {
     std::array::from_fn(|i| SESSION[i].load(Relaxed))
 }
 
-fn start() {
-    if STARTED.swap(true, Relaxed) {
-        return;
+struct ThreadSample {
+    id: u32,
+    class: Class,
+    title: bool,
+    handle: OwnedHandle,
+    last_cpu: Option<u64>,
+    profile_us: u64,
+    name: Option<String>,
+}
+
+impl ThreadSample {
+    fn open(id: u32, class: Class) -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE};
+        // SAFETY: OpenThread returns a handle owned by this caller on success.
+        let handle = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE, 0, id) };
+        if handle.is_null() {
+            return None;
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Some(Self::new(id, class, false, handle))
     }
-    if std::thread::Builder::new().name("larp-governor".into()).spawn(run).is_err() {
-        STARTED.store(false, Relaxed);
+
+    fn new(id: u32, class: Class, title: bool, handle: OwnedHandle) -> Self {
+        let last_cpu = cpu_us(&handle);
+        Self { id, class, title, handle, last_cpu, profile_us: 0, name: None }
+    }
+
+    fn exited(&self) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: the owned, synchronizable thread handle stays open for the call.
+        (unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) }) == WAIT_OBJECT_0
+    }
+
+    fn read(&mut self) -> u64 {
+        let now = cpu_us(&self.handle);
+        let before = std::mem::replace(&mut self.last_cpu, now);
+        now.zip(before).map_or(0, |(now, before)| now.saturating_sub(before))
+    }
+
+    fn report(&mut self, pools: &mut CpuPools) {
+        let us = std::mem::take(&mut self.profile_us);
+        if us != 0 {
+            let name = self.name.get_or_insert_with(|| thread_name(&self.handle));
+            record_cpu(pools, name, us);
+        }
     }
 }
 
-/// A thread's processor time so far, in microseconds (0 if it is gone).
-fn cpu_us(id: u32) -> u64 {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows_sys::Win32::System::Threading::{GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
-    // SAFETY: a handle opened and closed here; plain queries.
-    unsafe {
-        let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id);
-        if handle.is_null() {
-            return 0;
-        }
-        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-        let (mut a, mut b, mut kernel, mut user) = (zero, zero, zero, zero);
-        let ok = GetThreadTimes(handle, &mut a, &mut b, &mut kernel, &mut user) != 0;
-        CloseHandle(handle);
-        if !ok {
-            return 0;
-        }
-        let t = |f: FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
-        (t(kernel) + t(user)) / 10
-    }
+/// The thread's processor time in microseconds, including a valid zero.
+fn cpu_us(handle: &OwnedHandle) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetThreadTimes;
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the handle is owned, and all four output structures are valid.
+    let ok = unsafe { GetThreadTimes(handle.as_raw_handle(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = |f: FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+    (ok != 0).then(|| (ticks(kernel) + ticks(user)) / 10)
 }
 
 /// The system's idle and wall time so far, 100 ns.
@@ -383,55 +428,84 @@ pub fn demand_of(used_us: u64, wall_us: u64) -> u32 {
     if wall_us == 0 { 0 } else { used_us.div_ceil(wall_us) as u32 }
 }
 
-fn run() {
-    let mut last: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+fn run(registrations: Receiver<ThreadSample>) {
+    let profile = cpu_profile_wanted();
+    let short_samples = crate::enabled_by_default("DAIRI_GOVERNOR_SAMPLER");
+    let mut threads: [Option<ThreadSample>; MOST] = std::array::from_fn(|_| None);
+    let mut by_pool = CpuPools::new();
+    let logical_cpus = cpus();
     let mut idle_before = idle_now();
     let mut look_at = Instant::now();
-    let mut second = Instant::now();
-    let mut five = Instant::now();
+    let mut last_sample = look_at;
+    let mut five = look_at;
     let mut by_class_5s = [0u64; 3];
-    let mut by_thread_5s: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
-    let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    let mut demand_history = [0; DEMAND_SAMPLES];
+    let mut demand_index = 0;
+    let mut free = u32::MAX;
     loop {
         std::thread::sleep(LOOK);
-        if let (Some(before), Some(now)) = (idle_before, idle_now()) {
-            let wall = look_at.elapsed().as_nanos() as u64 / 100;
-            if wall > 0 {
-                FREE_TENTHS.store((now.saturating_sub(before) * 10 / wall) as u32, Relaxed);
-            }
-            idle_before = Some(now);
+        let now = Instant::now();
+        if logical_cpus <= 64 {
+            // GetSystemTimes covers only the calling processor group on larger machines.
+            let idle = idle_now();
+            let wall = (now - look_at).as_nanos() as u64 / 100;
+            free = idle.zip(idle_before).filter(|_| wall != 0).map_or(u32::MAX, |(end, start)| {
+                (end.saturating_sub(start) * 10 / wall).min(u64::from(logical_cpus) * 10) as u32
+            });
+            idle_before = idle;
         }
-        look_at = Instant::now();
-        if second.elapsed() < Duration::from_secs(1) {
+        look_at = now;
+        let wall = now - last_sample;
+        if !short_samples && wall < Duration::from_secs(1) {
+            publish_load(free, cpu_load().1);
             continue;
         }
-        let wall_us = second.elapsed().as_micros() as u64;
-        second = Instant::now();
-        let threads: Vec<(u32, Class)> = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        last_sample = now;
+
         let mut by_class = [0u64; 3];
-        let mut gone = Vec::new();
-        for (id, class) in threads {
-            let now = cpu_us(id);
-            if now == 0 {
-                gone.push(id);
-                continue;
+        for (slot, entry) in threads.iter_mut().enumerate() {
+            let Some(thread) = entry else { continue };
+            let exited = thread.exited();
+            let cpu = thread.read();
+            by_class[thread.class as usize] += cpu;
+            if profile {
+                thread.profile_us += cpu;
             }
-            let before = last.insert(id, now).unwrap_or(now);
-            by_class[class as usize] += now.saturating_sub(before);
-            if cpu_profile_wanted() {
-                *by_thread_5s.entry(id).or_default() += now.saturating_sub(before);
-            }
-        }
-        if !gone.is_empty() {
-            REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| !gone.contains(&e.0));
-            for id in &gone {
-                last.remove(id);
-                names.remove(id);
+            if exited {
+                thread.report(&mut by_pool);
+                TITLE[slot].store(0, Relaxed);
+                *entry = None;
             }
         }
-        DEMAND.store(demand_of(by_class[Class::FrameCritical as usize], wall_us), Relaxed);
+        // Bound the drain even when more producers refill the queue concurrently.
+        for incoming in registrations.try_iter().take(MOST) {
+            if let Some((slot, entry)) = threads.iter_mut().enumerate()
+                .find(|(_, entry)| entry.as_ref().is_some_and(|thread| thread.id == incoming.id))
+            {
+                let thread = entry.as_mut().unwrap();
+                thread.class = incoming.class;
+                thread.title |= incoming.title;
+                if thread.title {
+                    TITLE[slot].store(thread.id, Relaxed);
+                }
+            } else if let Some((slot, entry)) = threads.iter_mut().enumerate().find(|(_, entry)| entry.is_none()) {
+                if incoming.title {
+                    TITLE[slot].store(incoming.id, Relaxed);
+                }
+                *entry = Some(incoming);
+            }
+        }
+
+        let frame = by_class[Class::FrameCritical as usize];
+        let near = by_class[Class::NearFrame as usize];
+        let used = if short_samples { frame + near } else { frame };
+        let demand = demand_of(used, wall.as_micros() as u64).min(logical_cpus);
+        demand_history[demand_index] = demand;
+        demand_index = (demand_index + 1) % DEMAND_SAMPLES;
+        let demand = if short_samples { demand_history.into_iter().max().unwrap_or(0) } else { demand };
+        publish_load(free, demand);
         SESSION[2].fetch_add(by_class[Class::Background as usize] / 1000, Relaxed);
-        SESSION[3].fetch_add(by_class[Class::FrameCritical as usize] / 1000, Relaxed);
+        SESSION[3].fetch_add(frame / 1000, Relaxed);
         for k in 0..3 {
             by_class_5s[k] += by_class[k];
         }
@@ -445,8 +519,9 @@ fn run() {
                 background_cpu_ms = by_class_5s[Class::Background as usize] / 1000,
                 frame_cpu_ms = by_class_5s[Class::FrameCritical as usize] / 1000,
                 near_frame_cpu_ms = by_class_5s[Class::NearFrame as usize] / 1000,
-                demand_cpus = DEMAND.load(Relaxed),
-                free_cpus = format_args!("{:.1}", FREE_TENTHS.load(Relaxed) as f32 / 10.0),
+                demand_cpus = demand,
+                free_cpus = format_args!("{:.1}", free.min(logical_cpus * 10) as f32 / 10.0),
+                idle_sample_valid = free != u32::MAX,
                 yields,
                 yield_ms = format_args!("{:.1}", yield_us as f64 / 1e3),
                 longest_yield_ms = format_args!("{:.1}", longest as f64 / 1e3),
@@ -456,12 +531,11 @@ fn run() {
                 "governor: the last 5 s"
             );
             by_class_5s = [0; 3];
-            if cpu_profile_wanted() {
-                let named = by_thread_5s.drain().map(|(id, us)| {
-                    let name = names.entry(id).or_insert_with(|| thread_name(id)).clone();
-                    (name, us)
-                });
-                let groups = cpu_by_name(named);
+            if profile {
+                for thread in threads.iter_mut().flatten() {
+                    thread.report(&mut by_pool);
+                }
+                let groups = sorted_pools(&mut by_pool);
                 let total_ms: u64 = groups.iter().map(|g| g.1).sum::<u64>() / 1000;
                 let top: Vec<String> = groups
                     .iter()
@@ -482,11 +556,7 @@ fn run() {
 /// Whether the governor's thread adds the CPU profile line: on unless
 /// `DAIRI_CPU_PROFILE=0`.
 ///
-/// Cost, stated: none on the game's threads. The governor's own thread
-/// already reads each registered thread's processor time once a second;
-/// the profile keeps those figures by thread and, once per thread, reads
-/// its name (`GetThreadDescription` on a handle of that thread alone, no
-/// process-wide lock).
+/// Naming and aggregation run on the sampler using its existing handles.
 fn cpu_profile_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::enabled_by_default("DAIRI_CPU_PROFILE"))
@@ -496,19 +566,14 @@ fn cpu_profile_wanted() -> bool {
 const CPU_PROFILE_TOP: usize = 14;
 
 /// A thread's name (`SetThreadDescription`), or `thread` if it has none.
-fn thread_name(id: u32) -> String {
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
-    use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
-    // SAFETY: a handle opened and closed here; the name the system gave
-    // is read up to its terminator and freed.
+fn thread_name(handle: &OwnedHandle) -> String {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::System::Threading::GetThreadDescription;
+    // SAFETY: the owned handle stays open; the name the system gave is read
+    // up to its terminator and freed.
     unsafe {
-        let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id);
-        if handle.is_null() {
-            return "thread".to_owned();
-        }
         let mut text: *mut u16 = std::ptr::null_mut();
-        let ok = GetThreadDescription(handle, &mut text) >= 0;
-        CloseHandle(handle);
+        let ok = GetThreadDescription(handle.as_raw_handle(), &mut text) >= 0;
         if !ok || text.is_null() {
             return "thread".to_owned();
         }
@@ -526,23 +591,33 @@ fn pool_of(name: &str) -> &str {
     if cut.is_empty() { name } else { cut }
 }
 
-/// Processor time by pool, most first: the pool's name, microseconds and
-/// threads.
-fn cpu_by_name(threads: impl Iterator<Item = (String, u64)>) -> Vec<(String, u64, u32)> {
-    let mut pools: std::collections::HashMap<String, (u64, u32)> = std::collections::HashMap::new();
-    for (name, us) in threads {
-        let pool = pools.entry(pool_of(&name).to_owned()).or_default();
-        pool.0 += us;
-        pool.1 += 1;
-    }
-    let mut pools: Vec<(String, u64, u32)> = pools.into_iter().map(|(name, (us, n))| (name, us, n)).collect();
-    pools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    pools
+type CpuPools = HashMap<String, (u64, u32)>;
+
+fn record_cpu(pools: &mut CpuPools, name: &str, us: u64) {
+    let name = pool_of(name);
+    let totals = if let Some(totals) = pools.get_mut(name) {
+        totals
+    } else {
+        // A burst of short-lived, uniquely named threads cannot grow the profile without bound.
+        let key = if pools.len() < MOST { name } else { "thread" };
+        pools.entry(key.to_owned()).or_default()
+    };
+    totals.0 += us;
+    totals.1 += 1;
+}
+
+/// Processor time by pool, most first: the pool's name, microseconds and threads.
+fn sorted_pools(pools: &mut CpuPools) -> Vec<(String, u64, u32)> {
+    let mut groups: Vec<_> = pools.drain().map(|(name, (us, n))| (name, us, n)).collect();
+    groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    groups
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn threads_of_one_pool_add_up_under_its_name() {
@@ -553,7 +628,11 @@ mod tests {
             ("larp-thin-3".to_owned(), 9_000),
             ("larp-thin-1".to_owned(), 2_000),
         ];
-        let pools = cpu_by_name(threads.into_iter());
+        let mut pools = CpuPools::new();
+        for (name, us) in threads {
+            record_cpu(&mut pools, &name, us);
+        }
+        let pools = sorted_pools(&mut pools);
         assert_eq!(pools[0], ("larp-thin".to_owned(), 11_000, 2));
         assert_eq!(pools[1], ("worker".to_owned(), 10_000, 2));
         assert_eq!(pools[2], ("larp-governor".to_owned(), 100, 1));
@@ -571,11 +650,42 @@ mod tests {
                 unsafe { SetThreadDescription(GetCurrentThread(), wide.as_ptr()) };
                 // SAFETY: a plain query of the calling thread.
                 let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-                assert_eq!(thread_name(id), "profile-name-check 3");
+                let thread = ThreadSample::open(id, Class::Background).unwrap();
+                assert_eq!(thread_name(&thread.handle), "profile-name-check 3");
             })
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn a_suspended_thread_has_zero_cpu_and_is_still_registered_as_live() {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, CreateThread, ResumeThread, WaitForSingleObject};
+
+        unsafe extern "system" fn finish(_: *mut std::ffi::c_void) -> u32 { 0 }
+
+        let mut id = 0;
+        // SAFETY: a native thread with a static entry point and no argument.
+        let raw = unsafe {
+            CreateThread(std::ptr::null(), 0, Some(finish), std::ptr::null(), CREATE_SUSPENDED, &mut id)
+        };
+        assert!(!raw.is_null());
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut thread = ThreadSample::new(id, Class::FrameCritical, true, handle);
+        let before_resume = thread.last_cpu;
+        let was_alive = !thread.exited();
+        // SAFETY: the owned handle names the thread just created.
+        let (resumed, finished) = unsafe {
+            (ResumeThread(raw), WaitForSingleObject(raw, 5000))
+        };
+        assert_eq!(resumed, 1);
+        assert_eq!(finished, WAIT_OBJECT_0);
+        assert_eq!(before_resume, Some(0));
+        assert!(was_alive);
+        assert!(thread.exited());
+        thread.read();
+        assert!(thread.last_cpu.is_some());
     }
 
     #[test]
@@ -593,8 +703,10 @@ mod tests {
         assert!(!should_yield(false, 0, 8, 9, 1));
         // Preparing, plenty idle, within the allowed: no.
         assert!(!should_yield(true, 60, 4, 0, 4));
-        // Preparing, 2.5 idle, the frame uses 4: yes.
-        assert!(should_yield(true, 25, 4, 0, 4));
+        // A deficit of 1.5 processors parks two out of four workers.
+        assert!(!should_yield(true, 25, 4, 1, 4));
+        assert!(should_yield(true, 25, 4, 2, 4));
+        assert!(should_yield(true, 0, 4, 0, 4));
         // Preparing, past the allowed workers: yes.
         assert!(should_yield(true, 60, 4, 4, 4));
     }

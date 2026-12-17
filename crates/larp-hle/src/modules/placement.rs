@@ -1272,8 +1272,9 @@ pub extern "system" fn CreateThread(
     if !thread.is_null() {
         // Frame-critical to the CPU governor, and named \"title\" in the
         // hitch lines when the title gives it no name.
-        let thread_id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
-        larp_gpu::governor::note_title_thread(thread_id);
+        use std::os::windows::io::BorrowedHandle;
+        // SAFETY: CreateThread succeeded and the caller still owns the handle.
+        larp_gpu::governor::note_title_thread(unsafe { BorrowedHandle::borrow_raw(thread) });
     }
     if thread.is_null() {
         if let Some(wrapped) = wrapped {
