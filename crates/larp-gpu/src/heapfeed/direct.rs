@@ -1,8 +1,8 @@
-//! `LARP_HEAP_DIRECT=1` (opt-in, default off; LarpCity #5707, after Nipeno's
-//! `RicerBoy/DropItLikeItsHot#289` design): the fed heap's card buffer in
-//! card memory the CPU maps (GPU_UPLOAD, `Shadow::fed_copy`), and an
-//! announcement written into it in place where that is as safe as the
-//! queued copy it replaces.
+//! `DAIRI_HEAP_DIRECT` (default on where GPU upload heaps can be mapped).
+//! Sharded producers keep their snapshots in cached RAM. The submitter
+//! streams an eligible batch directly to mapped memory, in the same order,
+//! using the same coalescing as the copy path. Other batches stay queued.
+//! Single-lock producers can write in place at announcement instead.
 //!
 //! The queued copy (`Feed::queue`) puts the bytes up on the copy queue just
 //! ahead of the next submission, and every submission waits for the copy
@@ -46,11 +46,14 @@
 //! older releases the runtime has none, and the heap is fed through the copy
 //! queue whatever the switch says).
 //!
-//! Local adaptation: announcements travel the single-lock feed path while in
-//! use (never the shard path), so every queue, mark and cut meets under the
-//! feed's lock exactly as above. The write-combining drain after bytes land
-//! uses an `SFENCE` on x86-64 (cheaper than a full `SeqCst` fence); other
-//! architectures keep the `SeqCst` fence.
+//! No list retains a complete read set outside diagnostics. A second
+//! submission can still be reading the bytes after their first viewer
+//! finishes. Require *all* previous cuts retired before writing in place.
+//! Never wait for retirement on this path.
+//!
+//! In sharded mode only the submitter writes to the map. Its two drains
+//! within one submission are ordered by LAST_SEND as well as CUT. In
+//! single-lock mode every queue, mark and cut meets under the feed lock.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
@@ -59,16 +62,20 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
-/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
-/// upload heaps fall back to the copy queue regardless. Read once.
+fn enabled(value: Option<&str>) -> bool {
+    value.is_none_or(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("auto")
+    })
+}
+
+/// Try the mapped heap by default. Failure to create or map it leaves
+/// the normal copy path in use.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
+        let value = std::env::var_os("DAIRI_HEAP_DIRECT").or_else(|| std::env::var_os("LARP_HEAP_DIRECT"));
+        enabled(value.as_ref().map(|v| v.to_str().unwrap_or_default()))
     })
 }
 
@@ -85,8 +92,11 @@ const PENDING: u64 = u64::MAX;
 /// `direct`, with submissions up to `cut` cut and up to `finished` done.
 pub(crate) fn may_write(copy: u64, direct: u64, finished: u64, cut: u64) -> bool {
     let copy_landed = copy <= finished;
-    let seen_in_flight = direct > finished && direct <= cut;
-    copy_landed && !seen_in_flight
+    // Every previous cut must be complete, not just the first one.
+    // The only unretired mark allowed is another write for the same
+    // not-yet-cut submission.
+    let same_batch = direct == cut.saturating_add(1);
+    copy_landed && cut <= finished && (direct <= finished || same_batch)
 }
 
 /// Why a range may not be written in place ([`Marks::check`]).
@@ -171,6 +181,51 @@ impl Marks {
 }
 
 static MARKS: OnceLock<Marks> = OnceLock::new();
+// Under the submission lock. A queued early drain can still be writing
+// even if every previous submission has completed.
+static LAST_SEND: AtomicU64 = AtomicU64::new(0);
+static TOTAL_RANGES: AtomicU64 = AtomicU64::new(0);
+static TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+static TOTAL_BATCHES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn totals() -> [u64; 4] {
+    [u64::from(in_use()), TOTAL_RANGES.load(Relaxed), TOTAL_BYTES.load(Relaxed), TOTAL_BATCHES.load(Relaxed)]
+}
+
+fn batch_safe(queued: bool, sent: u64, cut: u64, finished: u64) -> bool {
+    !queued && sent <= finished && cut <= finished
+}
+
+/// Called from the only writer in sharded mode, under the submission lock.
+/// Neither other producers (which only stage snapshots), nor later
+/// submissions can touch the map during this drain.
+pub(super) fn batch_allowed(queued: bool) -> bool {
+    batch_safe(queued, LAST_SEND.load(Relaxed), cut_now(), crate::host::finished())
+}
+
+pub(super) fn staged(ranges: usize, bytes: u64, pending: bool) {
+    let i = if pending { 2 } else { 4 };
+    COUNTS[i].fetch_add(ranges as u64, Relaxed);
+    COUNTS[i + 1].fetch_add(bytes, Relaxed);
+}
+
+pub(super) fn copies_issued(number: u64) {
+    LAST_SEND.store(number, Relaxed);
+}
+
+/// The submission lock is still held, so no write epoch is needed here.
+pub(super) fn batch_written(ranges: usize, bytes: u64) {
+    drain();
+    count_written(ranges as u64, bytes);
+    TOTAL_BATCHES.fetch_add(1, Relaxed);
+}
+
+fn count_written(ranges: u64, bytes: u64) {
+    COUNTS[0].fetch_add(ranges, Relaxed);
+    COUNTS[1].fetch_add(bytes, Relaxed);
+    TOTAL_RANGES.fetch_add(ranges, Relaxed);
+    TOTAL_BYTES.fetch_add(bytes, Relaxed);
+}
 
 /// The newest host submission past its cut ([`cut_locked`]). Set under the
 /// feed's lock.
@@ -250,8 +305,7 @@ pub(super) fn may(from: usize, to: usize) -> bool {
 /// Heap offsets `[from, to)` are to be written in place: marked, under the
 /// feed's lock.
 pub(super) fn wrote(from: usize, to: usize) {
-    COUNTS[0].fetch_add(1, Relaxed);
-    COUNTS[1].fetch_add((to - from) as u64, Relaxed);
+    count_written(1, (to - from) as u64);
     if let Some(m) = MARKS.get() {
         m.wrote(from, to, CUT.load(Relaxed));
     }
@@ -286,6 +340,11 @@ pub(super) fn writing(n: usize) -> u64 {
 /// only the CPU's WC stores must land before the GPU is told), a `SeqCst`
 /// fence elsewhere.
 pub(super) fn written(epoch: u64, n: usize) {
+    drain();
+    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+}
+
+pub(super) fn drain() {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: `SFENCE` only orders the CPU's own stores; no memory is
     // touched.
@@ -294,7 +353,6 @@ pub(super) fn written(epoch: u64, n: usize) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -368,7 +426,7 @@ pub(super) fn line(frames: f64) {
     }
     let all = c[0] + c[2] + c[4];
     tracing::info!(
-        "the fed graphics heap written in place (LARP_HEAP_DIRECT=1) per frame: {:.0} ranges ({:.2} MB); \
+        "the fed graphics heap written in place (DAIRI_HEAP_DIRECT=1) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
          the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",
         c[0] as f64 / frames,
@@ -386,12 +444,50 @@ mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
 
     #[test]
+    fn auto_mode_respects_explicit_opt_out_and_capability() {
+        for value in [None, Some("1"), Some(" on "), Some("TRUE"), Some("auto")] {
+            assert!(super::enabled(value));
+        }
+        for value in ["0", "off", "false", "unspecified", ""] {
+            assert!(!super::enabled(Some(value)));
+        }
+        assert!(!mapped_heap_allowed(false));
+    }
+
+    #[test]
+    fn a_merged_or_padded_copy_must_reserve_both_stripes() {
+        let m = Marks::new(2 * SPAN);
+        m.sent([(0, 2 * SPAN as u64)].into_iter(), 1);
+        m.queued(SPAN - 32, SPAN - 2);
+        m.queued(SPAN - 2, SPAN + 4);
+        assert_eq!(m.check(SPAN, SPAN + 1, 1, 1), Verdict::CopyPending);
+        m.sent([((SPAN - 32) as u64, 36)].into_iter(), 2);
+        assert_eq!(m.check(SPAN, SPAN + 1, 1, 2), Verdict::CopyPending);
+        assert_eq!(m.check(SPAN, SPAN + 1, 2, 2), Verdict::InPlace);
+    }
+
+    #[test]
+    fn a_retired_first_viewer_does_not_prove_later_readers_are_done() {
+        assert!(!may_write(1, 3, 3, 4));
+        assert!(!may_write(1, 0, 3, 4));
+        assert!(may_write(1, 3, 4, 4));
+    }
+
+    #[test]
+    fn an_early_copy_blocks_a_late_direct_drain_even_before_the_cut() {
+        assert!(!super::batch_safe(true, 0, 0, 0));
+        assert!(!super::batch_safe(false, 8, 7, 7));
+        assert!(!super::batch_safe(false, 8, 9, 8));
+        assert!(super::batch_safe(false, 8, 9, 9));
+    }
+
+    #[test]
     fn a_pending_copy_keeps_the_stripe_queued() {
         // Copy cut by submission 10; 9 finished: not yet run.
         assert!(!may_write(10, 0, 9, 9));
         assert!(!may_write(10, 0, 9, 12));
         // 10 finished: the copy has run.
-        assert!(may_write(10, 0, 10, 12));
+        assert!(may_write(10, 0, 10, 10));
         // Not cut yet: never landed, whatever has finished.
         assert!(!may_write(PENDING, 0, u64::MAX - 1, u64::MAX - 1));
     }
@@ -403,13 +499,13 @@ mod tests {
         // Not yet cut (waiting in submit-ahead's line, say): more writes for it are fine.
         assert!(may_write(0, 7, 6, 6));
         // Finished: fine.
-        assert!(may_write(0, 7, 7, 9));
+        assert!(may_write(0, 7, 7, 7));
     }
 
     #[test]
     fn untouched_stripes_are_written_in_place() {
         assert!(may_write(0, 0, 0, 0));
-        assert!(may_write(3, 2, 5, 8));
+        assert!(may_write(3, 2, 5, 5));
     }
 
     #[test]
@@ -448,10 +544,10 @@ mod tests {
         assert_eq!(m.check(0, 30, 7, 7), Verdict::InPlace);
         // 8 cut and running: queued.
         assert_eq!(m.check(0, 30, 7, 8), Verdict::InFlight);
-        // The other stripe is free.
-        assert_eq!(m.check(SPAN, SPAN + 30, 7, 8), Verdict::InPlace);
+        // Even the other stripe could be read by a later list.
+        assert_eq!(m.check(SPAN, SPAN + 30, 7, 8), Verdict::InFlight);
         // 8 finished.
-        assert_eq!(m.check(0, 30, 8, 9), Verdict::InPlace);
+        assert_eq!(m.check(0, 30, 8, 8), Verdict::InPlace);
         // A copy queued meanwhile wins over the in-flight reason.
         m.wrote(10, 20, 9);
         m.queued(0, 4);
