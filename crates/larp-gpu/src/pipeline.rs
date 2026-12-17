@@ -307,12 +307,19 @@ impl Shader {
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+                // The focused mode captures only ranked programs and the paired vertex.
+                // Leave the full diagnostic mode and its location under explicit control.
+                let full = std::env::var_os("LARP_SHADER_SAVE");
+                let focused = std::env::var_os("DAIRI_HOT_SHADER_SAVE").filter(|_| {
+                    include_str!("../../../tools/bench/hot-shaders.txt")
+                        .lines().any(|hash| hash == self.hash)
+                });
+                if let Some(dir) = full.or(focused) {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
+                    if let Ok(t) = &done && !without {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
                 }
