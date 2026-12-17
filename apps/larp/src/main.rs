@@ -251,6 +251,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    larp_gpu::framehistory::set_log_stats(larp_core::logging::stats);
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(build = std::hint::black_box(BUILD_ID), "dairi build");
     larp_tracy::thread_name("larp-main");

@@ -117,6 +117,22 @@ mod tests {
     }
 }
 
+static LOG_STATS: std::sync::OnceLock<fn() -> [u64; 4]> = std::sync::OnceLock::new();
+
+pub fn set_log_stats(stats: fn() -> [u64; 4]) {
+    let _ = LOG_STATS.set(stats);
+}
+
+pub(crate) fn log_summary() -> [(&'static str, u64); 4] {
+    let [writes, us, direct, background] = LOG_STATS.get().map_or([0; 4], |stats| stats());
+    [
+        ("log_writes", writes),
+        ("log_writer_us", us),
+        ("log_direct", direct),
+        ("log_async", background),
+    ]
+}
+
 static LAUNCHED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static READY_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 static BUILT: AtomicU64 = AtomicU64::new(0);

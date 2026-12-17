@@ -60,7 +60,121 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, mpsc};
+
+static WRITES: AtomicU64 = AtomicU64::new(0);
+static COST_NS: AtomicU64 = AtomicU64::new(0);
+static DIRECT: AtomicU64 = AtomicU64::new(0);
+static BACKGROUND: OnceLock<Background> = OnceLock::new();
+
+enum Job {
+    Line(Vec<u8>),
+    Drain(mpsc::Sender<()>),
+}
+
+struct Background {
+    send: mpsc::SyncSender<Job>,
+    pool: Mutex<mpsc::Receiver<Vec<u8>>>,
+}
+
+impl Background {
+    fn start() -> io::Result<Self> {
+        let (send, jobs) = mpsc::sync_channel(129);
+        let (recycle, pool) = mpsc::sync_channel(128);
+        for _ in 0..128 {
+            let _ = recycle.try_send(Vec::<u8>::with_capacity(4096));
+        }
+        std::thread::Builder::new()
+            .name("log output".into())
+            .spawn(move || {
+                for job in jobs {
+                    match job {
+                        Job::Line(mut line) => {
+                            let _ = io::stderr().write_all(&line);
+                            line.clear();
+                            let _ = recycle.try_send(line);
+                        }
+                        Job::Drain(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            send,
+            pool: Mutex::new(pool),
+        })
+    }
+
+    fn enqueue(&self, bytes: &[u8]) -> bool {
+        if bytes.len() > 4096 {
+            return false;
+        }
+        let Some(mut line) = self.pool.try_lock().ok().and_then(|p| p.try_recv().ok()) else {
+            return false;
+        };
+        line.extend_from_slice(bytes);
+        self.send.try_send(Job::Line(line)).is_ok()
+    }
+}
+
+pub fn drain() {
+    if let Some(bg) = BACKGROUND.get() {
+        let (done, wait) = mpsc::channel();
+        if bg.send.try_send(Job::Drain(done)).is_ok() {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
+pub fn stats() -> [u64; 4] {
+    [
+        WRITES.load(Relaxed),
+        COST_NS.load(Relaxed) / 1000,
+        DIRECT.load(Relaxed),
+        u64::from(BACKGROUND.get().is_some()),
+    ]
+}
+
+struct Output;
+struct Sink(bool);
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Output {
+    type Writer = Sink;
+    fn make_writer(&'a self) -> Sink {
+        Sink(false)
+    }
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Sink {
+        Sink(*meta.level() >= tracing::Level::INFO)
+    }
+}
+
+impl Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let start = std::time::Instant::now();
+        let queued = self.0 && BACKGROUND.get().is_some_and(|bg| bg.enqueue(bytes));
+        if !queued {
+            DIRECT.fetch_add(1, Relaxed);
+            io::stderr().write_all(bytes)?;
+        }
+        WRITES.fetch_add(1, Relaxed);
+        COST_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        drain();
+        io::stderr().flush()
+    }
+}
+
 pub fn init() {
+    if std::env::var("DAIRI_LOG_ASYNC").as_deref() == Ok("1") {
+        if let Ok(bg) = Background::start() {
+            let _ = BACKGROUND.set(bg);
+        }
+    }
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
@@ -72,7 +186,30 @@ pub fn init() {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_writer(Output),
         )
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_preserves_bytes_and_falls_back_under_pressure() {
+        let (send, jobs) = mpsc::sync_channel(1);
+        let (recycle, pool) = mpsc::sync_channel(1);
+        recycle.send(Vec::with_capacity(4096)).unwrap();
+        let bg = Background {
+            send,
+            pool: Mutex::new(pool),
+        };
+        assert!(!bg.enqueue(&[0; 4097]));
+        assert!(bg.enqueue(b"one\n"));
+        assert!(!bg.enqueue(b"two\n"));
+        let Job::Line(line) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(line, b"one\n");
+    }
 }

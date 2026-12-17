@@ -303,6 +303,7 @@ pub fn run(
     let joined = main.join();
     // The one-line A/B summary of the session, whichever way it ended.
     larp_gpu::log_session_summary();
+    larp_core::logging::drain();
     let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())

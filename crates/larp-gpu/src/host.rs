@@ -2172,6 +2172,7 @@ fn summary_now() -> (u64, String) {
     let mut streaming = streaming_counters();
     streaming.extend(crate::inputtrace::summary());
     streaming.extend(crate::framehistory::loading_summary());
+    streaming.extend(crate::framehistory::log_summary());
     let line = session.line(
         SEVERE_HITCHES.load(Ordering::Relaxed),
         frame_time_lows(),
