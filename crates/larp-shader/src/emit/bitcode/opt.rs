@@ -9901,7 +9901,7 @@ mod tests {
             count += 1;
         }
         assert!(count > 0, "no .cdxil files found in {dir}");
-        println!("Validated {count} real GTA 6 shaders with dxil.dll!");
+        println!("Validated {count} captured shaders with dxil.dll!");
     }
 }
 

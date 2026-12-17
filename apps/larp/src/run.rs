@@ -201,13 +201,13 @@ pub fn run(
                             pick,
                         )
                     } {
-                        Ok(()) => println!("prompts        live auto (KBM / PlayStation / Xbox): hook placed"),
+                        Ok(()) => println!("prompts        live auto (keyboard / symbols / letters): hook placed"),
                         Err(refused) => println!("prompts        live auto: {refused}"),
                     }
                 }
                 SelectedPrompts::Fixed(style) => {
                     let label = match style {
-                        Style::PlayStation => "PlayStation symbols",
+                        Style::PlayStation => "controller symbols",
                         Style::KeyCaps => "Keyboard key caps",
                     };
                     let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));

@@ -134,10 +134,10 @@ fn log_choice(style: Option<Style>) {
         return;
     }
     match style {
-        None => tracing::info!("prompts: the title loads the icon movie with its Xbox pictures"),
+        None => tracing::info!("prompts: the title loads the icon movie with its original icons"),
         Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
-            tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+            tracing::info!("prompts: the title loads the icon movie with controller symbols");
         }
     }
 }
@@ -447,7 +447,7 @@ fn redrawn(
                 ),
                 Style::PlayStation => tracing::info!(
                     bytes = redrawn.len(),
-                    "prompts: PlayStation symbols drawn into the icon movie"
+                    "prompts: controller symbols drawn into the icon movie"
                 ),
             }
             return Ok(Some(redrawn));
@@ -917,7 +917,7 @@ mod tests {
     }
 
     /// What the test's pick gives: 0 the title's own, 1 key caps, 2
-    /// PlayStation symbols.
+    /// controller symbols.
     static WANTED: AtomicU8 = AtomicU8::new(1);
 
     fn want(style: Option<Style>) {

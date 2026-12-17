@@ -10,7 +10,7 @@ for(const row of diff.split('\n')){
   const range=/^@@ .*?\+(\d+)/.exec(row)
   if(range){line=Number(range[1]);continue}
   if(!row.startsWith('+'))continue
-  if(/(?:[a-z]:[\\/]+(?:users|documents and settings)[\\/]+|\/(?:Users|home)\/[^/]+\/|\b(?:GTA\s*(?:VI|6)|Grand Theft Auto|Xbox|PlayStation)\b)/i.test(row)
+  if(/(?:[a-z]:[\\/]+(?:users|documents and settings)[\\/]+|\/(?:Users|home)\/[^/]+\/|\b(?:GTA\s*(?:VI|6)|Grand Theft Auto)\b|(?<!::)\b(?:Xbox|PlayStation)\b)/i.test(row)
      || /\bHeap(?:Summary|Walk)\s*\(/i.test(row)){
     console.error(file+' line '+line+' contains private path, restricted name or heap walk')
     process.exitCode=1

@@ -112,6 +112,12 @@ function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
 # Hard Build-Time OpSec Gate: fails the release if a packaged executable leaks the local
 # Windows username or checkout path in ASCII/UTF-8 or UTF-16LE strings.
 function Assert-NoOpSecLeaks([string]$Name, [byte[]]$Bytes, [string]$RepoPath) {
+    # Check both single-byte and wide strings before publishing any archive.
+    foreach ($encoding in @([Text.Encoding]::ASCII, [Text.Encoding]::Unicode)) {
+        if ($encoding.GetString($Bytes) -match '\b(?:GTA\s*(?:VI|6)|Grand Theft Auto)\b') {
+            throw "$Name contains a restricted title label."
+        }
+    }
     $tokens = New-Object System.Collections.Generic.List[string]
     if ($env:USERNAME -and $env:USERNAME.Length -ge 3) {
         $tokens.Add($env:USERNAME)
