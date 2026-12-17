@@ -41,7 +41,12 @@ try {
         Invoke-Check $cargo @('test', '--locked', '-p', 'larp')
     }
 
+    if ($Scope -ne 'Launcher') {
+        Invoke-Check $cargo @('test', '--locked', '--manifest-path', 'tools/bench/Cargo.toml', '--target-dir', 'target')
+    }
     if ($Scope -ne 'Runtime') {
+        Invoke-Check 'node' @('--test', 'tools/loganalyze.test.mjs')
+        Invoke-Check 'node' @('tools/release-check.mjs')
         Set-Location -LiteralPath (Join-Path $repo 'launcher')
         $pnpm = Get-Command pnpm -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         $prefix = @()

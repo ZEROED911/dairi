@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "dairi-replay"
+edition = "2024"
+rust-version = "1.88"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+larp-formats = { path = "../../crates/larp-formats" }
+larp-deflate = { path = "../../crates/larp-deflate" }
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+zlib-rs = { version = "=0.6.8", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
