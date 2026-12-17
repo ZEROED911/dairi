@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.8.0
+
+### Original improvements
+
+- Mixed heap sends write disjoint idle ranges directly to their final GPU addresses. The first fill uses that same mapping. In-flight readers and overlapping writes keep their ordered staging path.
+- The shader translator issues independent reciprocals as soon as their operands are ready within the same block. Operands, precision, and the consumer chain stay intact. The captured 640 by 360 pass matched bit for bit on WARP.
+- The GPU detiles eligible small streamed mips and mip tails from compact upload windows. Only the bytes the detiler can address are staged. CPU consumers keep the CPU path.
+- A DirectStorage request that becomes urgent during pacing, file I/O, or an intermediate decode gets priority and restores its original CPU affinity before the next decode. Bulk requests can stay on efficiency cores or a secondary cache domain.
+- The CPU governor estimates recent frame and recording demand from native thread samples. It parks only the number of workers needed to cover the estimated deficit and wakes them when preparation ends or a storage read becomes urgent.
+
+### Additional changes
+
+- Early title signals publish after their preceding CPU-visible writes and readbacks. Disjoint ranges of one texture can share a barrier call. The fenced GPU upload ring is enabled on capable adapters. Their respective fallback switches are DAIRI_EARLY_TITLE_SIGNALS, DAIRI_BARRIER_BATCH, and DAIRI_HEAP_RING.
+- Ray tracing copies reserve space for the recorded source revision. Static compaction uses the available size query. Updatable results retain sufficient capacity for another refit. DRED remains enabled by default on native Windows.
+- DirectStorage uses fast-bcpack with the existing decoder as a compatibility fallback. The original BC7 option still works. The disk cache identifies both decoder versions and the active settings.
+- Storage prediction is disabled by default. The last playable trace matched 576 of 5,715 speculative reads. No automatic image-quality or player-setting changes were added.
+
+### Verification and limits
+
+- WARP and the GPU debug layer verified exact shader and detile output, heap lifetime, cross-queue texture copies, prefix readback, and ray-tracing refit and compaction.
+- The preserved title compute contexts remain opt-in until the original device-removal route can be replayed. Refitting with compaction on the driver with prior hangs and direct system-memory heap access on discrete adapters also require native comparison.
+- The 467 captured mesh programs emitted successfully. The SDK validator rejected one due to its declared output footprint. This release preserves the existing mesh output and does not force a fixed host wave size. Live frame time and latency on the original gameplay route remain unmeasured.
+
+### Credits
+
+- SergeAx and the fast-bcpack and bcpack-rs contributors for the CPU decoder.
+- The upstream staging contributors and MrEikka/jaxe for the ideas credited in NOTICE.md.
+
 ## 2.7.1 (unreleased)
 
 ### Found
