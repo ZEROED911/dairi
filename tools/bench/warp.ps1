@@ -16,6 +16,8 @@ try {
 if (!$Fixtures -and !$NoDebug) {
     & "$bin\warp.exe" --negative
     if ($LASTEXITCODE) { throw "Negative comparison control failed" }
+    & "$bin\warp.exe" --invalid-handoff
+    if ($LASTEXITCODE) { throw "Negative texture handoff control failed" }
 }
 $flags = @()
 if ($NoDebug) { $flags += '--no-debug' }

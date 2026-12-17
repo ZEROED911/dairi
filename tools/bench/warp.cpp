@@ -49,7 +49,9 @@ int main(int argc, char** argv) try {
     if (!validate) { argc--; argv++; }
     bool negative = argc==2 && std::string(argv[1])=="--negative";
     const bool probeWindow = argc==2 && std::string(argv[1])=="--present";
-    if (!negative && !probeWindow && argc != 1 && argc != 5) throw std::runtime_error("expected reference.dxil candidate.dxil input.bin expected.bin");
+    const bool invalidHandoff = argc==2 && std::string(argv[1])=="--invalid-handoff";
+    if (invalidHandoff && !validate) throw std::runtime_error("handoff control requires validation");
+    if (!negative && !probeWindow && !invalidHandoff && argc != 1 && argc != 5) throw std::runtime_error("expected reference.dxil candidate.dxil input.bin expected.bin");
     ComPtr<ID3D12Debug1> debug;
     if (validate) {
         CHECK(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
@@ -249,14 +251,22 @@ int main(int argc, char** argv) try {
     auto stride=(footprintBytes+511)&~511ull;
     auto textureInput=buffer(stride*2,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
     auto textureOutput=buffer(stride*2,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
-    CHECK(textureInput->Map(0,&none,&mapped));
-    memset(mapped,29,stride);
-    memset(static_cast<char*>(mapped)+stride,137,stride);
-    textureInput->Unmap(0,nullptr);
-    for(unsigned pass=0;pass<2;pass++){
-        auto& lane=pass?computeTextures:textureLane;
-        auto dest=pass?D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST:D3D12_BARRIER_LAYOUT_COPY_DEST;
-        auto source=pass?D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE:D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+    for(unsigned pass=0;pass<3;pass++){
+        const bool handoff=pass==2;
+        if(handoff){
+            CHECK(textureLane.alloc->Reset());
+            CHECK(textureLane.cmd->Reset(textureLane.alloc.Get(),nullptr));
+            CHECK(computeTextures.alloc->Reset());
+            CHECK(computeTextures.cmd->Reset(computeTextures.alloc.Get(),nullptr));
+        }
+        CHECK(textureInput->Map(0,&none,&mapped));
+        memset(mapped,29+pass,stride);
+        memset(static_cast<char*>(mapped)+stride,137+pass,stride);
+        textureInput->Unmap(0,nullptr);
+        auto& lane=pass==1?computeTextures:textureLane;
+        auto dest=pass==1?D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST:D3D12_BARRIER_LAYOUT_COPY_DEST;
+        auto source=pass==1?D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE:D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+        if(handoff && invalidHandoff) dest=D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST;
         ComPtr<ID3D12GraphicsCommandList7> enhanced;
         CHECK(lane.cmd.As(&enhanced));
         D3D12_TEXTURE_BARRIER transitions[2]{};
@@ -283,34 +293,57 @@ int main(int argc, char** argv) try {
             if(uploadTexture) enhanced->CopyTextureRegion(&texture,0,0,0,&memory,nullptr);
             else enhanced->CopyTextureRegion(&memory,0,0,0,&texture,nullptr);
         };
-        for(unsigned i=0;i<2;i++){
-            copy_texture(textureInput,i,true);
-            auto& barrier=transitions[i];
-            barrier.SyncBefore=D3D12_BARRIER_SYNC_COPY;
-            barrier.AccessBefore=D3D12_BARRIER_ACCESS_COPY_DEST;
+        for(unsigned i=0;i<2;i++) copy_texture(textureInput,i,true);
+        const UINT64 stage=4+2*generations+pass;
+        if(handoff){
+            lane.submit(fence.Get(),stage);
+            CHECK(computeTextures.queue->Wait(fence.Get(),stage));
+            CHECK(computeTextures.cmd.As(&enhanced));
+        }
+        for(auto& barrier : transitions){
+            barrier.SyncBefore=handoff?D3D12_BARRIER_SYNC_NONE:D3D12_BARRIER_SYNC_COPY;
+            barrier.AccessBefore=handoff?D3D12_BARRIER_ACCESS_NO_ACCESS:D3D12_BARRIER_ACCESS_COPY_DEST;
             barrier.AccessAfter=D3D12_BARRIER_ACCESS_COPY_SOURCE;
-            barrier.LayoutBefore=dest;
+            barrier.LayoutBefore=handoff && invalidHandoff?D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST:dest;
             barrier.LayoutAfter=source;
         }
         enhanced->Barrier(1,&group);
         for(unsigned i=0;i<2;i++) copy_texture(textureOutput,i,false);
-        lane.submit(fence.Get(),4+2*generations+pass);
-        wait_cpu(4+2*generations+pass);
+        (handoff?computeTextures:lane).submit(fence.Get(),stage+(handoff?1:0));
+        wait_cpu(stage+(handoff?1:0));
+        if(handoff && invalidHandoff){
+            unsigned layoutErrors=0;
+            for(UINT64 i=0;i<info->GetNumStoredMessages();i++){
+                SIZE_T size=0;
+                CHECK(info->GetMessage(i,nullptr,&size));
+                std::vector<char> storage(size);
+                auto msg=reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+                CHECK(info->GetMessage(i,msg,&size));
+                if(msg->Severity<=D3D12_MESSAGE_SEVERITY_ERROR
+                    && strstr(msg->pDescription,"does not match expected layout")
+                    && strstr(msg->pDescription,"D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST")
+                    && strstr(msg->pDescription,"D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST")){
+                    if(layoutErrors++<2) printf("%s\n",msg->pDescription);
+                }
+            }
+            printf("old cross-queue handoff layout errors=%u\n",layoutErrors);
+            return layoutErrors==2?0:1;
+        }
         CHECK(textureOutput->Map(0,nullptr,&mapped));
         unsigned texBad=0;
         for(unsigned i=0;i<2;i++) for(unsigned row=0;row<16;row++) for(unsigned col=0;col<16;col++){
             auto offset=i*stride+row*footprint.Footprint.RowPitch+col;
-            texBad+=static_cast<unsigned char*>(mapped)[offset]!=(i?137:29);
+            texBad+=static_cast<unsigned char*>(mapped)[offset]!=(i?137:29)+pass;
         }
         textureOutput->Unmap(0,&none);
-        printf("enhanced %s textures=2 calls=2 barriers=4 differing_bytes=%u\n",pass?"compute":"direct",texBad);
+        printf("enhanced %s textures=2 calls=2 barriers=4 differing_bytes=%u\n",handoff?"direct-to-compute":(pass?"compute":"direct"),texBad);
         if(texBad) throw std::runtime_error("enhanced barrier replay failed");
     }
     // Exercise an actual 640x360 graphics pipeline, render target and readback.
     // The two fixture pixel programs have the same integer result for each pixel.
     Lane graphics;
     graphics.init(dev.Get(),D3D12_COMMAND_LIST_TYPE_DIRECT);
-    UINT64 graphicsFence=6+2*generations;
+    UINT64 graphicsFence=8+2*generations;
     auto compile=[](const char* code,const char* profile) {
         ComPtr<ID3DBlob> binary;
         CHECK(D3DCompile(code,strlen(code),nullptr,nullptr,nullptr,"main",profile,0,0,&binary,nullptr));

@@ -260,7 +260,45 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 /// as written for the order between the host queues
 /// (`crate::host::HostList::stated`).
 fn written_layout(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+    matches!(
+        layout,
+        LAYOUT_RENDER_TARGET | LAYOUT_UNORDERED_ACCESS | LAYOUT_DEPTH_STENCIL_WRITE
+            | LAYOUT_COPY_DEST | LAYOUT_RESOLVE_DEST
+            | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_DIRECT_COPY_DEST
+            | LAYOUT_COMPUTE_UNORDERED_ACCESS | LAYOUT_COMPUTE_COPY_DEST
+    )
+}
+
+/// Use one physical layout for both queues when the specialized layouts
+/// differ only in which queue is permitted to access them. COMMON and
+/// direct GENERIC_READ have extra permitted accesses and keep their meaning.
+fn shared_texture_layout(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS => LAYOUT_UNORDERED_ACCESS,
+        LAYOUT_DIRECT_SHADER_RESOURCE | LAYOUT_COMPUTE_SHADER_RESOURCE => LAYOUT_SHADER_RESOURCE,
+        LAYOUT_DIRECT_COPY_SOURCE | LAYOUT_COMPUTE_COPY_SOURCE => LAYOUT_COPY_SOURCE,
+        LAYOUT_DIRECT_COPY_DEST | LAYOUT_COMPUTE_COPY_DEST => LAYOUT_COPY_DEST,
+        LAYOUT_COMPUTE_GENERIC_READ => LAYOUT_GENERIC_READ,
+        _ => layout,
+    }
+}
+
+static SHARED_LAYOUT_SIDES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn shared_layout_sides() -> u64 {
+    SHARED_LAYOUT_SIDES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn title_texture_layout(layout: u32) -> u32 {
+    if !crate::preserve_async() {
+        return layout;
+    }
+    let shared = shared_texture_layout(layout);
+    if shared != layout {
+        SHARED_LAYOUT_SIDES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    shared
 }
 
 /// One side of a title texture entry on the host: the layout, access and
@@ -298,7 +336,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
 /// barrier that names it leaves UNDEFINED, which any layout may be left
 /// as).
 pub(crate) fn made_in(layout: u32, depth_unordered: bool) -> u32 {
-    match side(layout, ACCESS_COMMON, SYNC_ALL, depth_unordered).0 {
+    match side(title_texture_layout(layout), ACCESS_COMMON, SYNC_ALL, depth_unordered).0 {
         LAYOUT_UNDEFINED => LAYOUT_COMMON,
         layout => layout,
     }
@@ -1276,7 +1314,9 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let [before, after] = [0, 1].map(|i| {
+            side(title_texture_layout(r.layout[i]), r.access[i], r.sync[i], depth_unordered)
+        });
         let resource = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
@@ -1306,7 +1346,11 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        let writes = written_layout(r.layout[1])
+            || r.flags & BARRIER_FLAG_DISCARD != 0
+            || (r.access[1] != ACCESS_NO_ACCESS
+                && r.access[1] & (ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST) != 0);
+        self.says.push((at, writes));
     }
 
     fn keep(&mut self, g: Global) {
@@ -2441,6 +2485,26 @@ mod tests {
     }
 
     #[test]
+    fn handoff_uses_the_same_layout_at_creation_and_on_either_queue() {
+        for (direct, compute, shared, access, written) in [
+            (LAYOUT_DIRECT_COPY_DEST, LAYOUT_COMPUTE_COPY_DEST, LAYOUT_COPY_DEST, ACCESS_COPY_DEST, true),
+            (LAYOUT_DIRECT_COPY_SOURCE, LAYOUT_COMPUTE_COPY_SOURCE, LAYOUT_COPY_SOURCE, ACCESS_COPY_SOURCE, false),
+            (LAYOUT_DIRECT_UNORDERED_ACCESS, LAYOUT_COMPUTE_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
+            (LAYOUT_DIRECT_SHADER_RESOURCE, LAYOUT_COMPUTE_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
+        ] {
+            assert_eq!(written_layout(compute), written);
+            for old in [direct, compute, shared] {
+                assert_eq!(shared_texture_layout(old), shared);
+                let (layout, access, sync) = side(shared_texture_layout(old), access, SYNC_ALL, false);
+                assert_eq!(compute_texture_side(sync, access, layout), (sync, access, layout));
+            }
+        }
+        assert_eq!(shared_texture_layout(LAYOUT_DIRECT_COMMON), LAYOUT_DIRECT_COMMON);
+        assert_eq!(shared_texture_layout(LAYOUT_COMPUTE_COMMON), LAYOUT_COMPUTE_COMMON);
+        assert_eq!(shared_texture_layout(LAYOUT_DIRECT_GENERIC_READ), LAYOUT_DIRECT_GENERIC_READ);
+    }
+
+    #[test]
     fn compute_queue_layouts_preserve_access_and_are_idempotent() {
         for (direct, compute, access) in [
             (LAYOUT_DIRECT_COMMON, LAYOUT_COMPUTE_COMMON, ACCESS_COMMON),
@@ -2821,7 +2885,7 @@ mod copy_source_layout_tests {
         });
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
-        assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
+        assert_eq!(d.layout, [LAYOUT_COMPUTE_GENERIC_READ, LAYOUT_COPY_DEST]);
     }
 
     #[test]

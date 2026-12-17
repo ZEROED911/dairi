@@ -1970,6 +1970,7 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("barrier_calls_saved", crate::cardprofile::totals()[2]),
         ("profile_timed_lists", crate::cardprofile::totals()[3]),
         ("async_preserved", u64::from(crate::preserve_async())),
+        ("async_shared_layout_sides", crate::barriers::shared_layout_sides()),
         ("host_translation_budget", crate::thread_budget().translate_workers as u64),
         ("compute_submissions", crate::cardprofile::totals()[4]),
         ("heap_ring_arenas", crate::staging::card_ring_arenas()),
