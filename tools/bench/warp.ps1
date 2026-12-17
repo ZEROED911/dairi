@@ -21,11 +21,14 @@ $flags = @()
 if ($NoDebug) { $flags += '--no-debug' }
 if ($ProbeWindow) {
     if ($Fixtures -or $NoDebug) { throw 'Pass ProbeWindow by itself' }
-    $probe = Start-Process -FilePath "$bin\warp.exe" -ArgumentList '--present' -PassThru -WindowStyle Hidden
+    $stdout = Join-Path $bin 'window-stdout.txt'
+    $stderr = Join-Path $bin 'window-stderr.txt'
+    $probe = Start-Process -FilePath "$bin\warp.exe" -ArgumentList '--present' -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     if (!$probe.WaitForExit(10000)) {
         Stop-Process -InputObject $probe -Force
         throw 'Waitable window probe timed out'
     }
+    Get-Content $stdout, $stderr
     if ($probe.ExitCode) { throw "Waitable window probe failed ($($probe.ExitCode))" }
 }
 & "$bin\warp.exe" @flags @Fixtures

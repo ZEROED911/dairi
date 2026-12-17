@@ -300,6 +300,101 @@ int main(int argc, char** argv) try {
     textureOutput->Unmap(0,&none);
     printf("enhanced textures=2 calls=2 barriers=4 differing_bytes=%u\n",texBad);
     if(texBad) throw std::runtime_error("enhanced barrier replay failed");
+    // Exercise an actual 640x360 graphics pipeline, render target and readback.
+    // The two fixture pixel programs have the same integer result for each pixel.
+    Lane graphics;
+    graphics.init(dev.Get(),D3D12_COMMAND_LIST_TYPE_DIRECT);
+    UINT64 graphicsFence=5+2*generations;
+    auto compile=[](const char* code,const char* profile) {
+        ComPtr<ID3DBlob> binary;
+        CHECK(D3DCompile(code,strlen(code),nullptr,nullptr,nullptr,"main",profile,0,0,&binary,nullptr));
+        return binary;
+    };
+    auto vs=compile("float4 main(uint id:SV_VertexID):SV_Position {"
+        "return float4(id==1?3:-1,id==2?3:-1,0,1);}","vs_5_1");
+    auto reference=compile("uint main(float4 p:SV_Position):SV_Target {"
+        "uint v=(uint(p.x)+640u*uint(p.y))*2654435761u;"
+        "return (v&65535u)|((v>>16)<<16);}","ps_5_1");
+    auto candidate=compile("uint main(float4 p:SV_Position):SV_Target {"
+        "return (uint(p.x)+640u*uint(p.y))*2654435761u;}","ps_5_1");
+    D3D12_ROOT_SIGNATURE_DESC empty{};
+    empty.Flags=D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    CHECK(D3D12SerializeRootSignature(&empty,D3D_ROOT_SIGNATURE_VERSION_1,&sig,nullptr));
+    ComPtr<ID3D12RootSignature> rasterRoot;
+    CHECK(dev->CreateRootSignature(0,sig->GetBufferPointer(),sig->GetBufferSize(),IID_PPV_ARGS(&rasterRoot)));
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC raster{};
+    raster.pRootSignature=rasterRoot.Get();
+    raster.VS={vs->GetBufferPointer(),vs->GetBufferSize()};
+    raster.BlendState.RenderTarget[0].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
+    raster.SampleMask=UINT_MAX;
+    raster.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
+    raster.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
+    raster.RasterizerState.DepthClipEnable=TRUE;
+    raster.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    raster.NumRenderTargets=1;
+    raster.RTVFormats[0]=DXGI_FORMAT_R32_UINT;
+    raster.SampleDesc.Count=1;
+    constexpr UINT rasterWidth=640,rasterHeight=360;
+    D3D12_RESOURCE_DESC renderDesc=desc;
+    renderDesc.Width=rasterWidth;
+    renderDesc.Height=rasterHeight;
+    renderDesc.Format=DXGI_FORMAT_R32_UINT;
+    renderDesc.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT rasterFootprint{};
+    UINT64 rasterBytes=0;
+    dev->GetCopyableFootprints(&renderDesc,0,1,0,&rasterFootprint,nullptr,nullptr,&rasterBytes);
+    auto rasterStride=(rasterBytes+511)&~511ull;
+    auto rasterBack=buffer(rasterStride*2,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_DESCRIPTOR_HEAP_DESC descriptors{};
+    descriptors.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    descriptors.NumDescriptors=2;
+    ComPtr<ID3D12DescriptorHeap> views;
+    CHECK(dev->CreateDescriptorHeap(&descriptors,IID_PPV_ARGS(&views)));
+    auto rtv=views->GetCPUDescriptorHandleForHeapStart();
+    auto step=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    D3D12_VIEWPORT viewport{0,0,float(rasterWidth),float(rasterHeight),0,1};
+    D3D12_RECT scissor{0,0,rasterWidth,rasterHeight};
+    graphics.cmd->SetGraphicsRootSignature(rasterRoot.Get());
+    graphics.cmd->RSSetViewports(1,&viewport);
+    graphics.cmd->RSSetScissorRects(1,&scissor);
+    graphics.cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    Buffer render[2];
+    ComPtr<ID3D12PipelineState> pipelines[2];
+    for(unsigned i=0;i<2;i++){
+        auto& ps=i?candidate:reference;
+        raster.PS={ps->GetBufferPointer(),ps->GetBufferSize()};
+        CHECK(dev->CreateGraphicsPipelineState(&raster,IID_PPV_ARGS(&pipelines[i])));
+        CHECK(dev->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&renderDesc,D3D12_RESOURCE_STATE_RENDER_TARGET,nullptr,IID_PPV_ARGS(&render[i])));
+        dev->CreateRenderTargetView(render[i].Get(),nullptr,rtv);
+        graphics.cmd->OMSetRenderTargets(1,&rtv,FALSE,nullptr);
+        graphics.cmd->SetPipelineState(pipelines[i].Get());
+        graphics.cmd->DrawInstanced(3,1,0,0);
+        auto b=transition(render[i].Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        graphics.cmd->ResourceBarrier(1,&b);
+        D3D12_TEXTURE_COPY_LOCATION target{};
+        target.pResource=render[i].Get();
+        target.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        D3D12_TEXTURE_COPY_LOCATION dest{};
+        dest.pResource=rasterBack.Get();
+        dest.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dest.PlacedFootprint=rasterFootprint;
+        dest.PlacedFootprint.Offset=i*rasterStride;
+        graphics.cmd->CopyTextureRegion(&dest,0,0,0,&target,nullptr);
+        rtv.ptr+=step;
+    }
+    graphics.submit(fence.Get(),graphicsFence);
+    wait_cpu(graphicsFence);
+    CHECK(rasterBack->Map(0,nullptr,&mapped));
+    unsigned rasterBad=0;
+    for(UINT i=0;i<2;i++) for(UINT y=0;y<rasterHeight;y++) for(UINT x=0;x<rasterWidth;x++) {
+        UINT actual=0;
+        const auto offset=i*rasterStride+y*rasterFootprint.Footprint.RowPitch+x*sizeof(UINT);
+        memcpy(&actual,static_cast<char*>(mapped)+offset,sizeof(actual));
+        rasterBad+=actual!=(x+y*rasterWidth)*2654435761u;
+    }
+    rasterBack->Unmap(0,&none);
+    printf("graphics %ux%u variants=2 differing_pixels=%u\n",rasterWidth,rasterHeight,rasterBad);
+    if(rasterBad) throw std::runtime_error("graphics comparison failed");
     if(probeWindow) {
     HWND window=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,16,16,nullptr,nullptr,nullptr,nullptr);
     if(!window) throw std::runtime_error("test window creation failed");
@@ -345,7 +440,7 @@ int main(int argc, char** argv) try {
         if(static_cast<char*>(mapped)[i]!=expected[i%expected.size()]) bad++;
     }
     back->Unmap(0,&none);
-    printf("WARP validation=%d words=%u async_queues=3 signals=60 differing_bytes=%zu warnings_or_errors=%llu\n",
+    printf("WARP validation=%d words=%u async_queues=3 signals=61 differing_bytes=%zu warnings_or_errors=%llu\n",
         validate,words,bad,errors);
     if (negative) return (bad==words && !errors)?0:1;
     return (bad||errors)?1:0;
