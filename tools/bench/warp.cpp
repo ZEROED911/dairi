@@ -48,7 +48,8 @@ int main(int argc, char** argv) try {
     bool validate = !(argc > 1 && std::string(argv[1]) == "--no-debug");
     if (!validate) { argc--; argv++; }
     bool negative = argc==2 && std::string(argv[1])=="--negative";
-    if (!negative && argc != 1 && argc != 5) throw std::runtime_error("expected reference.dxil candidate.dxil input.bin expected.bin");
+    const bool probeWindow = argc==2 && std::string(argv[1])=="--present";
+    if (!negative && !probeWindow && argc != 1 && argc != 5) throw std::runtime_error("expected reference.dxil candidate.dxil input.bin expected.bin");
     ComPtr<ID3D12Debug1> debug;
     if (validate) {
         CHECK(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
@@ -299,6 +300,34 @@ int main(int argc, char** argv) try {
     textureOutput->Unmap(0,&none);
     printf("enhanced textures=2 calls=2 barriers=4 differing_bytes=%u\n",texBad);
     if(texBad) throw std::runtime_error("enhanced barrier replay failed");
+    if(probeWindow) {
+    HWND window=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,16,16,nullptr,nullptr,nullptr,nullptr);
+    if(!window) throw std::runtime_error("test window creation failed");
+    DXGI_SWAP_CHAIN_DESC1 swapDesc{};
+    swapDesc.Width=swapDesc.Height=16;
+    swapDesc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    swapDesc.SampleDesc.Count=1;
+    swapDesc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    swapDesc.BufferCount=2;
+    swapDesc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    swapDesc.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    ComPtr<IDXGISwapChain1> chain;
+    CHECK(factory->CreateSwapChainForHwnd(textureLane.queue.Get(),window,&swapDesc,nullptr,nullptr,&chain));
+    ComPtr<IDXGISwapChain2> waitable;
+    CHECK(chain.As(&waitable));
+    CHECK(waitable->SetMaximumFrameLatency(1));
+    HANDLE latency=waitable->GetFrameLatencyWaitableObject();
+    if(!latency) throw std::runtime_error("missing frame latency handle");
+    DWORD ready=WaitForSingleObject(latency,3000);
+    if(ready!=WAIT_OBJECT_0) throw std::runtime_error("first frame latency wait failed");
+    // DXGI presentation may require a compositor in an interactive session.
+    CHECK(chain->Present(1,DXGI_PRESENT_TEST));
+    CloseHandle(latency);
+    waitable.Reset();
+    chain.Reset();
+    DestroyWindow(window);
+    printf("waitable flip chain first frame ready; interval 1 present accepted\n");
+    }
     UINT64 errors=0;
     if(info) for(UINT64 i=0;i<info->GetNumStoredMessages();i++) {
         SIZE_T size=0;

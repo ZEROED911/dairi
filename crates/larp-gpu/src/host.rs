@@ -1973,6 +1973,9 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("host_translation_budget", crate::thread_budget().translate_workers as u64),
         ("compute_submissions", crate::cardprofile::totals()[4]),
         ("heap_ring_arenas", crate::staging::card_ring_arenas()),
+        ("waitable_presents", WAITABLE_PRESENTS.load(Ordering::Relaxed)),
+        ("waitable_timeouts", WAITABLE_TIMEOUTS.load(Ordering::Relaxed)),
+        ("ui_paced", UI_PACED.load(Ordering::Relaxed)),
         ("heap_mapped", crate::heapfeed::direct_totals()[0]),
         ("heap_direct_ranges", crate::heapfeed::direct_totals()[1]),
         ("heap_direct_bytes", crate::heapfeed::direct_totals()[2]),
@@ -15139,8 +15142,30 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     (0, present_flags())
 }
 
+static UI_PACING: OnceLock<fn() -> bool> = OnceLock::new();
+static WAITABLE_PRESENTS: AtomicU64 = AtomicU64::new(0);
+static WAITABLE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static UI_PACED: AtomicU64 = AtomicU64::new(0);
+
+pub fn on_ui_pacing(is_ui: fn() -> bool) {
+    let _ = UI_PACING.set(is_ui);
+}
+
+pub(crate) fn exact_present_markers() -> bool {
+    static EXACT: OnceLock<bool> = OnceLock::new();
+    *EXACT.get_or_init(|| crate::enabled_by_default("DAIRI_REFLEX_PRESENT_EXACT"))
+}
+
+fn ui_pacing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_UI_DISPLAY_CAP"))
+        && UI_PACING.get().is_some_and(|is_ui| is_ui())
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    flags: DXGI_SWAP_CHAIN_FLAG,
+    latency: Option<std::os::windows::io::OwnedHandle>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -15912,6 +15937,16 @@ impl Host {
                 std::process::exit(1);
             }
         }
+        if let Some(latency) = &p.latency {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: this swap chain owns the event and the presenter lock keeps it live.
+            let result = unsafe { WaitForSingleObject(HANDLE(latency.as_raw_handle()), 33) };
+            if result == windows::Win32::Foundation::WAIT_OBJECT_0 {
+                WAITABLE_PRESENTS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                WAITABLE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
@@ -15923,7 +15958,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(), width, height, format, p.flags)
             };
             match resized {
                 Ok(()) => {
@@ -16122,12 +16157,21 @@ impl Host {
                 if xefg {
                     crate::xefg::before_present();
                 }
-                let (sync_interval, flags) = present_params();
+                let (sync_interval, flags) = if !xefg && !crate::dlssfg::dlss_wanted() && ui_pacing() {
+                    UI_PACED.fetch_add(1, Ordering::Relaxed);
+                    (1, DXGI_PRESENT(0))
+                } else {
+                    present_params()
+                };
+                let reflex = exact_present_markers().then(crate::reflex::present_begin);
                 let present_t0 = std::time::Instant::now();
                 let present_hr = {
                     let _sl_sync = crate::streamline::present_sync();
                     p.swap_chain.Present(sync_interval, flags)
                 };
+                if let Some(token) = reflex {
+                    crate::reflex::present_end(token);
+                }
                 presented(present_hr);
                 crate::streamline::note_present_completed();
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
@@ -16224,14 +16268,37 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            let mut flags = swap_chain_flags();
+            let mut latency = None;
             let swap_chain = if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
                 intel
             } else {
-                factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?
+                let queue = &self.queues[crate::queues::GRAPHICS];
+                let mut waitable = None;
+                if crate::enabled_by_default("DAIRI_WAITABLE_PRESENT") && !crate::dlssfg::dlss_wanted() {
+                    let wanted = flags | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+                    let wait_desc = DXGI_SWAP_CHAIN_DESC1 { Flags: wanted.0 as u32, ..desc };
+                    if let Ok(chain) = factory.CreateSwapChainForHwnd(queue, hwnd, &wait_desc, None, None)
+                        .and_then(|chain| chain.cast::<IDXGISwapChain3>())
+                    {
+                        flags = wanted;
+                        if chain.SetMaximumFrameLatency(1).is_ok() {
+                            use std::os::windows::io::FromRawHandle;
+                            let ready = chain.GetFrameLatencyWaitableObject();
+                            if !ready.is_invalid() {
+                                latency = Some(std::os::windows::io::OwnedHandle::from_raw_handle(ready.0));
+                            }
+                        }
+                        waitable = Some(chain);
+                    }
+                }
+                match waitable {
+                    Some(chain) => chain,
+                    None => factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -16282,6 +16349,8 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                flags,
+                latency,
                 width,
                 height,
                 format,
@@ -18960,6 +19029,9 @@ mod mips_retire_batch_tests {
                 "host_translation_budget",
                 "compute_submissions",
                 "heap_ring_arenas",
+                "waitable_presents",
+                "waitable_timeouts",
+                "ui_paced",
                 "heap_mapped",
                 "heap_direct_ranges",
                 "heap_direct_bytes",

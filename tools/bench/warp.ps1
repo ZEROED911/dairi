@@ -1,4 +1,4 @@
-param([switch]$NoDebug,[string[]]$Fixtures)
+param([switch]$NoDebug,[switch]$ProbeWindow,[string[]]$Fixtures)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $vc = Get-ChildItem 'C:\Program Files*\Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat' |
@@ -9,7 +9,7 @@ $bin = Join-Path $root 'target\warp'
 Push-Location $bin
 try {
     $command = 'call "' + $vc.FullName + '" >nul && cl /nologo /EHsc /std:c++17 /O2 /W4 "' +
-        $PSScriptRoot + '\warp.cpp" d3d12.lib dxgi.lib d3dcompiler.lib /Fe:warp.exe'
+        $PSScriptRoot + '\warp.cpp" d3d12.lib dxgi.lib d3dcompiler.lib user32.lib /Fe:warp.exe'
     & cmd.exe /d /c $command
     if ($LASTEXITCODE) { throw 'WARP harness compilation failed' }
 } finally { Pop-Location }
@@ -19,5 +19,14 @@ if (!$Fixtures -and !$NoDebug) {
 }
 $flags = @()
 if ($NoDebug) { $flags += '--no-debug' }
+if ($ProbeWindow) {
+    if ($Fixtures -or $NoDebug) { throw 'Pass ProbeWindow by itself' }
+    $probe = Start-Process -FilePath "$bin\warp.exe" -ArgumentList '--present' -PassThru -WindowStyle Hidden
+    if (!$probe.WaitForExit(10000)) {
+        Stop-Process -InputObject $probe -Force
+        throw 'Waitable window probe timed out'
+    }
+    if ($probe.ExitCode) { throw "Waitable window probe failed ($($probe.ExitCode))" }
+}
 & "$bin\warp.exe" @flags @Fixtures
 if ($LASTEXITCODE) { throw "WARP replay failed ($LASTEXITCODE)" }

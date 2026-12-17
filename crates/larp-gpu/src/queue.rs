@@ -1238,9 +1238,11 @@ extern "system" fn present(
                         .flatten()
                 })
                 .collect();
-            let reflex = crate::reflex::present_begin();
+            let reflex = (!crate::host::exact_present_markers()).then(crate::reflex::present_begin);
             let shown = host.present(&texture, &over, frame);
-            crate::reflex::present_end(reflex);
+            if let Some(token) = reflex {
+                crate::reflex::present_end(token);
+            }
             #[cfg(feature = "diagnostics")]
             blinks(frame, resource, shown);
             #[cfg(not(feature = "diagnostics"))]

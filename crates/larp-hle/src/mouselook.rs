@@ -1043,6 +1043,10 @@ use crate::modules::gameinput::menumouse::{self as mm, UiMode};
 
 /// What the mouse is for now: the map, a menu, or the world (also with F10
 /// open, or without the hooks).
+pub fn menu_or_map_visible() -> bool {
+    ui_mode() != UiMode::None
+}
+
 pub fn ui_mode() -> UiMode {
     if !MENUS_ON.load(Ordering::Relaxed) || crate::modules::gameinput::f10_open() {
         return UiMode::None;

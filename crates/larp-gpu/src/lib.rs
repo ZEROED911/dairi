@@ -156,6 +156,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
+    on_ui_pacing,
     FastHash, FastMap, FastSet, alt_enter, ask_display_mode, display_mode_status,
     on_background_thread, on_every_report, on_failure, on_frame_thread,
     on_latency_critical_thread, private_commit, set_frame_threads, set_offline_probe,
