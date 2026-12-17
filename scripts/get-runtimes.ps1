@@ -8,6 +8,8 @@ Runtimes to install. Defaults to D3D12, DLSS, Streamline, MFG, FSR, and SDL3.
 Note: On NVIDIA RTX 50-series (Blackwell), DAIRI uses native Streamline DLSS 4 + MFG and
 automatically skips MFGUnlocker.dll at runtime; MFGUnlocker is only used opt-in on RTX 20/30/40.
 Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.
+.PARAMETER D3D12DebugLayers
+Include the matching debug layer when installing the D3D12 component.
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
 .EXAMPLE
@@ -20,6 +22,7 @@ param(
     [string]$Destination = (Join-Path $PSScriptRoot '..'),
     [ValidateSet('D3D12', 'DLSS', 'DLSSRR', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3')]
     [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3'),
+    [switch]$D3D12DebugLayers,
     [switch]$Help
 )
 
@@ -164,6 +167,12 @@ function Get-VerificationError {
             return "expected a valid Authenticode signature from $Signer (status: $($signature.Status))"
         }
     }
+}
+
+if ($D3D12DebugLayers) {
+    $runtimes.D3D12.Files += New-RuntimeFile 'd3d12SDKLayers.dll' (
+        '3140822F550003D322B0A0681E0C40AF7364C561296A1D7EEB96B3258C9CD32D'
+    ) 'build/native/bin/x64/d3d12SDKLayers.dll'
 }
 
 function Save-UpstreamFile {

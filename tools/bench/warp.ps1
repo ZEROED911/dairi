@@ -28,9 +28,8 @@ if ($Agility) {
     $source = Get-Content -LiteralPath (Join-Path $root 'apps/larp/src/agility.rs') -Raw
     if ($source -notmatch 'D3D12SDKVersion: u32 = (\d+);') { throw 'Could not read the shipping Agility SDK version' }
     $defines = "/DDAIRI_AGILITY_VERSION=$($Matches[1]) "
-    if (!(Test-Path -LiteralPath (Join-Path $bin 'D3D12/D3D12Core.dll'))) {
-        & (Join-Path $root 'scripts/get-runtimes.ps1') -Components D3D12 -Destination $bin
-    }
+    $debugLayers = !$NoDebug -and !$ListAdapters
+    & (Join-Path $root 'scripts/get-runtimes.ps1') -Components D3D12 -Destination $bin -D3D12DebugLayers:$debugLayers
 }
 [void][IO.Directory]::CreateDirectory($bin)
 Push-Location $bin
