@@ -103,6 +103,7 @@ pub(super) fn queued(blocked: bool, waited: std::time::Duration) {
 pub(super) fn asked(reads: usize) {
     ASKS.fetch_add(1, Relaxed);
     PROMOTED.fetch_add(reads as u64, Relaxed);
+    larp_gpu::governor::storage_demand_changed();
 }
 
 /// First asks so far ([`asked`]).

@@ -20,22 +20,17 @@
 //! * A background worker, between two pieces of work, asks [`pace`]: while
 //!   the submission is being prepared and fewer processors are idle than
 //!   the frame-critical threads use, or the worker is past
-//!   [`workers_for`] (the PC's processors less the frame's demand), offers
-//!   the remainder of one time slice. A queued job may become blocking
-//!   while this worker holds its staging/decode slot. Do not park the
-//!   worker until the end of preparation in that interval. The 2.6
-//!   field log saw a 159,823 us wait despite a 4 ms condition timeout.
-//!   Work the title already waits for never comes here.
-//! * Every five seconds a line says the background's and the frame's
-//!   processor ms, the yields, the longest one and how many the end of the
-//!   preparing woke.
+//!   [`workers_for`] (the processors left after frame-critical work), it parks
+//!   briefly. Preparation ending or a new demand read lets it check again.
+//!   Work the title already waits for never parks here.
+//! * Every five seconds the governor reports CPU time, waits and wakeups.
 //!
 //! `DAIRI_GOVERNOR=0` turns the waits off (the measure and the line stay).
-//! `DAIRI_GOVERNOR_WAKE=1` restores the 2.6 condition wait for comparison.
+//! `DAIRI_GOVERNOR_WAKE=0` restores the single scheduler yield.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// What a thread is to the frame.
@@ -225,29 +220,28 @@ fn handoff(wake: bool, ask: impl Fn() -> bool) -> bool {
 
 fn wake_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::env_var("DAIRI_GOVERNOR_WAKE").is_ok_and(|s| crate::exp_value_on(&s)))
+    *ON.get_or_init(|| {
+        crate::env_var("DAIRI_GOVERNOR_WAKE")
+            .map_or_else(|_| !crate::host::on_wine(), |s| crate::exp_value_on(&s))
+    })
 }
 
-/// Where waiters wait for the end of a preparing: its count of ends, the
-/// waiters, and the condition they wait on.
+/// A generation changes whenever preparation ends or a demand read arrives.
 pub struct Wake {
-    ends: Mutex<u64>,
+    generation: AtomicU32,
     waiters: AtomicU32,
-    moved: Condvar,
 }
 
 impl Wake {
     pub const fn new() -> Self {
-        Self { ends: Mutex::new(0), waiters: AtomicU32::new(0), moved: Condvar::new() }
+        Self { generation: AtomicU32::new(0), waiters: AtomicU32::new(0) }
     }
 
-    /// A preparing ended: the waiters wake. One load when none waits.
     pub fn ended(&self) {
-        if self.waiters.load(SeqCst) == 0 {
-            return;
+        self.generation.fetch_add(1, SeqCst);
+        if self.waiters.load(SeqCst) != 0 {
+            crate::fence::wake_address(self.generation.as_ptr().cast());
         }
-        *self.ends.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        self.moved.notify_all();
     }
 }
 
@@ -259,41 +253,44 @@ impl Default for Wake {
 
 static WAKE: Wake = Wake::new();
 
-/// From the submitting thread as it stops preparing (`crate::host`).
+/// From the submitting thread as it stops preparing a frame.
 pub(crate) fn prep_ended() {
     WAKE.ended();
 }
 
-/// Waits until `ask` no longer holds, woken by [`Wake::ended`], at most
-/// `budget`. Whether an end woke it before the budget ran out.
-pub fn wait_for_end(wake: &Wake, budget: Duration, ask: impl Fn() -> bool) -> bool {
-    let began = Instant::now();
-    wake.waiters.fetch_add(1, SeqCst);
-    let mut ends = wake.ends.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = *ends;
-    let mut woken = false;
-    // `ask` is asked again under the lock: an end between the caller's
-    // asking and here bumped the count under it, or is seen now.
-    while ask() {
-        let Some(left) = budget.checked_sub(began.elapsed()) else { break };
-        if left.is_zero() {
-            break;
-        }
-        let (now, timed_out) = wake.moved.wait_timeout(ends, left).unwrap_or_else(|e| e.into_inner());
-        ends = now;
-        if *ends != seen {
-            woken = true;
-        }
-        // A coarse timer can report a timeout before the monotonic deadline.
-        if timed_out.timed_out() && began.elapsed() >= budget {
-            break;
-        }
-    }
-    drop(ends);
-    wake.waiters.fetch_sub(1, SeqCst);
-    woken
+/// Lets a background storage read recheck whether the title is waiting on it.
+pub fn storage_demand_changed() {
+    WAKE.ended();
 }
 
+/// Wait until the caller's work becomes runnable or its time budget expires.
+pub fn wait_for_end(wake: &Wake, budget: Duration, ask: impl Fn() -> bool) -> bool {
+    let began = Instant::now();
+    let first = wake.generation.load(SeqCst);
+    wake.waiters.fetch_add(1, SeqCst);
+    loop {
+        let seen = wake.generation.load(SeqCst);
+        if !ask() {
+            break;
+        }
+        let Some(left) = budget.checked_sub(began.elapsed()).filter(|d| !d.is_zero()) else {
+            break;
+        };
+        let timeout = left.as_nanos().div_ceil(1_000_000).min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: both addresses refer to live, aligned u32 values for the call.
+        unsafe {
+            crate::fence::wait_on_address(
+                wake.generation.as_ptr().cast(),
+                (&raw const seen).cast(),
+                size_of::<u32>(),
+                timeout,
+            );
+        }
+    }
+    let notified = wake.generation.load(SeqCst) != first;
+    wake.waiters.fetch_sub(1, SeqCst);
+    notified
+}
 /// The calling thread's priority lifted to normal while it lives, when it
 /// was below; set back as it goes. A thread below normal that a wait ends
 /// for runs at once instead of behind every normal thread ready.
@@ -453,7 +450,7 @@ fn run() {
                 yields,
                 yield_ms = format_args!("{:.1}", yield_us as f64 / 1e3),
                 longest_yield_ms = format_args!("{:.1}", longest as f64 / 1e3),
-                woken_by_prep_end = woken,
+                woken_by_event = woken,
                 on = wanted(),
                 wake = wake_wanted(),
                 "governor: the last 5 s"

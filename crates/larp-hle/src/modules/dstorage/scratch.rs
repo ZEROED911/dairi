@@ -47,7 +47,10 @@ pub(super) fn with<R>(kind: Kind, len: usize, f: impl FnOnce(&mut [u8]) -> R) ->
         buffer.resize(len.next_power_of_two().min(KEPT_MOST), 0);
     }
     let result = f(&mut buffer[..len]);
-    KEPT.with(|k| *k[kind as usize].borrow_mut() = buffer);
+    // An active lane releases its spare as soon as commit is tight.
+    if !larp_gpu::memory_critical() {
+        KEPT.with(|k| *k[kind as usize].borrow_mut() = buffer);
+    }
     result
 }
 

@@ -252,7 +252,11 @@ extern "system" fn create_queue(
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     tracing::debug!(size, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size);
+        let mut lanes = scheduler.lock();
+        lanes.set_staging(u64::from(size), staging_floor());
+        tracing::debug!(staging_bytes = lanes.staging, ahead_bytes = lanes.ahead_staging,
+            "dstorage: effective staging budget");
+        scheduler.wake(&lanes);
     }
     S_OK
 }
@@ -468,6 +472,22 @@ struct Scheduler {
 const COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+
+fn staging_floor_for(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(32..) => 128 << 20,
+        Some(16..) => 64 << 20,
+        _ => STAGING,
+    }
+}
+
+fn staging_floor() -> Option<u64> {
+    static FLOOR: OnceLock<Option<u64>> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        larp_gpu::enabled_by_default("DAIRI_DSTORAGE_ADAPTIVE_STAGING")
+            .then(|| staging_floor_for(total_ram_gib()))
+    })
+}
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
@@ -494,6 +514,7 @@ struct Lanes {
     /// have a full buffer's worth of to themselves.
     staged_ahead: u64,
     ahead_staging: u64,
+    adaptive_staging: bool,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
@@ -724,9 +745,10 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: STAGING,
+                    staging: staging_floor().unwrap_or(STAGING),
                     staged_ahead: 0,
-                    ahead_staging: STAGING / 2,
+                    ahead_staging: staging_floor().unwrap_or(STAGING) / 2,
+                    adaptive_staging: staging_floor().is_some(),
                     starved: false,
                     blocked: None,
                     clock: [0; 4],
@@ -772,7 +794,17 @@ fn scheduler() -> Option<&'static Scheduler> {
             tracing::warn!(value = ?asked, "dstorage: DAIRI_EXP_DSTORAGE_SLOTS is not a count of 1 to 16; ignored");
         }
         let slots = decode_slots(started, overridden);
-        let _ = DECODE.set(Slots::new(slots));
+        // Each worker decodes at most one request at a time and the stages
+        // release their slots before handing off. Gate only a smaller pool.
+        if slots < started || started == 0 {
+            let _ = DECODE.set(Slots::new(slots));
+        }
+        tracing::info!(
+            staging_floor_bytes = staging_floor().unwrap_or(STAGING),
+            adaptive_staging = staging_floor().is_some(),
+            decode_gate = DECODE.get().is_some(),
+            "dstorage: staging policy"
+        );
         // What the memory line names as DirectStorage's: decoded data kept
         // for re-reads and data waiting for the store's writer.
         larp_gpu::on_dstorage_bytes(|| inflate_cache::held() + store::pending_bytes());
@@ -972,6 +1004,22 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
 }
 
 impl Lanes {
+    fn set_staging(&mut self, requested: u64, floor: Option<u64>) {
+        self.staging = requested;
+        if let Some(floor) = floor {
+            if requested != 0 {
+                self.staging = requested.max(floor);
+            }
+            self.ahead_staging = self.staging / 2;
+        }
+    }
+
+    fn staging_budget(&self, pressured: bool) -> (u64, u64) {
+        if self.adaptive_staging && pressured {
+            return (self.staging.min(STAGING), self.ahead_staging.min(STAGING / 2));
+        }
+        (self.staging, self.ahead_staging)
+    }
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
@@ -1018,7 +1066,7 @@ impl Lanes {
         let clock = self.clock;
         let aged = self.blocked_aged;
         let (staged, ahead) = (self.staged, self.staged_ahead);
-        let (staging, ahead_staging) = (self.staging, self.ahead_staging);
+        let (staging, ahead_staging) = self.staging_budget(larp_gpu::memory_critical());
         // Reads the title is blocked on first. Among them, one that has
         // waited BLOCKED_AGED goes first, the oldest; else the read of the
         // queue with the fewest reads left before the status the title
@@ -2491,6 +2539,7 @@ mod queue_tests {
             // staging were written for.
             staged_ahead: 0,
             ahead_staging: staging,
+            adaptive_staging: false,
             starved: false,
             blocked: None,
             clock: [0; 4],
@@ -2822,6 +2871,26 @@ mod queue_tests {
             lanes.finish(&job, Ok(()));
         }
         release(array);
+    }
+
+    #[test]
+    fn adaptive_staging_preserves_large_requests_and_shrinks_under_pressure() {
+        assert_eq!(staging_floor_for(None), STAGING);
+        assert_eq!(staging_floor_for(Some(16)), 64 << 20);
+        assert_eq!(staging_floor_for(Some(32)), 128 << 20);
+        let mut lanes = test_lanes(STAGING);
+        lanes.adaptive_staging = true;
+        lanes.set_staging(STAGING, Some(128 << 20));
+        assert_eq!(lanes.staging_budget(false), (128 << 20, 64 << 20));
+        assert_eq!(lanes.staging_budget(true), (STAGING, STAGING / 2));
+        lanes.set_staging(256 << 20, Some(128 << 20));
+        assert_eq!(lanes.staging_budget(false), (256 << 20, 128 << 20));
+        lanes.set_staging(0, Some(128 << 20));
+        assert_eq!(lanes.staging_budget(false), (0, 0));
+        assert_eq!(lanes.staging_budget(true), (0, 0));
+        lanes.adaptive_staging = false;
+        lanes.set_staging(4 << 20, None);
+        assert_eq!(lanes.staging_budget(true), (4 << 20, 0));
     }
 
     #[test]

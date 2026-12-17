@@ -21,6 +21,7 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
+    larp_gpu::pipeline::enable_hot_shader_capture();
     larp_gpu::on_ui_pacing(larp_hle::mouselook::menu_or_map_visible);
     // DirectStorage's decoded results, beside the translations: their index
     // is read on a thread of its own, so it is opened first, to be read

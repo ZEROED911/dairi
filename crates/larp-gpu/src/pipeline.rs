@@ -305,24 +305,9 @@ impl Shader {
                     done = Ok(t);
                     without = true;
                 }
-                // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
-                // The focused mode captures only ranked programs and the paired vertex.
-                // Leave the full diagnostic mode and its location under explicit control.
-                let full = std::env::var_os("LARP_SHADER_SAVE");
-                let focused = std::env::var_os("DAIRI_HOT_SHADER_SAVE").filter(|_| {
-                    include_str!("../../../tools/bench/hot-shaders.txt")
-                        .lines().any(|hash| hash == self.hash)
-                });
-                if let Some(dir) = full.or(focused) {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done && !without {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
-                    }
-                }
+                let dxil = done.as_ref().ok().filter(|_| !without)
+                    .map(|t| t.host.dxil.as_slice());
+                hot_capture::save(&self.hash, self.stage, &self.container, dxil);
                 // A program translated with screen effects left out (`shader_cache::postfx_strips`,
                 // the screen effect options) keeps that translation: a replacement was written
                 // from the translation with them (the composite's, 7c649c422f6208e4, has the
@@ -1168,6 +1153,12 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 mod created;
+mod hot_capture;
+
+/// Enables local capture of ranked shaders during normal play.
+pub fn enable_hot_shader_capture() {
+    hot_capture::enable();
+}
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;

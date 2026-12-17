@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 const WINDOW: usize = 1024;
 const BYTE_LIMIT: u32 = 65536;
 static ENABLED: LazyLock<bool> =
-    LazyLock::new(|| larp_gpu::enabled_by_default("DAIRI_STREAM_PREDICT"));
+    LazyLock::new(|| std::env::var("DAIRI_STREAM_PREDICT").is_ok_and(|value| value.trim() == "1"));
 static READS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -179,6 +179,7 @@ pub(super) fn observe(file: &File, offset: u64, length: u32) {
 
 pub(super) fn report() {
     tracing::info!(
+        enabled = *ENABLED,
         reads = READS.load(Relaxed),
         bytes = BYTES.load(Relaxed),
         matched_requests = HITS.load(Relaxed),
