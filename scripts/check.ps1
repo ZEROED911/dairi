@@ -75,7 +75,12 @@ try {
         }
 
         Set-Location -LiteralPath (Join-Path $repo 'launcher\src-tauri')
-        Invoke-Check $cargo @('test', '--locked')
+        # Match the release layout when the full run shares a target root.
+        $launcherArgs = @('test', '--locked')
+        if ($Scope -eq 'Full' -and $env:CARGO_TARGET_DIR) {
+            $launcherArgs += @('--target-dir', (Join-Path $env:CARGO_TARGET_DIR 'launcher'))
+        }
+        Invoke-Check $cargo $launcherArgs
     }
 } finally {
     Pop-Location
