@@ -15915,6 +15915,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        exact_markers: bool,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -15978,7 +15979,8 @@ impl Host {
                 std::process::exit(1);
             }
         }
-        if let Some(latency) = &p.latency {
+        let plugin = crate::dlssfg::presentation_plugin_requested();
+        if let Some(latency) = p.latency.as_ref().filter(|_| !plugin) {
             use std::os::windows::io::AsRawHandle;
             // SAFETY: this swap chain owns the event and the presenter lock keeps it live.
             let result = unsafe { WaitForSingleObject(HANDLE(latency.as_raw_handle()), 33) };
@@ -16198,13 +16200,13 @@ impl Host {
                 if xefg {
                     crate::xefg::before_present();
                 }
-                let (sync_interval, flags) = if !xefg && !crate::dlssfg::dlss_wanted() && ui_pacing() {
+                let (sync_interval, flags) = if !plugin && ui_pacing() {
                     UI_PACED.fetch_add(1, Ordering::Relaxed);
                     (1, DXGI_PRESENT(0))
                 } else {
                     present_params()
                 };
-                let reflex = exact_present_markers().then(crate::reflex::present_begin);
+                let reflex = exact_markers.then(crate::reflex::present_begin);
                 let present_t0 = std::time::Instant::now();
                 let present_hr = {
                     let _sl_sync = crate::streamline::present_sync();
@@ -16318,7 +16320,7 @@ impl Host {
             } else {
                 let queue = &self.queues[crate::queues::GRAPHICS];
                 let mut waitable = None;
-                if crate::enabled_by_default("DAIRI_WAITABLE_PRESENT") && !crate::dlssfg::dlss_wanted() {
+                if crate::enabled_by_default("DAIRI_WAITABLE_PRESENT") && !crate::dlssfg::presentation_plugin_requested() {
                     let wanted = flags | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
                     let wait_desc = DXGI_SWAP_CHAIN_DESC1 { Flags: wanted.0 as u32, ..desc };
                     if let Ok(chain) = factory.CreateSwapChainForHwnd(queue, hwnd, &wait_desc, None, None)

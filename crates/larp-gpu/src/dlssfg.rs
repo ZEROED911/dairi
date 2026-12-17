@@ -347,6 +347,10 @@ fn wanted() -> (Generator, u32) {
     }
 }
 
+pub(crate) fn presentation_plugin_requested() -> bool {
+    asked() != 0 || crate::xefg::on()
+}
+
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
     !crate::xefg::on() && {
