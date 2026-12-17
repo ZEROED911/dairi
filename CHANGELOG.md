@@ -25,12 +25,23 @@ candidate, not the cost of an individual shader.
   the original recording contexts. DAIRI_ASYNC_COMPUTE=0 disables async compute.
 - DAIRI_GOVERNOR_WAKE=1 selects condition waiting instead of a yield.
   DAIRI_HIGH_RES_TIMER=0 disables the focus timer. DAIRI_BG_IO=1 requests
-  background writer scheduling. DAIRI_PAD_FAST=1 tests shorter active polling.
+  background writer scheduling. DAIRI_PAD_FAST=0 restores normal pad polling.
 - DAIRI_LOG_ASYNC=1 queues ordinary short lines. Direct output can overtake
   them and a forced exit can lose the tail. Warnings stay synchronous.
 - DAIRI_CARD_SPANS=1 adds first-span samples. DAIRI_AIM_TRACE=0,
   DAIRI_PAD_TRACE=0, DAIRI_MAP_TRACE=0 and DAIRI_FRAME_HISTORY=0 disable
   individual traces. Existing card timing controls still apply.
+
+- Async compute keeps native title contexts by default. Surplus CPU workers use
+  independent host translation slots. DAIRI_PRESERVE_ASYNC=0 restores title
+  worker expansion. DAIRI_HEAP_RING=0 selects the normal busy staging allocator.
+- DAIRI_STREAM_PREDICT=0 disables learned read-ahead. DAIRI_AIM_PREFETCH=0 turns
+  off the tighter admission interval on aim. DAIRI_GPU_DETILE_WIDE=0 restores
+  the old GPU detile size restrictions.
+- DAIRI_WAITABLE_PRESENT=0 removes the native flip-chain latency wait.
+  DAIRI_UI_DISPLAY_CAP=0 removes menu and map synchronization to the display.
+  DAIRI_REFLEX_PRESENT_EXACT=0 restores the previous Present marker placement.
+  DAIRI_EARLY_TITLE_SIGNALS=0 restores the previous landing batch boundaries.
 
 ### Launcher
 
@@ -58,9 +69,9 @@ Compare matched routes and toggle one switch per run. Check these summary keys.
 
 No live game, image comparisons, travel markers or cross-adapter traces were
 available. The CPU replay measures synthetic work. It cannot certify GPU time,
-memory, input latency or frame rate. Camera-based prefetch needs a proven
-asset mapping. Shader substitution needs equivalence evidence. Earlier fence
-signals need a verified dependency trace. The disk pipeline cache can still
+memory, input latency or frame rate. Request-history prefetch is available. Scope pipeline warmup still needs
+a reliable shader identity. The ranked shader replacements need captured inputs.
+Signals now land at an eligible prefix. Further advancement requires a verified dependency trace. The disk pipeline cache can still
 miss and the first post-startup interval may be a menu. See docs/v2.7-plan.md.
 
 ## 2.6.0
