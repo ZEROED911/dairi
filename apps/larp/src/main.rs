@@ -247,6 +247,7 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    larp_gpu::framehistory::launch();
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();

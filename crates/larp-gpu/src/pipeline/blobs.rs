@@ -673,6 +673,7 @@ pub(crate) fn pipeline(
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     note_blob_size(blob.len());
                     LOADED.fetch_add(1, Relaxed);
+                    crate::framehistory::pipeline(true);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -722,6 +723,7 @@ pub(crate) fn pipeline(
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
+    crate::framehistory::pipeline(false);
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",

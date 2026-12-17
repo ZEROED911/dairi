@@ -116,3 +116,54 @@ mod tests {
         assert_eq!(m.push(40_000), 225_000_000);
     }
 }
+
+static LAUNCHED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static READY_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static BUILT: AtomicU64 = AtomicU64::new(0);
+static LOADED: AtomicU64 = AtomicU64::new(0);
+static WAITS: AtomicU64 = AtomicU64::new(0);
+static WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+pub fn launch() {
+    LAUNCHED.get_or_init(std::time::Instant::now);
+}
+
+pub(crate) fn first_post_startup() {
+    if let Some(start) = LAUNCHED.get() {
+        READY_MS.get_or_init(|| {
+            let ms = start.elapsed().as_millis() as u64;
+            tracing::info!(
+                first_post_startup_ms = ms,
+                "first present interval after pipeline startup"
+            );
+            ms
+        });
+    }
+}
+
+pub(crate) fn pipeline(from_disk: bool) {
+    if READY_MS.get().is_some() {
+        let count = if from_disk { &LOADED } else { &BUILT };
+        count.fetch_add(1, Relaxed);
+    }
+}
+
+pub(crate) fn waited(duration: std::time::Duration) {
+    if READY_MS.get().is_some() {
+        WAITS.fetch_add(1, Relaxed);
+        WAIT_US.fetch_add(duration.as_micros() as u64, Relaxed);
+    }
+}
+
+pub(crate) fn loading_summary() -> [(&'static str, u64); 5] {
+    [
+        (
+            "first_post_startup_ms",
+            READY_MS.get().copied().unwrap_or(0),
+        ),
+        ("pso_post_built", BUILT.load(Relaxed)),
+        ("pso_post_loaded", LOADED.load(Relaxed)),
+        ("pso_post_waits", WAITS.load(Relaxed)),
+        ("pso_post_wait_us", WAIT_US.load(Relaxed)),
+    ]
+}

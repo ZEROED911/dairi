@@ -2171,6 +2171,7 @@ fn summary_now() -> (u64, String) {
     let session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let mut streaming = streaming_counters();
     streaming.extend(crate::inputtrace::summary());
+    streaming.extend(crate::framehistory::loading_summary());
     let line = session.line(
         SEVERE_HITCHES.load(Ordering::Relaxed),
         frame_time_lows(),
@@ -15338,6 +15339,7 @@ impl Meter {
             let started_up = !crate::pipeline::startup_active();
             if started_up {
                 note_frame_time(u64::from(dt_us));
+                crate::framehistory::first_post_startup();
                 crate::framehistory::frame(&mut self.moments, dt_us);
                 crate::fpsmatch::note(u64::from(dt_us));
             }
