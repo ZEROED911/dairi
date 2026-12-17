@@ -117,6 +117,26 @@ mod tests {
     }
 }
 
+static PARKS: AtomicU64 = AtomicU64::new(0);
+static PARK_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static PARK_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn recording_wait(elapsed: std::time::Duration, timed_out: bool) {
+    PARKS.fetch_add(1, Relaxed);
+    PARK_US.fetch_add(elapsed.as_micros() as u64, Relaxed);
+    if timed_out {
+        PARK_TIMEOUTS.fetch_add(1, Relaxed);
+    }
+}
+
+pub(crate) fn park_summary() -> [(&'static str, u64); 3] {
+    [
+        ("thin_parks", PARKS.load(Relaxed)),
+        ("thin_timeouts", PARK_TIMEOUTS.load(Relaxed)),
+        ("thin_park_us", PARK_US.load(Relaxed)),
+    ]
+}
+
 static LOG_STATS: std::sync::OnceLock<fn() -> [u64; 4]> = std::sync::OnceLock::new();
 
 pub fn set_log_stats(stats: fn() -> [u64; 4]) {

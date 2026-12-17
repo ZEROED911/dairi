@@ -1496,8 +1496,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let _waiter = WaiterGuard::new(target);
             let inner = held(&target.inner);
             if !target.done() && (REWRITING.get() || inner.active || inner.chunks.is_empty()) {
+                let park = std::time::Instant::now();
                 let res = target.moved.wait_timeout(inner, std::time::Duration::from_micros(500));
+                let timed_out = res.as_ref().is_ok_and(|(_, state)| state.timed_out());
                 drop(res);
+                crate::framehistory::recording_wait(park.elapsed(), timed_out);
             }
         }
     }
