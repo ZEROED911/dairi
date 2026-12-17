@@ -4,13 +4,24 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
+#include <chrono>
+#include <cstring>
+#include <intrin.h>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <fstream>
 #include <iterator>
+#ifdef DAIRI_AGILITY_VERSION
+extern "C" {
+__declspec(dllexport) extern const UINT D3D12SDKVersion = DAIRI_AGILITY_VERSION;
+__declspec(dllexport) const char* D3D12SDKPath = ".\\D3D12\\";
+}
+#endif
+
 using Microsoft::WRL::ComPtr;
 #define CHECK(call) do { HRESULT result = (call); if (FAILED(result)) { \
     fprintf(stderr, "%s failed at line %d (0x%08lx)\n", #call, __LINE__, result); \
@@ -427,20 +438,32 @@ void replay_dxr(ID3D12Device* dev, bool required) {
 
     // A static structure can use the exact compacted footprint.
     build.SourceAccelerationStructureData = 0;
-    build.DestAccelerationStructureData = originalAddress;
     build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO staticSizes{};
+    dxr->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &staticSizes);
+    if (!staticSizes.ResultDataMaxSizeInBytes || !staticSizes.ScratchDataSizeInBytes)
+        throw std::runtime_error("invalid static DXR prebuild sizes");
+    auto staticSource = asBuffer(staticSizes.ResultDataMaxSizeInBytes);
+    auto staticScratch = committed_buffer(dev, staticSizes.ScratchDataSizeInBytes,
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
+    auto staticScratchReady = transition(staticScratch.Get(), D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    cmd->ResourceBarrier(1, &staticScratchReady);
+    const auto staticAddress = staticSource->GetGPUVirtualAddress();
+    build.DestAccelerationStructureData = staticAddress;
+    build.ScratchAccelerationStructureData = staticScratch->GetGPUVirtualAddress();
     query.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
     query.DestBuffer = post->GetGPUVirtualAddress();
     cmd->BuildRaytracingAccelerationStructure(&build, 1, &query);
-    uav(original.Get());
+    uav(staticSource.Get());
     readSizes(3, reported);
     const UINT64 staticSize = reported[0];
     const UINT64 cloneSize = reported[3];
-    if (cloneSize != refitSize || !staticSize || staticSize > sizes.ResultDataMaxSizeInBytes)
+    if (cloneSize != refitSize || !staticSize || staticSize > staticSizes.ResultDataMaxSizeInBytes)
         throw std::runtime_error("invalid refitted clone or static compacted size");
     auto exact = asBuffer(staticSize);
     const auto exactAddress = exact->GetGPUVirtualAddress();
-    cmd->CopyRaytracingAccelerationStructure(exactAddress, originalAddress, compact);
+    cmd->CopyRaytracingAccelerationStructure(exactAddress, staticAddress, compact);
     uav(exact.Get());
     query.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE;
     cmd->EmitRaytracingAccelerationStructurePostbuildInfo(&query, 1, &exactAddress);
@@ -459,21 +482,197 @@ UINT64 validation_warnings(ID3D12InfoQueue* info) {
         std::vector<char> storage(bytes);
         auto message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
         CHECK(info->GetMessage(i, message, &bytes));
+        // Query the same capability API as the shipping runtime under Agility 620.
+        if (message->Severity == D3D12_MESSAGE_SEVERITY_WARNING &&
+            strstr(message->pDescription, "ID3D12Device::CheckFeatureSupport is superseded by ID3D12Device16::CheckFeatureSupport1"))
+            continue;
         if (message->Severity <= D3D12_MESSAGE_SEVERITY_WARNING && warnings++ < 5)
             fprintf(stderr, "%s\n", message->pDescription);
     }
     return warnings;
 }
 
+static void print_adapter(UINT index, IDXGIAdapter1* adapter) {
+    DXGI_ADAPTER_DESC1 desc{};
+    CHECK(adapter->GetDesc1(&desc));
+    printf("adapter=%u vendor=0x%04x device=0x%04x software=%u local_mib=%llu\n",
+        index, desc.VendorId, desc.DeviceId,
+        unsigned((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0),
+        static_cast<unsigned long long>(desc.DedicatedVideoMemory >> 20));
+}
+
+static void probe_buffer(ID3D12Device* dev, const char* label,
+    D3D12_HEAP_PROPERTIES properties, bool uav, UINT64 mib = 4) {
+    const size_t bytes = static_cast<size_t>(mib << 20);
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    Buffer buffer;
+    if (uav) {
+        D3D12_HEAP_DESC heapDesc{};
+        heapDesc.SizeInBytes = bytes;
+        heapDesc.Properties = properties;
+        heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        ComPtr<ID3D12Heap> heap;
+        HRESULT allocation = dev->CreateHeap(&heapDesc, IID_PPV_ARGS(&heap));
+        printf("%s heap=0x%08lx\n", label, allocation);
+        if (FAILED(allocation)) return;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        allocation = dev->CreatePlacedResource(heap.Get(), 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(&buffer));
+        printf("%s placed=0x%08lx\n", label, allocation);
+        if (FAILED(allocation)) return;
+        // Keep the placed heap alive until its resource is released.
+        const D3D12_RANGE empty{};
+        void* data = nullptr;
+        allocation = buffer->Map(0, &empty, &data);
+        printf("%s map=0x%08lx pointer=%u\n", label, allocation, unsigned(data != nullptr));
+        if (SUCCEEDED(allocation)) buffer->Unmap(0, &empty);
+        buffer.Reset();
+        return;
+    }
+    const auto state = properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD ?
+        D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_GENERIC_READ;
+    HRESULT allocation = dev->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
+        state, nullptr, IID_PPV_ARGS(&buffer));
+    printf("%s committed=0x%08lx\n", label, allocation);
+    if (FAILED(allocation)) {
+        if (properties.Type == D3D12_HEAP_TYPE_UPLOAD) CHECK(allocation);
+        return;
+    }
+    const D3D12_RANGE empty{};
+    void* data = nullptr;
+    allocation = buffer->Map(0, &empty, &data);
+    printf("%s map=0x%08lx pointer=%u\n", label, allocation, unsigned(data != nullptr));
+    if (FAILED(allocation)) {
+        if (properties.Type == D3D12_HEAP_TYPE_UPLOAD) CHECK(allocation);
+        return;
+    }
+    if (!data) throw std::runtime_error("upload mapping returned a null pointer");
+    std::vector<uint32_t> source(bytes / sizeof(uint32_t));
+    std::mt19937 generator(0x29);
+    for (auto& word : source) word = generator();
+    memcpy(data, source.data(), bytes);
+    _mm_sfence();
+    constexpr unsigned rounds = 32;
+    const auto start = std::chrono::steady_clock::now();
+    for (unsigned i = 0; i < rounds; ++i) {
+        source.front() = i;
+        memcpy(data, source.data(), bytes);
+        _mm_sfence();
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const D3D12_RANGE written{0, bytes};
+    buffer->Unmap(0, &written);
+
+    D3D12_HEAP_PROPERTIES readbackProperties{};
+    readbackProperties.Type = D3D12_HEAP_TYPE_READBACK;
+    Buffer readback;
+    CHECK(dev->CreateCommittedResource(&readbackProperties, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
+    Lane copy;
+    copy.init(dev, D3D12_COMMAND_LIST_TYPE_COPY);
+    copy.cmd->CopyBufferRegion(readback.Get(), 0, buffer.Get(), 0, bytes);
+    CHECK(copy.cmd->Close());
+    ComPtr<ID3D12Fence> fence;
+    CHECK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    ID3D12CommandList* lists[] = {copy.cmd.Get()};
+    copy.queue->ExecuteCommandLists(1, lists);
+    CHECK(copy.queue->Signal(fence.Get(), 1));
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event) throw std::runtime_error("upload probe event creation failed");
+    const HRESULT armed = fence->SetEventOnCompletion(1, event);
+    const DWORD status = SUCCEEDED(armed) ? WaitForSingleObject(event, 30000) : WAIT_FAILED;
+    CloseHandle(event);
+    CHECK(armed);
+    if (status != WAIT_OBJECT_0) throw std::runtime_error("upload probe copy did not complete");
+    CHECK(dev->GetDeviceRemovedReason());
+    CHECK(readback->Map(0, &written, &data));
+    const bool exact = memcmp(data, source.data(), bytes) == 0;
+    readback->Unmap(0, &empty);
+    printf("%s cpu_write_mib_s=%.1f readback_exact=%u\n",
+        label, double((bytes * rounds) >> 20) / seconds, unsigned(exact));
+    if (!exact) throw std::runtime_error("upload probe readback differs");
+}
+
+static void probe_adapter(ID3D12Device* dev, ID3D12InfoQueue* info, UINT64 uavMiB) {
+    D3D12_FEATURE_DATA_ARCHITECTURE1 arch{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 wave{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 barriers{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16 upload{};
+    const auto archResult = dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch, sizeof(arch));
+    const auto waveResult = dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &wave, sizeof(wave));
+    const auto barrierResult = dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &barriers, sizeof(barriers));
+    const auto uploadResult = dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &upload, sizeof(upload));
+    printf("architecture=0x%08lx uma=%d coherent_uma=%d\n", archResult, arch.UMA, arch.CacheCoherentUMA);
+    printf("wave=0x%08lx ops=%d min=%u max=%u\n", waveResult, wave.WaveOps, wave.WaveLaneCountMin, wave.WaveLaneCountMax);
+    printf("options12=0x%08lx enhanced_barriers=%d\n", barrierResult, barriers.EnhancedBarriersSupported);
+    printf("options16=0x%08lx gpu_upload=%d\n", uploadResult, upload.GPUUploadHeapSupported);
+    D3D12_HEAP_PROPERTIES properties{};
+    properties.Type = D3D12_HEAP_TYPE_UPLOAD;
+    probe_buffer(dev, "system-upload", properties, false);
+    const bool localUpload = SUCCEEDED(uploadResult) && upload.GPUUploadHeapSupported;
+    properties.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+    if (localUpload) probe_buffer(dev, "gpu-upload", properties, false);
+    if (info && validation_warnings(info)) throw std::runtime_error("upload copy triggered graphics validation");
+    // A failed UAV allocation is a measured result. It may emit a validation message.
+    printf("mapped_uav_mib=%llu\n", static_cast<unsigned long long>(uavMiB));
+    if (localUpload) probe_buffer(dev, "gpu-upload-uav", properties, true, uavMiB);
+    if (SUCCEEDED(archResult) && arch.UMA) {
+        properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+        properties.CPUPageProperty = arch.CacheCoherentUMA ?
+            D3D12_CPU_PAGE_PROPERTY_WRITE_BACK : D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+        properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+        probe_buffer(dev, "uma-uav", properties, true, uavMiB);
+    }
+    if (info) validation_warnings(info);
+}
+
+static unsigned long numeric_argument(const char* argument) {
+    const std::string value = argument;
+    if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+        throw std::runtime_error("expected an unsigned integer argument");
+    return std::stoul(value);
+}
+
 int main(int argc, char** argv) try {
     bool validate = !(argc > 1 && std::string(argv[1]) == "--no-debug");
     if (!validate) { argc--; argv++; }
+    ComPtr<IDXGIFactory4> factory;
+    CHECK(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)));
+    if (argc == 2 && std::string(argv[1]) == "--list-adapters") {
+        for (UINT i = 0;; ++i) {
+            ComPtr<IDXGIAdapter1> adapter;
+            const HRESULT enumerated = factory->EnumAdapters1(i, &adapter);
+            if (enumerated == DXGI_ERROR_NOT_FOUND) break;
+            CHECK(enumerated);
+            print_adapter(i, adapter.Get());
+        }
+        return 0;
+    }
+    ComPtr<IDXGIAdapter1> adapter;
+    const bool explicitAdapter = argc > 2 && std::string(argv[1]) == "--adapter";
+    if (explicitAdapter) {
+        const auto index = numeric_argument(argv[2]);
+        CHECK(factory->EnumAdapters1(index, &adapter));
+        print_adapter(index, adapter.Get());
+        argc -= 2;
+        argv += 2;
+    } else {
+        CHECK(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
+    }
+    const bool capabilities = (argc == 2 || argc == 3) && std::string(argv[1]) == "--probe-adapter";
+    const auto uavMiB = capabilities && argc == 3 ? numeric_argument(argv[2]) : 4;
+    if (uavMiB < 1 || uavMiB > 1024) throw std::runtime_error("mapped heap size must be 1-1024 MiB");
     bool negative = argc==2 && std::string(argv[1])=="--negative";
     const bool dxrOnly = argc==2 && std::string(argv[1])=="--dxr";
     const bool probeWindow = argc==2 && std::string(argv[1])=="--present";
     const bool invalidHandoff = argc==2 && std::string(argv[1])=="--invalid-handoff";
     if (invalidHandoff && !validate) throw std::runtime_error("handoff control requires validation");
-    if (!dxrOnly && !negative && !probeWindow && !invalidHandoff && argc != 1 && argc != 5) throw std::runtime_error("expected reference.dxil candidate.dxil input.bin expected.bin");
+    if (!dxrOnly && !negative && !probeWindow && !invalidHandoff && !capabilities && argc != 1 && argc != 5) throw std::runtime_error("expected reference.dxil candidate.dxil input.bin expected.bin");
     ComPtr<ID3D12Debug1> debug;
     if (validate) {
         CHECK(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
@@ -481,14 +680,19 @@ int main(int argc, char** argv) try {
         debug->SetEnableGPUBasedValidation(TRUE);
         debug->SetEnableSynchronizedCommandQueueValidation(TRUE);
     }
-    ComPtr<IDXGIFactory4> factory;
-    CHECK(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)));
-    ComPtr<IDXGIAdapter> warp;
-    CHECK(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
     ComPtr<ID3D12Device> dev;
-    CHECK(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)));
+    CHECK(D3D12CreateDevice(adapter.Get(), explicitAdapter ? D3D_FEATURE_LEVEL_12_0 : D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)));
     ComPtr<ID3D12InfoQueue> info;
     if (validate) CHECK(dev.As(&info));
+    if (capabilities) {
+#ifdef DAIRI_AGILITY_VERSION
+        printf("agility_sdk=%u\n", D3D12SDKVersion);
+#else
+        puts("agility_sdk=inbox");
+#endif
+        probe_adapter(dev.Get(), info.Get(), uavMiB);
+        return 0;
+    }
     if (argc==5 && std::string(argv[1])=="--raster-pair") return raster_pair(dev.Get(),info.Get(),argv+2);
     auto load = [](const char* name) {
         std::ifstream file(name, std::ios::binary);
@@ -787,6 +991,11 @@ int main(int argc, char** argv) try {
         mappedHeapDesc.Properties.CPUPageProperty=architecture.CacheCoherentUMA
             ?D3D12_CPU_PAGE_PROPERTY_WRITE_BACK:D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
         mappedHeapDesc.Properties.MemoryPoolPreference=D3D12_MEMORY_POOL_L0;
+        if (explicitAdapter && cardRing) {
+            mappedHeapDesc.Properties.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+            mappedHeapDesc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+            mappedHeapDesc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+        }
         mappedHeapDesc.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
         ComPtr<ID3D12Heap> mappedHeap;
         CHECK(dev->CreateHeap(&mappedHeapDesc,IID_PPV_ARGS(&mappedHeap)));
@@ -840,7 +1049,7 @@ int main(int argc, char** argv) try {
             mappedResult->Unmap(0,&none);
         }
         mappedInput->Unmap(0,nullptr);
-        printf("mapped UAV heap generations=2 mixed_cpu_gpu_writes=2 differing_words=%u\n",mappedBad);
+        printf("mapped UAV heap kind=%d generations=2 mixed_cpu_gpu_writes=2 differing_words=%u\n", mappedHeapDesc.Properties.Type, mappedBad);
         if (mappedBad) throw std::runtime_error("mapped UAV replay failed");
     }
     Lane graphics;
@@ -996,8 +1205,8 @@ int main(int argc, char** argv) try {
         if(static_cast<char*>(mapped)[i]!=expected[i%expected.size()]) bad++;
     }
     back->Unmap(0,&none);
-    printf("WARP validation=%d words=%u async_queues=3 signals=%llu differing_bytes=%zu warnings_or_errors=%llu\n",
-        validate,words,graphicsFence+2,bad,errors);
+    printf("%s validation=%d words=%u async_queues=3 signals=%llu differing_bytes=%zu warnings_or_errors=%llu\n",
+        explicitAdapter ? "D3D12 native" : "WARP", validate,words,graphicsFence+2,bad,errors);
     if (negative) return (bad==words && !errors)?0:1;
     return (bad||errors)?1:0;
 } catch(const std::exception& e) { fprintf(stderr,"%s\n",e.what()); return 2; }
