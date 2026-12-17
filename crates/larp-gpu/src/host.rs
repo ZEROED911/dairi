@@ -17068,30 +17068,60 @@ impl Host {
         Some((buffer, heap))
     }
 
-    /// [`Host::uav_buffer_in_heap`] in card memory the CPU maps
-    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, where the host has it), the buffer
-    /// mapped: what the CPU writes there the card reads in place, with no
-    /// copy (`LARP_HEAP_DIRECT=1`, `crate::heapfeed`; LarpCity #5707). `None`
-    /// where the host has no such heaps (Windows 11 before 24H2, or no large
-    /// BAR), or one could not be made or mapped: the caller then makes the
-    /// default one and feeds it through the copy queue.
+    /// A mapped UAV heap can also host the title's typed buffer aliases.
+    /// Prefer local memory. On UMA, use mapped system memory when needed.
+    /// On discrete adapters the system-memory route is explicitly selectable
+    /// because the shaders then fetch across the bus.
     pub(crate) fn uav_buffer_in_mapped_heap(
         &self,
         pool: Pool,
         size: u64,
     ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
-        if !crate::heapfeed::mapped_heap_allowed(self.card_mapped_supported()) {
-            return None;
+        if crate::heapfeed::mapped_heap_allowed(self.card_mapped_supported()) {
+            let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+            if let Some(buffer) = self.try_mapped_uav_heap(pool, size, props) {
+                return Some(buffer);
+            }
         }
+        let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        // SAFETY: query node 0 into the matching feature structure.
+        let queried = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut architecture).cast(),
+                size_of_val(&architecture) as u32,
+            )
+        };
+        let uma = queried.is_ok() && architecture.UMA.as_bool();
+        if uma || crate::enabled_opt_in("DAIRI_HEAP_DIRECT_SYSTEM")
+        {
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: if uma && architecture.CacheCoherentUMA.as_bool() {
+                    D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+                } else {
+                    D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
+                },
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            return self.try_mapped_uav_heap(pool, size, props);
+        }
+        None
+    }
+
+    fn try_mapped_uav_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        properties: D3D12_HEAP_PROPERTIES,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: size.max(1),
-            Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
-                ..Default::default()
-            },
+            Properties: properties,
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
@@ -17099,7 +17129,7 @@ impl Host {
         // SAFETY: plain creation.
         let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
         let Some(heap) = made.ok().and(heap) else {
-            tracing::warn!(size, "host buffers: no heap in card memory the CPU maps for an unordered-access buffer");
+            tracing::warn!(size, kind = properties.Type.0, "host buffers: could not create mapped UAV heap");
             return None;
         };
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
@@ -17112,7 +17142,9 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
-        note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
+        note_buffer("unordered access over a mapped heap", &buffer, size);
+        tracing::info!(size, kind = properties.Type.0, pool = properties.MemoryPoolPreference.0,
+            "fed heap backing is CPU-visible");
         Some((buffer, heap, data.cast()))
     }
 

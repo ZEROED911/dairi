@@ -2564,8 +2564,8 @@ impl Shadow {
         Some(shadow)
     }
 
-    /// The fed heap's bytes as the CPU maps them, when they are in card
-    /// memory the CPU maps ([`Shadow::fed_copy`], `LARP_HEAP_DIRECT`).
+    /// The fed heap's bytes as the CPU maps them, when it has CPU-visible
+    /// backing ([`Shadow::fed_copy`], `LARP_HEAP_DIRECT`).
     pub(crate) fn fed_mapping(&self) -> Option<*mut u8> {
         self.lines.as_ref().map(|l| l.mapped).filter(|&m| m != 0).map(|m| m as *mut u8)
     }

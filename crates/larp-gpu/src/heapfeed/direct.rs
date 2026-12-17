@@ -122,10 +122,10 @@ fn stripes_of(from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
 impl Marks {
     /// For a heap of `heap_len` bytes whose first fill is queued: every
     /// stripe waits for its cut.
-    fn new(heap_len: usize) -> Marks {
+    fn new(heap_len: usize, initial_copy: u64) -> Marks {
         let stripes = heap_len.div_ceil(SPAN);
         Marks {
-            copy: (0..stripes).map(|_| AtomicU64::new(PENDING)).collect(),
+            copy: (0..stripes).map(|_| AtomicU64::new(initial_copy)).collect(),
             direct: (0..stripes).map(|_| AtomicU64::new(0)).collect(),
         }
     }
@@ -192,18 +192,21 @@ pub(super) fn totals() -> [u64; 4] {
     [u64::from(in_use()), TOTAL_RANGES.load(Relaxed), TOTAL_BYTES.load(Relaxed), TOTAL_BATCHES.load(Relaxed)]
 }
 
-fn batch_safe(queued: bool, sent: u64, cut: u64, finished: u64) -> bool {
-    !queued && sent <= finished && cut <= finished
+fn batch_safe(unflushed: bool, sent: u64, cut: u64, finished: u64) -> bool {
+    !unflushed && sent <= finished && cut <= finished
 }
 
 /// Called from the only writer in sharded mode, under the submission lock.
 /// Neither other producers (which only stage snapshots), nor later
 /// submissions can touch the map during this drain.
-pub(super) fn batch_allowed(queued: bool) -> bool {
-    batch_safe(queued, LAST_SEND.load(Relaxed), cut_now(), crate::host::finished())
+pub(super) fn batch_allowed(unflushed: bool) -> bool {
+    batch_safe(unflushed, LAST_SEND.load(Relaxed), cut_now(), crate::host::finished())
 }
 
 pub(super) fn staged(ranges: usize, bytes: u64, pending: bool) {
+    if ranges == 0 {
+        return;
+    }
     let i = if pending { 2 } else { 4 };
     COUNTS[i].fetch_add(ranges as u64, Relaxed);
     COUNTS[i + 1].fetch_add(bytes, Relaxed);
@@ -263,10 +266,11 @@ pub(super) fn in_use() -> bool {
     MARKS.get().is_some()
 }
 
-/// The heap's `heap_len` bytes went up whole by a queued copy (the first
-/// fill): every stripe waits for its cut.
+/// Publish the first fill after the CPU's mapped writes have drained.
 pub(super) fn start(heap_len: usize) {
-    let _ = MARKS.set(Marks::new(heap_len));
+    drain();
+    let _ = MARKS.set(Marks::new(heap_len, 0));
+    count_written(1, heap_len as u64);
 }
 
 /// Whether a cut submission has not been handed to the card yet (P0,
@@ -456,7 +460,7 @@ mod tests {
 
     #[test]
     fn a_merged_or_padded_copy_must_reserve_both_stripes() {
-        let m = Marks::new(2 * SPAN);
+        let m = Marks::new(2 * SPAN, PENDING);
         m.sent([(0, 2 * SPAN as u64)].into_iter(), 1);
         m.queued(SPAN - 32, SPAN - 2);
         m.queued(SPAN - 2, SPAN + 4);
@@ -510,7 +514,7 @@ mod tests {
 
     #[test]
     fn a_copy_not_cut_yet_holds_past_finished_submissions() {
-        let m = Marks::new(4 * SPAN);
+        let m = Marks::new(4 * SPAN, PENDING);
         m.sent([(0, 4 * SPAN as u64)].into_iter(), 10);
         m.queued(SPAN + 5, SPAN + 9);
         assert_eq!(m.check(SPAN, SPAN + 16, 11, 11), Verdict::CopyPending);
@@ -524,7 +528,7 @@ mod tests {
 
     #[test]
     fn the_first_fill_holds_every_stripe_until_it_has_run() {
-        let m = Marks::new(3 * SPAN + 1);
+        let m = Marks::new(3 * SPAN + 1, PENDING);
         assert_eq!(m.check(0, 1, 50, 50), Verdict::CopyPending);
         assert_eq!(m.check(3 * SPAN, 3 * SPAN + 1, 50, 50), Verdict::CopyPending);
         m.sent([(0, (3 * SPAN + 1) as u64)].into_iter(), 51);
@@ -536,7 +540,7 @@ mod tests {
 
     #[test]
     fn a_write_in_place_holds_its_stripe_while_its_first_viewer_runs() {
-        let m = Marks::new(2 * SPAN);
+        let m = Marks::new(2 * SPAN, PENDING);
         m.sent([(0, 2 * SPAN as u64)].into_iter(), 1);
         // Written with submissions cut up to 7: 8 sees it first.
         m.wrote(10, 20, 7);
@@ -556,7 +560,7 @@ mod tests {
 
     #[test]
     fn the_first_viewer_is_the_queued_copys_submission_under_submit_ahead() {
-        let m = Marks::new(SPAN);
+        let m = Marks::new(SPAN, PENDING);
         let mut x = 0x2545_F491_4F6C_DD1Du64;
         let (mut cut, mut calls) = (0u64, 0u64);
         let mut line: std::collections::VecDeque<u64> = std::collections::VecDeque::new();

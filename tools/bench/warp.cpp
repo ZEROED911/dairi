@@ -341,9 +341,77 @@ int main(int argc, char** argv) try {
     }
     // Exercise an actual 640x360 graphics pipeline, render target and readback.
     // The two fixture pixel programs have the same integer result for each pixel.
+    // The CPU populates a placed UAV heap directly. A disjoint GPU copy
+    // shares that backing, and the compute shader sees both sets of bytes.
+    if (argc!=5) {
+        constexpr UINT mappedWords=64, chunk=65536;
+        D3D12_HEAP_DESC mappedHeapDesc{};
+        mappedHeapDesc.SizeInBytes=2*chunk;
+        mappedHeapDesc.Properties.Type=D3D12_HEAP_TYPE_CUSTOM;
+        D3D12_FEATURE_DATA_ARCHITECTURE1 architecture{};
+        CHECK(dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1,&architecture,sizeof(architecture)));
+        mappedHeapDesc.Properties.CPUPageProperty=architecture.CacheCoherentUMA
+            ?D3D12_CPU_PAGE_PROPERTY_WRITE_BACK:D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+        mappedHeapDesc.Properties.MemoryPoolPreference=D3D12_MEMORY_POOL_L0;
+        mappedHeapDesc.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        ComPtr<ID3D12Heap> mappedHeap;
+        CHECK(dev->CreateHeap(&mappedHeapDesc,IID_PPV_ARGS(&mappedHeap)));
+        D3D12_RESOURCE_DESC mappedDesc{};
+        mappedDesc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+        mappedDesc.Width=chunk;
+        mappedDesc.Height=mappedDesc.DepthOrArraySize=mappedDesc.MipLevels=1;
+        mappedDesc.SampleDesc.Count=1;
+        mappedDesc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        mappedDesc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        Buffer mappedInput,mappedOutput;
+        CHECK(dev->CreatePlacedResource(mappedHeap.Get(),0,&mappedDesc,D3D12_RESOURCE_STATE_COMMON,
+            nullptr,IID_PPV_ARGS(&mappedInput)));
+        CHECK(dev->CreatePlacedResource(mappedHeap.Get(),chunk,&mappedDesc,D3D12_RESOURCE_STATE_COMMON,
+            nullptr,IID_PPV_ARGS(&mappedOutput)));
+        void* cpu=nullptr;
+        CHECK(mappedInput->Map(0,&none,&cpu));
+        auto mappedResult=buffer(mappedWords*sizeof(UINT),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+        Lane mappedLane;
+        mappedLane.init(dev.Get(),D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        unsigned mappedBad=0;
+        for (unsigned gen=0;gen<2;gen++) {
+            if (gen) {
+                CHECK(mappedLane.alloc->Reset());
+                CHECK(mappedLane.cmd->Reset(mappedLane.alloc.Get(),nullptr));
+            }
+            std::vector<UINT> wanted(mappedWords);
+            for (UINT i=0;i<mappedWords;i++) wanted[i]=0x54140306u+i+gen;
+            memcpy(cpu,wanted.data(),(mappedWords-1)*sizeof(UINT));
+            memcpy(&wanted.back(),input.data(),sizeof(UINT));
+            MemoryBarrier();
+
+            auto mappedCmd=mappedLane.cmd.Get();
+            mappedCmd->CopyBufferRegion(mappedInput.Get(),(mappedWords-1)*sizeof(UINT),upload.Get(),0,sizeof(UINT));
+            auto ready=transition(mappedInput.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            mappedCmd->ResourceBarrier(1,&ready);
+            mappedCmd->SetComputeRootSignature(root.Get());
+            mappedCmd->SetPipelineState(states[0].Get());
+            mappedCmd->SetComputeRootShaderResourceView(0,mappedInput->GetGPUVirtualAddress());
+            mappedCmd->SetComputeRootUnorderedAccessView(1,mappedOutput->GetGPUVirtualAddress());
+            mappedCmd->SetComputeRoot32BitConstant(2,mappedWords,0);
+            mappedCmd->Dispatch(1,1,1);
+            auto done=transition(mappedOutput.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            mappedCmd->ResourceBarrier(1,&done);
+            mappedCmd->CopyBufferRegion(mappedResult.Get(),0,mappedOutput.Get(),0,mappedWords*sizeof(UINT));
+            const UINT64 ticket=8+2*generations+gen;
+            mappedLane.submit(fence.Get(),ticket);
+            wait_cpu(ticket);
+            CHECK(mappedResult->Map(0,nullptr,&mapped));
+            for (UINT i=0;i<mappedWords;i++) mappedBad+=static_cast<UINT*>(mapped)[i]!=wanted[i];
+            mappedResult->Unmap(0,&none);
+        }
+        mappedInput->Unmap(0,nullptr);
+        printf("mapped UAV heap generations=2 mixed_cpu_gpu_writes=2 differing_words=%u\n",mappedBad);
+        if (mappedBad) throw std::runtime_error("mapped UAV replay failed");
+    }
     Lane graphics;
     graphics.init(dev.Get(),D3D12_COMMAND_LIST_TYPE_DIRECT);
-    UINT64 graphicsFence=8+2*generations;
+    UINT64 graphicsFence=10+2*generations;
     auto compile=[](const char* code,const char* profile) {
         ComPtr<ID3DBlob> binary;
         CHECK(D3DCompile(code,strlen(code),nullptr,nullptr,nullptr,"main",profile,0,0,&binary,nullptr));

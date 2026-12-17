@@ -816,12 +816,29 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     count(FAULTED, 1);
     // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
     // by this thread under the feed's lock.
-    let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    let into = unsafe {
+        // The destination can be uninitialized vector capacity. Initialize
+        // it before lending a typed slice to the kernel fallback.
+        std::ptr::write_bytes(dst, 0, len);
+        std::slice::from_raw_parts_mut(dst, len)
+    };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
     }
 }
 
+/// Append a fully initialized snapshot without a redundant zeroing pass.
+fn append_snapshot(scratch: &mut Vec<u8>, source: usize, len: usize) -> usize {
+    let offset = scratch.len();
+    scratch.reserve(len);
+    // SAFETY: the spare capacity covers len bytes. take initializes the full
+    // reservation before it becomes part of the vector.
+    unsafe {
+        take(source, scratch.as_mut_ptr().add(offset), len);
+        scratch.set_len(offset + len);
+    }
+    offset
+}
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
 /// staging arena buffer can be coalesced into the previous entry `(prev_arena,
 /// prev_offset, prev_at, prev_len, prev_pieces)` without introducing any gap.
@@ -1022,10 +1039,7 @@ impl Feed {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
             }
-            let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            let scratch_off = append_snapshot(&mut self.scratch, from, byte_len);
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
@@ -1645,10 +1659,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                 // write-combined stalls, zero `writers_done` waits, and full
                 // cross-shard coalescing at `send()` time.
                 if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
-                    let scratch_off = s.scratch.len();
-                    s.scratch.resize(scratch_off + byte_len, 0);
-                    // SAFETY: `s.scratch` is normal cached RAM of length `scratch_off + byte_len`.
-                    take(a, unsafe { s.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+                    let scratch_off = append_snapshot(&mut s.scratch, a, byte_len);
                     let at = (a - start) as u64;
                     let seq = next_seq();
                     s.pending_min_at = s.pending_min_at.min(at);
@@ -1955,7 +1966,20 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Some(mapped) = shadow.fed_mapping() {
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = feed.model.as_mut() {
+                take(start, model.as_mut_ptr(), end - start);
+                // SAFETY: the mapping belongs to this not-yet-published heap.
+                unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), mapped, end - start) };
+            } else {
+                take(start, mapped, end - start);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            take(start, mapped, end - start);
+            direct::start(end - start);
+            feed.direct = mapped as usize;
+        } else if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -1981,14 +2005,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
-        // `LARP_HEAP_DIRECT`: announcements written in place, once this
-        // fill's copy has run ([`direct`]).
-        if let Some(mapped) = shadow.fed_mapping() {
-            feed.direct = mapped as usize;
-            direct::start(end - start);
-            tracing::info!(
-                sharded = use_shards(), "fed heap mapped (DAIRI_HEAP_DIRECT), unsafe batches stay queued"
-            );
+        if feed.direct != 0 {
+            tracing::info!(sharded = use_shards(), "fed heap filled in place");
         }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
@@ -3416,14 +3434,19 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     }
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
-        // The entire sharded batch must be eligible. Do not split across
-        // copy and mapped destinations, or cross a previous drain's copy.
-        let mapped = (guard.direct != 0 && !sc.writes.is_empty() && direct::batch_allowed(!queued.is_empty()))
+        // The partition below keeps every write conflicting with a queued
+        // copy on the staged path. Only earlier submissions can still be
+        // reading the remaining writes when the GPU has not retired.
+        let mapped = (guard.direct != 0 && !sc.writes.is_empty()
+            && direct::batch_allowed(!guard.pending_small.is_empty()))
             .then_some((guard.direct, heap.end - heap.start));
-        if guard.direct != 0 && mapped.is_none() && use_shards() {
-            let bytes = sc.scratch_pool.iter().map(|s| s.len() as u64).sum::<u64>()
-                + queued.iter().map(|q| q.len).sum::<u64>();
-            direct::staged(sc.writes.len() + queued.len(), bytes, !queued.is_empty());
+        if guard.direct != 0 && use_shards() {
+            let queued_bytes = queued.iter().map(|q| q.len).sum::<u64>();
+            if mapped.is_none() {
+                let scratch_bytes = sc.scratch_pool.iter().map(|s| s.len() as u64).sum::<u64>();
+                direct::staged(sc.writes.len(), scratch_bytes, false);
+            }
+            direct::staged(queued.len(), queued_bytes, true);
         }
         (heap.start, heap.shadow.buffer.clone(), mapped)
     });
@@ -3485,6 +3508,10 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             );
         }
         if !overlap_writes.is_empty() {
+            if mapped.is_some() {
+                let bytes = overlap_writes.iter().map(|w| u64::from(w.len)).sum();
+                direct::staged(overlap_writes.len(), bytes, true);
+            }
             // Only the rare small writes that literally overlap a large write
             // are epoch-partitioned around conflicting `q.seq`s with `max_gap = 0`.
             overlap_writes.sort_unstable_by_key(|w| w.seq);
