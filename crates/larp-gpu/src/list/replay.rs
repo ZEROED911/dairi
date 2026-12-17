@@ -239,6 +239,10 @@ mod tests {
 
     impl Texture {
         fn make(state: D3D12_RESOURCE_STATES) -> Self {
+            Self::with_flags(state, D3D12_RESOURCE_FLAG_NONE)
+        }
+
+        fn with_flags(state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURCE_FLAGS) -> Self {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 CreationNodeMask: 1,
@@ -252,6 +256,7 @@ mod tests {
                 DepthOrArraySize: 1,
                 MipLevels: 1,
                 Format: DXGI_FORMAT_R8_UNORM,
+                Flags: flags,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -341,6 +346,124 @@ mod tests {
                 .CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
                 .unwrap();
             device.unwrap()
+        }
+    }
+
+    #[test]
+    #[ignore = "native D3D12 draw and dispatch replay benchmark"]
+    fn bench_translated_program_replay() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D::{ID3DBlob, Fxc::D3DCompile};
+        use windows::core::s;
+
+        crate::host::wait_test_support::DEVICE.set(choose_device()).unwrap();
+        crate::host::set_offline_probe(true);
+        let host = crate::host::host().unwrap();
+        let device = &host.device;
+        let root: ID3D12RootSignature = unsafe {
+            let mut blob = None;
+            D3D12SerializeRootSignature(&D3D12_ROOT_SIGNATURE_DESC::default(),
+                D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            device.CreateRootSignature(0,
+                std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize())).unwrap()
+        };
+        let compile = |source: &[u8], profile| -> ID3DBlob {
+            let mut blob = None;
+            // SAFETY: shader source and profile live for the compile call.
+            unsafe {
+                D3DCompile(source.as_ptr().cast(), source.len(), None, None, None,
+                    s!("main"), profile, 0, 0, &mut blob, None).unwrap();
+            }
+            blob.unwrap()
+        };
+        let code = |b: &ID3DBlob| unsafe {
+            D3D12_SHADER_BYTECODE { pShaderBytecode: b.GetBufferPointer(), BytecodeLength: b.GetBufferSize() }
+        };
+        let cs = compile(b"[numthreads(1,1,1)] void main() {}", s!("cs_5_0"));
+        let vs = compile(b"float4 main(uint n:SV_VertexID):SV_Position { return float4(n==2?3:-1,n==1?3:-1,0,1); }", s!("vs_5_0"));
+        let ps = compile(b"float main():SV_Target { return 1; }", s!("ps_5_0"));
+        let graphics: ID3D12PipelineState = unsafe {
+            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                VS: code(&vs), PS: code(&ps),
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 15;
+            desc.RTVFormats[0] = DXGI_FORMAT_R8_UNORM;
+            let made = device.CreateGraphicsPipelineState(&desc);
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            made.unwrap()
+        };
+        let compute: ID3D12PipelineState = unsafe {
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: code(&cs), ..Default::default()
+            };
+            let made = device.CreateComputePipelineState(&desc);
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            made.unwrap()
+        };
+        let target = Texture::with_flags(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        assert!(crate::resource::host_copy(target.0).is_some());
+        let mut descriptor = [0u64; 16];
+        let handle = descriptor.as_mut_ptr() as u64;
+        crate::descriptor::create_rtv(std::ptr::null(), target.0, std::ptr::null(), handle);
+        let info = device.cast::<ID3D12InfoQueue>().ok();
+        if let Some(info) = &info {
+            unsafe { info.ClearStoredMessages() };
+        }
+        for (compute, pso) in [(false, graphics), (true, compute)] {
+            let pipeline = Texture(crate::pipeline::fixture(crate::pipeline::host::HostPipeline {
+                compute, mesh: false, pso_unk: pso.cast().ok(), pso, root: root.clone(),
+                root_unk: root.cast().ok(), stages: Vec::new(), slots: 0, inputs: [].into(),
+                input_ranges: [(0, 0); 32], rects: crate::pipeline::host::RectMode::None,
+                name: "bench".into(), state: String::new(), samples: 1, sample_mask: u32::MAX,
+                quad_stage: false, card_name: OnceLock::new(), group_base: None,
+            }));
+            let sample = |eligible| {
+                let mut front = super::super::boxed(0, std::ptr::null(), Made::Front);
+                let this: This = (&mut *front as *mut List).cast_const().cast();
+                thin::Front::fixture_program(this, pipeline.0, compute, handle, RECT {
+                    left: 0, top: 0, right: 64, bottom: 4,
+                });
+                let began = std::time::Instant::now();
+                let runs = thin::submitted(&[this], eligible);
+                let (lists, order) = super::super::detach(&runs);
+                let elapsed = began.elapsed();
+                let native = lists[0].host().list.as_raw();
+                let cached = lists[0].host().program_replay.is_some();
+                let runs: Vec<_> = order.iter().map(|&i| lists[i].host()).collect();
+                host.execute(&runs);
+                super::super::recycle(lists, &order);
+                (native, cached, elapsed)
+            };
+            assert!(!sample(true).1);
+            let (sealed, cached, _) = sample(true);
+            assert!(cached);
+            assert_eq!(sample(true).0, sealed);
+            let mut sums = [std::time::Duration::ZERO; 2];
+            for _ in 0..12 {
+                for eligible in [false, true, true, false] {
+                    let (native, cached, elapsed) = sample(eligible);
+                    assert_eq!(cached, eligible);
+                    if eligible { assert_eq!(native, sealed); }
+                    sums[usize::from(eligible)] += elapsed;
+                }
+            }
+            println!("program compute={compute} prep_us {:.2} -> {:.2}",
+                sums[0].as_secs_f64() * 1e6 / 24.0, sums[1].as_secs_f64() * 1e6 / 24.0);
+        }
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
+        if let Some(info) = &info {
+            assert_eq!(unsafe { info.GetNumStoredMessages() }, 0);
         }
     }
 

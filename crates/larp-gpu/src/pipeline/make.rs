@@ -424,6 +424,13 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
+    #[cfg(test)]
+    pub(super) fn fixture(host: HostPipeline) -> Self {
+        let pending = Self::new(Vec::new(), None);
+        assert!(pending.made.set(Some(host)).is_ok());
+        pending
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         let is_compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");

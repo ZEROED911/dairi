@@ -767,6 +767,21 @@ struct Pipeline {
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
+#[cfg(test)]
+pub(crate) fn fixture(host: host::HostPipeline) -> This {
+    let this: This = Box::into_raw(Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        shaders: Vec::new(),
+        bound: std::sync::atomic::AtomicBool::new(false),
+        host: Arc::new(make::Pending::fixture(host)),
+        quad: OnceLock::new(),
+        builder: false,
+    })).cast_const().cast();
+    object::add_ref(this);
+    this
+}
+
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
 

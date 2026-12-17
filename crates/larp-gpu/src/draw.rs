@@ -2030,6 +2030,12 @@ fn inc_dispatched() {
     my_counter_shard().dispatched.fetch_add(1, Ordering::Relaxed);
 }
 
+pub(crate) fn replayed(draws: u64, dispatches: u64) {
+    let shard = my_counter_shard();
+    shard.drawn.fetch_add(draws, Ordering::Relaxed);
+    shard.dispatched.fetch_add(dispatches, Ordering::Relaxed);
+}
+
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAW_COUNTERS.iter().map(|s| s.drawn.load(Ordering::Relaxed)).sum()

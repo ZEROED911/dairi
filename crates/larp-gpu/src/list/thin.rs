@@ -151,6 +151,8 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod program;
+pub(crate) use program::{Key as ProgramReplay, landed as program_landed};
 
 /// `LARP_DEFER_LISTS=auto` ([`adapt`]).
 static AUTO: OnceLock<bool> = OnceLock::new();
@@ -264,6 +266,7 @@ pub(super) struct Front {
     closed: bool,
     submitted: bool,
     copy_candidate: bool,
+    program_candidate: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -279,6 +282,7 @@ impl Default for Front {
             closed: false,
             submitted: false,
             copy_candidate: false,
+            program_candidate: false,
             unrecorded: Vec::new(),
         }
     }
@@ -291,6 +295,23 @@ impl Drop for Front {
 }
 
 impl Front {
+    #[cfg(test)]
+    pub(super) fn fixture_program(this: This, pipeline: This, compute: bool, target: u64, rect: RECT) {
+        front(this).begin(0, pipeline);
+        if !compute {
+            topology(this, 4);
+            let viewport = D3D12_VIEWPORT {
+                Width: rect.right as f32, Height: rect.bottom as f32, MaxDepth: 1.0, ..Default::default()
+            };
+            viewports(this, 1, &viewport);
+            scissors(this, 1, &rect);
+            targets(this, 1, &target, 0, std::ptr::null());
+        }
+        for _ in 0..48 {
+            if compute { dispatch(this, 1, 1, 1); } else { draw(this, 3, 1, 0, 0); }
+        }
+    }
+
     /// Pins a COM object pointer (`Pipeline`, `Resource`, `Heap`, `Signature`, ...)
     /// until this recording finishes translating or drops, preventing UAF on
     /// `larp-list-*` translator threads if the title frees the object early.
@@ -337,6 +358,7 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.copy_candidate = kind == 0 && pipeline.is_null() && super::replay::enabled();
+        self.program_candidate = kind == 0 && program::enabled();
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -354,9 +376,10 @@ impl Front {
                 self.copy_candidate = false;
             }
         }
+        self.check_program(op, 1 + args.len());
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if !self.copy_candidate && self.words.len() >= adaptive_chunk_limit() {
+        if !self.copy_candidate && !self.program_candidate && self.words.len() >= adaptive_chunk_limit() {
             self.hand_over();
         }
     }
@@ -369,7 +392,8 @@ impl Front {
         self.copy_candidate = false;
         let limit = adaptive_chunk_limit();
         let needed = 1 + args.len() + blobs.iter().map(|b| b.len().div_ceil(8)).sum::<usize>();
-        if !self.words.is_empty() && self.words.len().saturating_add(needed) > limit {
+        self.check_program(op, needed);
+        if !self.program_candidate && !self.words.is_empty() && self.words.len().saturating_add(needed) > limit {
             self.hand_over();
         }
         let at = self.words.len();
@@ -385,13 +409,20 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= limit {
+        if !self.program_candidate && self.words.len() >= limit {
             self.hand_over();
         }
     }
 
+    fn check_program(&mut self, op: u64, words: usize) {
+        self.program_candidate = self.program_candidate
+            && self.words.len() + words <= program::MAX_WORDS
+            && program::packet(op);
+    }
+
     fn hand_over(&mut self) {
         self.copy_candidate = false;
+        self.program_candidate = false;
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
@@ -437,22 +468,40 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
-        if !self.copy_candidate || self.words.len() < super::replay::MIN_WORDS {
+        if !self.program_candidate && (!self.copy_candidate || self.words.len() < super::replay::MIN_WORDS) {
             self.hand_over();
         }
     }
 
-    fn prepare_submit(&mut self, recording: &Recording, eligible: bool) {
-        if !self.copy_candidate {
-            return;
+    fn prepare_submit(&mut self, recording: &Recording, eligible: bool) -> Option<Box<program::Key>> {
+        if !self.copy_candidate && !self.program_candidate {
+            return None;
         }
-        if eligible && !REWRITING.get() && super::replay::install(&self.words, recording) {
-            self.copy_candidate = false;
-            self.words.clear();
-            release_refs(std::mem::take(&mut self.refs));
-        } else {
-            self.hand_over();
+        if eligible && !REWRITING.get() {
+            if self.copy_candidate && super::replay::install(&self.words, recording) {
+                self.replayed();
+                return None;
+            }
+            if self.program_candidate && let Some(probe) = program::Probe::resolve(recording.kind, &self.words) {
+                if let Some(host) = probe.take() {
+                    program::install(recording, host, &probe);
+                    self.replayed();
+                    return None;
+                }
+                let key = probe.admit().map(Box::new);
+                self.hand_over();
+                return key;
+            }
         }
+        self.hand_over();
+        None
+    }
+
+    fn replayed(&mut self) {
+        self.copy_candidate = false;
+        self.program_candidate = false;
+        self.words.clear();
+        release_refs(std::mem::take(&mut self.refs));
     }
 }
 
@@ -1691,7 +1740,7 @@ fn drain_submission(
 pub(crate) fn submitted(lists: &[This], can_detach: bool) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
     thread_local! {
-        static SUBMIT_SLOTS: std::cell::RefCell<Vec<(Option<Arc<Recording>>, This)>> =
+        static SUBMIT_SLOTS: std::cell::RefCell<Vec<(Option<Arc<Recording>>, This, Option<Box<program::Key>>)>> =
             const { std::cell::RefCell::new(Vec::new()) };
         static SUBMIT_PENDING: std::cell::RefCell<Vec<Arc<Recording>>> =
             const { std::cell::RefCell::new(Vec::new()) };
@@ -1707,20 +1756,20 @@ pub(crate) fn submitted(lists: &[This], can_detach: bool) -> Vec<This> {
     pending.clear();
     for (index, &l) in lists.iter().enumerate() {
         if !is_front(l) {
-            slots.push((None, l));
+            slots.push((None, l, None));
             continue;
         }
         let front = front(l);
         front.close();
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
-            let single = can_detach && front.copy_candidate
+            let single = can_detach && (front.copy_candidate || front.program_candidate)
                 && !lists[..index].contains(&l) && !lists[index + 1..].contains(&l);
-            front.prepare_submit(&recording, single);
+            let program = front.prepare_submit(&recording, single);
             if !recording.done() {
                 pending.push(recording.clone());
             }
-            slots.push((Some(recording), std::ptr::null()));
+            slots.push((Some(recording), std::ptr::null(), program));
         }
     }
     if !pending.is_empty() {
@@ -1740,12 +1789,15 @@ pub(crate) fn submitted(lists: &[This], can_detach: bool) -> Vec<This> {
     }
 
     let mut final_out = Vec::with_capacity(slots.len());
-    for (slot, direct) in slots.drain(..) {
+    for (slot, direct, program) in slots.drain(..) {
         match slot {
             None => final_out.push(direct),
             Some(recording) => {
                 let back = recording.back();
                 if !back.is_null() {
+                    if let Some(key) = program {
+                        program::seal(back, key);
+                    }
                     final_out.push(back);
                 }
             }
@@ -2267,7 +2319,15 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     }
     records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
     let records = &records[..(count + 1) * RECORD];
-    front(this).put_with(
+    let f = front(this);
+    if f.program_candidate {
+        for slot in records[..count * RECORD].chunks_exact(RECORD) {
+            if let Some(record) = crate::descriptor::rtv_record(slot.as_ptr() as u64) {
+                f.retain(record.resource);
+            }
+        }
+    }
+    f.put_with(
         TARGETS,
         &[count as u64, present, u64::from(depth != 0)],
         &[bytes_of(records.as_ptr(), records.len())],

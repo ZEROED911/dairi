@@ -398,6 +398,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
+        if host.program_replay.is_some() {
+            thin::program_landed(host);
+            continue;
+        }
         if host.replay.is_some() {
             replay::landed(host);
             continue;
@@ -407,7 +411,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 }
 
 fn keep_idle(host: crate::host::HostList) {
-    debug_assert!(host.replay.is_none());
+    debug_assert!(host.replay.is_none() && host.program_replay.is_none());
     if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::HostListsOver, 1);
@@ -2656,6 +2660,17 @@ fn count_dispatch() {
     recorded_shard().dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub(crate) fn replayed(draws: u64, dispatches: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let shard = recorded_shard();
+    shard.draws.fetch_add(draws, Relaxed);
+    shard.dispatches.fetch_add(dispatches, Relaxed);
+    if draws != 0 {
+        crate::framewaits::happened(crate::framewaits::Then::Draw);
+    }
+    crate::draw::replayed(draws, dispatches);
+}
+
 /// Shards of the recorded draw/dispatch counts. Every recording thread used
 /// to add to one shared pair of counters on every draw, so the cache line
 /// bounced between all `larp-list-*` threads in draw storms; each thread now
@@ -3146,6 +3161,7 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 pub(crate) mod replay;
 mod thin;
+pub(crate) use thin::ProgramReplay;
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).

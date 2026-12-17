@@ -2786,6 +2786,7 @@ pub(crate) struct HostList {
     pub(crate) compute: bool,
     /// A closed texture-copy recording on its own allocator.
     pub(crate) replay: Option<crate::list::replay::Recording>,
+    pub(crate) program_replay: Option<Box<crate::list::ProgramReplay>>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -7982,6 +7983,7 @@ impl Host {
                 list7,
                 compute: is_compute,
                 replay: None,
+                program_replay: None,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 used_lately_copy: Default::default(),
@@ -12458,7 +12460,7 @@ impl HostList {
         self.pending_close.load(Ordering::Acquire)
     }
 
-    fn finish_pending_close(&self) {
+    pub(crate) fn finish_pending_close(&self) {
         if self.pending_close() {
             self.close_native();
             self.pending_close.store(false, Ordering::Relaxed);
@@ -12574,7 +12576,7 @@ impl HostList {
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     pub(crate) fn clear_replay(&self) {
-        debug_assert!(self.replay.is_some());
+        debug_assert!(self.replay.is_some() || self.program_replay.is_some());
         self.clear();
     }
 
@@ -12603,7 +12605,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
-        if self.replay.is_none() {
+        if self.replay.is_none() && self.program_replay.is_none() {
             self.zones.reset();
         }
         if dirty & DIRTY_NAMED != 0 {
