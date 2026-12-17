@@ -30,6 +30,8 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
+mod placement;
+
 /// What a thread is to the frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -130,16 +132,17 @@ pub fn register(class: Class) {
 /// A thread the title's image made (the layer's `CreateThread`): frame-critical.
 pub fn note_title_thread(thread: BorrowedHandle<'_>) {
     use windows_sys::Win32::Foundation::DuplicateHandle;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetThreadId, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetThreadId, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION, THREAD_SYNCHRONIZE};
     // SAFETY: the borrowed handle stays open while we query and duplicate it.
     let (id, handle) = unsafe {
         let id = GetThreadId(thread.as_raw_handle());
         let process = GetCurrentProcess();
         let mut handle = std::ptr::null_mut();
-        if id == 0 || DuplicateHandle(
-            process, thread.as_raw_handle(), process, &mut handle,
-            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE, 0, 0,
-        ) == 0 {
+        let query = THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE;
+        let mut duplicate = |rights| DuplicateHandle(
+            process, thread.as_raw_handle(), process, &mut handle, rights, 0, 0,
+        );
+        if id == 0 || duplicate(query | THREAD_SET_LIMITED_INFORMATION) == 0 && duplicate(query) == 0 {
             return;
         }
         (id, OwnedHandle::from_raw_handle(handle))
@@ -386,6 +389,7 @@ struct ThreadSample {
     last_cpu: Option<u64>,
     profile_us: u64,
     name: Option<String>,
+    placement: placement::Thread,
 }
 
 impl ThreadSample {
@@ -402,7 +406,7 @@ impl ThreadSample {
 
     fn new(id: u32, class: Class, title: bool, handle: OwnedHandle) -> Self {
         let last_cpu = cpu_us(&handle);
-        Self { id, class, title, handle, last_cpu, profile_us: 0, name: None }
+        Self { id, class, title, handle, last_cpu, profile_us: 0, name: None, placement: Default::default() }
     }
 
     fn exited(&self) -> bool {
@@ -470,6 +474,8 @@ fn run(registrations: Receiver<ThreadSample>) {
     let mut demand_history = [0; DEMAND_SAMPLES];
     let mut demand_index = 0;
     let mut free = u32::MAX;
+    let mut placement = placement::Topology::new();
+    let mut placed = 0;
     loop {
         std::thread::sleep(LOOK);
         let now = Instant::now();
@@ -499,6 +505,9 @@ fn run(registrations: Receiver<ThreadSample>) {
             if profile {
                 thread.profile_us += cpu;
             }
+            if thread.title && !exited && placement.is_some() {
+                thread.placement.sample(cpu, wall.as_micros() as u64);
+            }
             if exited {
                 thread.report(&mut by_pool);
                 TITLE[slot].store(0, Relaxed);
@@ -524,6 +533,9 @@ fn run(registrations: Receiver<ThreadSample>) {
             }
         }
 
+        if let Some(topology) = &mut placement {
+            placed = topology.place(&mut threads, now);
+        }
         let frame = by_class[Class::FrameCritical as usize];
         let near = by_class[Class::NearFrame as usize];
         let used = if short_samples { frame + near } else { frame };
@@ -554,6 +566,7 @@ fn run(registrations: Receiver<ThreadSample>) {
                 yield_ms = format_args!("{:.1}", yield_us as f64 / 1e3),
                 longest_yield_ms = format_args!("{:.1}", longest as f64 / 1e3),
                 woken_by_event = woken,
+                title_physical_core_assignments = placed,
                 on = wanted(),
                 wake = wake_wanted(),
                 "governor: the last 5 s"

@@ -301,7 +301,7 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::main_title_thread)? };
     let joined = main.join();
     // The one-line A/B summary of the session, whichever way it ended.
     larp_gpu::log_session_summary();

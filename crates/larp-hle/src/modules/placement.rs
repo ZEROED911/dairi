@@ -968,6 +968,14 @@ pub fn title_thread() {
     bind(current_thread(), Side::Title);
 }
 
+/// The image entry thread is created by the loader, outside the title CreateThread hook.
+pub fn main_title_thread() {
+    title_thread();
+    // SAFETY: the calling thread pseudo-handle remains valid for the governor to duplicate.
+    let thread = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(current_thread()) };
+    larp_gpu::governor::note_title_thread(thread);
+}
+
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
 #[cfg(target_arch = "x86_64")]
 const FTZ_DAZ: u32 = 0x8000 | 0x0040;

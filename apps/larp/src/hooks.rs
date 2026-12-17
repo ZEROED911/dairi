@@ -58,18 +58,16 @@ struct FenceDesc {
     compare: usize,
 }
 
-/// Adaptive spin-before-sleep and escalating `WaitOnAddress` safety-net
-/// timeout policy for [`fence_wait_detour`].
-///
-/// Eliminates the spurious 25 ms `WaitOnAddress` timeouts observed on 20–30 FPS
-/// heavy frames (`timeouts=26`) while catching sub-50 µs CPU/GPU fence signals
-/// without kernel sleep transitions. When a thread enters deep GPU-bound sleeps
-/// repeatedly, it automatically trims spin overhead so it never burns CPU cycles.
-const FENCE_HOT_SPINS_FULL: u32 = 256;
-const FENCE_HOT_SPINS_DEEP: u32 = 64;
-const FENCE_YIELD_SPINS_FULL: u32 = 8;
+/// Short polling catches signals already being published. A recurring parked
+/// waiter skips polling and uses the producer wake directly.
+const FENCE_HOT_SPINS: u32 = 32;
 const FENCE_WAIT_INITIAL_TIMEOUT_MS: u32 = 50;
 const FENCE_WAIT_MAX_TIMEOUT_MS: u32 = 200;
+
+fn short_fence_poll() -> bool {
+    static SHORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHORT.get_or_init(|| larp_gpu::enabled_by_default("DAIRI_FENCE_SHORT_POLL"))
+}
 
 #[derive(Clone, Copy, Debug)]
 struct FenceWaitPolicy {
@@ -82,11 +80,12 @@ impl FenceWaitPolicy {
     }
 
     #[inline]
-    fn spin_budget(self) -> (u32, u32) {
-        if self.consecutive_sleeps >= 3 {
-            (FENCE_HOT_SPINS_DEEP, 0)
-        } else {
-            (FENCE_HOT_SPINS_FULL, FENCE_YIELD_SPINS_FULL)
+    fn spin_budget(self, short: bool) -> (u32, u32) {
+        match (short, self.consecutive_sleeps >= 3) {
+            (true, false) => (FENCE_HOT_SPINS, 0),
+            (true, true) => (0, 0),
+            (false, false) => (256, 8),
+            (false, true) => (64, 0),
         }
     }
 
@@ -125,6 +124,28 @@ fn gpu_fence_stall_due(waited: std::time::Duration, reported: bool) -> bool {
 
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+#[inline]
+fn poll_fence(value: &AtomicU64, mut observed: u64, expected: u64, budget: (u32, u32)) -> u64 {
+    let (spins, yields) = budget;
+    for round in 0..spins + yields {
+        if round < spins {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX || fence_reached(observed, expected) {
+            break;
+        }
+    }
+    observed
+}
+
+fn park_fence(value: &AtomicU64, observed: u64, timeout_ms: u32) -> bool {
+    // SAFETY: both addresses are valid, aligned qwords for the full wait.
+    unsafe { larp_hle::wait_on_address(value.as_ptr().cast(), (&raw const observed).cast(), 8, timeout_ms) }
 }
 
 extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
@@ -166,32 +187,15 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         FAST_HITS.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let (hot_spins, yield_spins) = policy.spin_budget();
-    for _ in 0..hot_spins {
-        std::hint::spin_loop();
-        observed = value.load(Ordering::Acquire);
-        if observed == u64::MAX {
-            return fallback();
-        }
-        if fence_reached(observed, expected) {
-            policy.note_spin_hit();
-            FENCE_POLICY.set(policy);
-            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+    observed = poll_fence(value, observed, expected, policy.spin_budget(short_fence_poll()));
+    if observed == u64::MAX {
+        return fallback();
     }
-    for _ in 0..yield_spins {
-        std::thread::yield_now();
-        observed = value.load(Ordering::Acquire);
-        if observed == u64::MAX {
-            return fallback();
-        }
-        if fence_reached(observed, expected) {
-            policy.note_spin_hit();
-            FENCE_POLICY.set(policy);
-            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+    if fence_reached(observed, expected) {
+        policy.note_spin_hit();
+        FENCE_POLICY.set(policy);
+        SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
     }
     policy.note_sleep();
     FENCE_POLICY.set(policy);
@@ -200,10 +204,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     let mut stall: Option<larp_hle::watchdog::StallScope> = None;
     loop {
         let timeout_ms = FenceWaitPolicy::timeout_ms(wait_attempt);
-        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe {
-            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, timeout_ms)
-        };
+        let woken = park_fence(value, observed, timeout_ms);
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -3168,8 +3169,8 @@ mod backbuffer_budget_tests {
 #[cfg(test)]
 mod fence_wait_policy_tests {
     use super::{
-        FENCE_HOT_SPINS_DEEP, FENCE_HOT_SPINS_FULL, FENCE_WAIT_INITIAL_TIMEOUT_MS, FENCE_WAIT_MAX_TIMEOUT_MS,
-        FENCE_YIELD_SPINS_FULL, FenceWaitPolicy, fence_reached,
+        FENCE_HOT_SPINS, FENCE_WAIT_INITIAL_TIMEOUT_MS, FENCE_WAIT_MAX_TIMEOUT_MS,
+        FenceWaitPolicy, fence_reached,
     };
 
     #[test]
@@ -3179,8 +3180,8 @@ mod fence_wait_policy_tests {
         // wait: below-normal workers run), with a bounded timeout.
         let mut policy = FenceWaitPolicy::new();
         for _ in 0..16 {
-            let (hot, yields) = policy.spin_budget();
-            assert!(hot <= FENCE_HOT_SPINS_FULL && yields <= FENCE_YIELD_SPINS_FULL);
+            let (hot, yields) = policy.spin_budget(true);
+            assert!(hot <= FENCE_HOT_SPINS && yields == 0);
             policy.note_sleep();
         }
         for attempt in 0..1_000 {
@@ -3195,17 +3196,16 @@ mod fence_wait_policy_tests {
         assert!(super::gpu_fence_stall_due(std::time::Duration::from_secs(3), false));
         assert!(!super::gpu_fence_stall_due(std::time::Duration::from_secs(30), true));
         let mut policy = FenceWaitPolicy::new();
-        assert_eq!(policy.spin_budget(), (FENCE_HOT_SPINS_FULL, FENCE_YIELD_SPINS_FULL));
-
+        assert_eq!(policy.spin_budget(true), (FENCE_HOT_SPINS, 0));
         policy.note_sleep();
         policy.note_sleep();
-        assert_eq!(policy.spin_budget(), (FENCE_HOT_SPINS_FULL, FENCE_YIELD_SPINS_FULL));
-
+        assert_eq!(policy.spin_budget(true), (FENCE_HOT_SPINS, 0));
         policy.note_sleep();
-        assert_eq!(policy.spin_budget(), (FENCE_HOT_SPINS_DEEP, 0));
-
+        assert_eq!(policy.spin_budget(true), (0, 0));
+        assert_eq!(policy.spin_budget(false), (64, 0));
         policy.note_spin_hit();
-        assert_eq!(policy.spin_budget(), (FENCE_HOT_SPINS_FULL, FENCE_YIELD_SPINS_FULL));
+        assert_eq!(policy.spin_budget(true), (FENCE_HOT_SPINS, 0));
+        assert_eq!(policy.spin_budget(false), (256, 8));
     }
 
     #[test]
@@ -3214,6 +3214,91 @@ mod fence_wait_policy_tests {
         assert_eq!(FenceWaitPolicy::timeout_ms(1), 100);
         assert_eq!(FenceWaitPolicy::timeout_ms(2), FENCE_WAIT_MAX_TIMEOUT_MS);
         assert_eq!(FenceWaitPolicy::timeout_ms(10), FENCE_WAIT_MAX_TIMEOUT_MS);
+    }
+
+    #[test]
+    #[ignore = "native address-wait benchmark"]
+    fn bench_title_fence_park() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::mpsc::sync_channel;
+        use std::time::{Duration, Instant};
+        use super::{park_fence, poll_fence};
+
+        #[link(name = "Synchronization")]
+        unsafe extern "system" { fn WakeByAddressAll(address: *const c_void); }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn QueryThreadCycleTime(thread: *mut c_void, cycles: *mut u64) -> i32;
+        }
+        fn cycles() -> u64 {
+            let mut cycles = 0;
+            assert_ne!(unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) }, 0);
+            cycles
+        }
+        let value = AtomicU64::new(0);
+        assert!(!park_fence(&value, 0, 2));
+        value.store(1, Ordering::Release);
+        unsafe { WakeByAddressAll(value.as_ptr().cast()) };
+        assert!(park_fence(&value, 0, 50), "publish before park must return immediately");
+
+        const ROUNDS: u64 = 1000;
+        for short in [false, true] {
+            let value = AtomicU64::new(0);
+            let stop = AtomicBool::new(false);
+            let published = AtomicU64::new(0);
+            let clock = Instant::now();
+            let (request, work) = sync_channel::<u64>(0);
+            std::thread::scope(|scope| {
+                let value = &value;
+                let published = &published;
+                let stop = &stop;
+                for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(2).clamp(2, 12)) {
+                    scope.spawn(move || {
+                        while !stop.load(Ordering::Relaxed) { std::hint::spin_loop(); }
+                    });
+                }
+                scope.spawn(move || {
+                    while let Ok(target) = work.recv() {
+                        let deadline = Instant::now() + Duration::from_micros(80);
+                        while Instant::now() < deadline { std::hint::spin_loop(); }
+                        published.store(clock.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        value.store(target, Ordering::Release);
+                        unsafe { WakeByAddressAll(value.as_ptr().cast()) };
+                    }
+                });
+                let mut policy = FenceWaitPolicy::new();
+                let mut latency = Vec::with_capacity(ROUNDS as usize);
+                let mut cycles_used = 0;
+                let mut timeout_count = 0;
+                for target in 1..=ROUNDS {
+                    request.send(target).unwrap();
+                    let start = cycles();
+                    let observed = value.load(Ordering::Acquire);
+                    let mut observed = poll_fence(value, observed, target, policy.spin_budget(short));
+                    if !fence_reached(observed, target) {
+                        policy.note_sleep();
+                        for attempt in 0.. {
+                            if !park_fence(value, observed, FenceWaitPolicy::timeout_ms(attempt)) { timeout_count += 1; }
+                            observed = value.load(Ordering::Acquire);
+                            if fence_reached(observed, target) { break; }
+                        }
+                    } else {
+                        policy.note_spin_hit();
+                    }
+                    let received = clock.elapsed().as_nanos() as u64;
+                    cycles_used += cycles() - start;
+                    latency.push(received.saturating_sub(published.load(Ordering::Relaxed)));
+                }
+                drop(request);
+                stop.store(true, Ordering::Relaxed);
+                latency.sort_unstable();
+                println!("title fence short={short} rounds={ROUNDS} cycles_per_wait={} wake_p50_us={:.1} wake_p95_us={:.1} timeouts={timeout_count}",
+                    cycles_used / ROUNDS, latency[latency.len() / 2] as f64 / 1000.0,
+                    latency[latency.len() * 95 / 100] as f64 / 1000.0);
+            });
+        }
     }
 
     #[test]
