@@ -777,6 +777,15 @@ fn main() {
                     }
                 }
             }
+            let logs = base.join("logs");
+            async_runtime::spawn_blocking(move || {
+                use std::io::Write as _;
+                let profile = pcsetup::machine_profile();
+                let _ = fs::create_dir_all(&logs);
+                if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(logs.join("launcher.log")) {
+                    let _ = writeln!(log, "[launcher] {profile}");
+                }
+            });
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {

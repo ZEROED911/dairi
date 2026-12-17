@@ -349,13 +349,23 @@ fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>, sys_drive
     drives
 }
 
+fn wanted_pagefile_mb(ram_mb: u64) -> u64 {
+    (36_u64 * 1024).saturating_sub(ram_mb).max(16 * 1024)
+}
+
+pub(crate) fn machine_profile() -> String {
+    let pc = facts();
+    let threads = std::thread::available_parallelism().map_or(0, |v| v.get());
+    format!("profile threads={threads} ram_gb={:.1} vendor={:04x} vram_gb={:.1} adapters={}",
+        pc.ram_gb, pc.vendor, pc.vram_gb, pc.adapters)
+}
+
 fn check_pagefile(facts: &Facts) -> Check {
     let title = "Windows pagefile";
     let raw = reg_value(MEMORY_KEY, "PagingFiles");
     let state = raw.as_deref().map(parse_pagefile);
     let ram_mb = (facts.ram_gb.max(0.0) * 1024.0) as u64;
-    let min_commit_mb: u64 = 36 * 1024;
-    let wanted_mb = min_commit_mb.saturating_sub(ram_mb).max(16 * 1024);
+    let wanted_mb = wanted_pagefile_mb(ram_mb);
     let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     match state {
         Some(Pagefile::Managed) => {
@@ -388,7 +398,7 @@ fn check_pagefile(facts: &Facts) -> Check {
             title,
             Status::Bad,
             format!(
-                "Custom and small (up to {} GB; commit limit ~{} GB). The game and shader compiler can crash with os error 1455 / 0xC0000409 when commit runs out.",
+                "Custom and small (up to {} GB; commit limit ~{} GB). Choose System Managed or allow at least {wanted_mb} MB to reduce the risk of running out of commit.",
                 mb / 1024,
                 (ram_mb + mb) / 1024
             ),
@@ -1185,6 +1195,13 @@ mod tests {
         assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(12.0), None);
         assert_eq!(recommended_preset(0.0), None);
+    }
+
+    #[test]
+    fn pagefile_guidance_scales_and_saturates() {
+        for (ram, wanted) in [(8, 28), (16, 20), (32, 16), (64, 16)] {
+            assert_eq!(super::wanted_pagefile_mb(ram * 1024), wanted * 1024);
+        }
     }
 
     #[test]
