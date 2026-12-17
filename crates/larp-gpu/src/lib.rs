@@ -223,8 +223,41 @@ pub fn thread_budget_for(topo: CpuTopology) -> ThreadBudget {
     }
 }
 
+/// Keep the title's eleven paired/render contexts in its twelve-entry pool.
+/// Extra CPU capacity belongs to host translators with their own TLS shards.
+pub fn preserve_async() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| enabled_by_default("DAIRI_PRESERVE_ASYNC") && queues::async_compute())
+}
+
+fn assign_host_slots(mut budget: ThreadBudget, preserve: bool) -> ThreadBudget {
+    if preserve {
+        let extra = budget.recording_threads.saturating_sub(5);
+        budget.translate_workers += extra;
+        budget.recording_threads -= extra;
+    }
+    budget
+}
+
 pub fn thread_budget() -> ThreadBudget {
-    thread_budget_for(cpu_topology())
+    assign_host_slots(thread_budget_for(cpu_topology()), preserve_async())
+}
+
+#[test]
+fn paired_contexts_fit_without_losing_any_worker_slots() {
+    for logical in 1..=128 {
+        let base = thread_budget_for(CpuTopology {
+            logical_threads: logical, physical_cores: logical.div_ceil(2),
+            l3_domains: 1, ecores: 0,
+        });
+        let paired = assign_host_slots(base, true);
+        let old = assign_host_slots(base, false);
+        assert_eq!(old.recording_threads, base.recording_threads);
+        assert!(paired.recording_threads * 2 + 1 <= 12);
+        assert!(paired.translate_workers <= 32);
+        assert_eq!(paired.translate_workers + paired.recording_threads,
+            base.translate_workers + base.recording_threads);
+    }
 }
 pub use hostmem::title_wc_heap;
 pub use memline::{on_dstorage_bytes, on_heap_test};

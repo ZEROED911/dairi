@@ -171,6 +171,61 @@ int main(int argc, char** argv) try {
     CloseHandle(event);
     CHECK(dev->GetDeviceRemovedReason());
     if(status!=WAIT_OBJECT_0 || fence->GetCompletedValue()!=3) throw std::runtime_error("fence");
+    // Replay 28 generations, nine or ten lists per side. Never overwrite a
+    // mapped stripe before the GPU has consumed the previous generation.
+    constexpr unsigned generations=28, bytes=4096;
+    auto scratch=buffer(bytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON);
+    auto results=buffer(bytes*generations,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+    auto ring=buffer(bytes*2,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+    CHECK(ring->Map(0,&none,&mapped));
+    auto wait_cpu=[&](UINT64 v){
+        HANDLE h=CreateEvent(nullptr,FALSE,FALSE,nullptr);
+        if(!h) throw std::runtime_error("ring event");
+        CHECK(fence->SetEventOnCompletion(v,h));
+        auto waitStatus=WaitForSingleObject(h,30000);
+        CloseHandle(h);
+        CHECK(dev->GetDeviceRemovedReason());
+        if(waitStatus!=WAIT_OBJECT_0||fence->GetCompletedValue()<v) throw std::runtime_error("ring timeout");
+    };
+    std::vector<ComPtr<ID3D12GraphicsCommandList>> retained;
+    UINT64 retire[2]{};
+    unsigned calls=0;
+    for(unsigned g=0;g<generations;g++){
+        unsigned slot=g%2;
+        if(retire[slot]) wait_cpu(retire[slot]);
+        memset(static_cast<char*>(mapped)+slot*bytes,g+1,bytes);
+        for(unsigned side=0;side<2;side++){
+            auto& lane=side?compute:producer;
+            UINT64 prior=3+g*2+side;
+            CHECK(lane.queue->Wait(fence.Get(),prior));
+            unsigned count=9+(g<4);
+            ID3D12CommandList* group[10]{};
+            for(unsigned n=0;n<count;n++){
+                ComPtr<ID3D12GraphicsCommandList> list;
+                CHECK(dev->CreateCommandList(0,lane.queue->GetDesc().Type,lane.alloc.Get(),nullptr,IID_PPV_ARGS(&list)));
+                unsigned at=(bytes/4*n/count)*4, end=(bytes/4*(n+1)/count)*4;
+                if(side) list->CopyBufferRegion(results.Get(),g*bytes+at,scratch.Get(),at,end-at);
+                else list->CopyBufferRegion(scratch.Get(),at,ring.Get(),slot*bytes+at,end-at);
+                CHECK(list->Close());
+                group[n]=list.Get();
+                retained.push_back(std::move(list));
+            }
+            lane.queue->ExecuteCommandLists(count,group);
+            calls++;
+            CHECK(lane.queue->Signal(fence.Get(),prior+1));
+            // The upload source is dead immediately after its copy, independently
+            // of any later work that reads the default-heap destination.
+            if(!side) retire[slot]=prior+1;
+        }
+    }
+    wait_cpu(3+2*generations);
+    ring->Unmap(0,nullptr);
+    CHECK(results->Map(0,nullptr,&mapped));
+    unsigned ringBad=0;
+    for(unsigned n=0;n<bytes*generations;n++) ringBad+=static_cast<unsigned char*>(mapped)[n]!=n/bytes+1;
+    results->Unmap(0,&none);
+    printf("ring generations=%u lists=%zu executes=%u differing_bytes=%u\n",generations,retained.size(),calls,ringBad);
+    if(ringBad || retained.size()!=512 || calls!=56) throw std::runtime_error("ring replay failed");
     UINT64 errors=0;
     if(info) for(UINT64 i=0;i<info->GetNumStoredMessages();i++) {
         SIZE_T size=0;
@@ -188,7 +243,7 @@ int main(int argc, char** argv) try {
         if(static_cast<char*>(mapped)[i]!=expected[i%expected.size()]) bad++;
     }
     back->Unmap(0,&none);
-    printf("WARP validation=%d words=%u queues=3 fences=3 differing_bytes=%zu warnings_or_errors=%llu\n",
+    printf("WARP validation=%d words=%u queues=3 signals=59 differing_bytes=%zu warnings_or_errors=%llu\n",
         validate,words,bad,errors);
     if (negative) return (bad==words && !errors)?0:1;
     return (bad||errors)?1:0;

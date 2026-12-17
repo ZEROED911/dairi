@@ -1,4 +1,5 @@
-//! More recording threads than the title's build has: eight, or what
+//! By default keep the title's paired contexts and use host-only translators.
+//! With DAIRI_PRESERVE_ASYNC=0, expand recording threads to eight, or what
 //! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
 //!
 //! The title records its parallel render phases on five threads, a count
@@ -35,7 +36,7 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
+//! Only in the expanded-title fallback is async compute turned off: each recording
 //! thread would have a second context for it, and the title has twelve
 //! track slots for all its contexts (the render thread's and five threads'
 //! two each are eleven).
@@ -740,23 +741,12 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-fn preserve_async(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
-}
-
-#[test]
-fn compute_context_reservation_is_explicit() {
-    assert!(!preserve_async(None));
-    assert!(!preserve_async(Some("0")));
-    assert!(preserve_async(Some("1")));
-}
-
 /// The recording threads to run: honours explicit `DAIRI_SUBRENDER_WORKERS`
 /// (`LARP_SUBRENDER_WORKERS` fallback) `5..=8`, or uses `larp_gpu::thread_budget()`
 /// when set to `"auto"`, `"0"`, or unset.
 fn asked(most: usize) -> Option<usize> {
     let budget = larp_gpu::thread_budget().recording_threads.clamp(BUILT, most);
-    if preserve_async(larp_gpu::env_var("PRESERVE_ASYNC").ok().as_deref()) {
+    if larp_gpu::preserve_async() {
         tracing::info!("recording threads: preserving original compute contexts");
         return None;
     }
