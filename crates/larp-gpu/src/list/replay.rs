@@ -137,20 +137,19 @@ pub(super) fn install(words: &[u64], recording: &thin::Recording) -> bool {
         COUNTS[2].fetch_add(1, Relaxed);
         return false;
     }
+    let host = if let Some(hit) = hit {
+        hit
+    } else if let Some(host) = open(key, &copies) {
+        host
+    } else {
+        COUNTS[2].fetch_add(1, Relaxed);
+        return false;
+    };
     let back = recording.replay_back();
     // SAFETY: no chunks have reached this back list and the submitter owns it.
     let list = unsafe { &mut *back.cast_mut().cast::<List>() };
-    if let Some(hit) = hit {
-        if let Some(spare) = list.host.replace(hit) {
-            super::keep_idle(spare);
-        }
-    } else if !list
-        .host
-        .as_mut()
-        .is_some_and(|host| open(host, key, &copies))
-    {
-        COUNTS[2].fetch_add(1, Relaxed);
-        return false;
+    if let Some(spare) = list.host.replace(host) {
+        super::keep_idle(spare);
     }
     super::reset_bookkeeping(back);
     // SAFETY: the same exclusive back list, after bookkeeping reset.
@@ -179,24 +178,21 @@ pub(super) fn install(words: &[u64], recording: &thin::Recording) -> bool {
     true
 }
 
-fn open(host: &mut HostList, hash: usize, copies: &[Copy]) -> bool {
-    let Some(device) = crate::host::host().map(|h| &h.device) else {
-        return false;
-    };
-    if host.compute
-        || LIVE
-            .fetch_update(Relaxed, Relaxed, |live| {
-                (live < MOST_LIVE).then_some(live + 1)
-            })
-            .is_err()
-    {
-        return false;
-    }
+fn open(hash: usize, copies: &[Copy]) -> Option<HostList> {
+    let device = crate::host::host()?;
+    LIVE.fetch_update(Relaxed, Relaxed, |live| {
+        (live < MOST_LIVE).then_some(live + 1)
+    })
+    .ok()?;
     // SAFETY: this allocator will belong to a single recording and never be reset.
-    let allocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    let allocator = unsafe {
+        device
+            .device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+    };
     let Ok(allocator) = allocator else {
         LIVE.fetch_sub(1, Relaxed);
-        return false;
+        return None;
     };
     let recording = Recording {
         _allocator: allocator,
@@ -206,13 +202,12 @@ fn open(host: &mut HostList, hash: usize, copies: &[Copy]) -> bool {
             .map(|copy| (Arc::downgrade(&copy.to), Arc::downgrade(&copy.from)))
             .collect(),
     };
-    host.release();
-    // SAFETY: the back list is closed, detached from previous work, and the allocator is fresh.
-    if unsafe { host.list.Reset(&recording._allocator, None) }.is_err() {
-        return false;
-    }
+    // A fresh shell carries no scratch, indirect buffers or descriptor metadata from draws.
+    let mut host = device.new_closed_list().ok()?;
+    // SAFETY: the list is closed and the allocator is fresh.
+    unsafe { host.list.Reset(&recording._allocator, None) }.ok()?;
     host.replay = Some(recording);
-    true
+    Some(host)
 }
 
 pub(super) fn landed(list: HostList) {
