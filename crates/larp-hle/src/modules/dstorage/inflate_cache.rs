@@ -233,14 +233,16 @@ fn count(hit: bool, size: usize, memory: bool) {
 pub(super) fn serve(
     request: &Request,
     store: Option<&super::store::Wanted<'_>>,
+    refresh_demand: &mut impl FnMut(),
 ) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
-    serve_with_limit(request, current_room(budget()), store)
+    serve_with_limit(request, current_room(budget()), store, refresh_demand)
 }
 
 fn serve_with_limit(
     request: &Request,
     limit: usize,
     store: Option<&super::store::Wanted<'_>>,
+    refresh_demand: &mut impl FnMut(),
 ) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
     if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
         return None;
@@ -280,13 +282,14 @@ fn serve_with_limit(
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         if let Some(stored) = store.and_then(super::store::Wanted::get) {
+            refresh_demand();
             let copying = std::time::Instant::now();
             let decoded = Arc::new(stored.bytes().to_vec());
             if let Some(wanted) = store {
                 wanted.copied(copying.elapsed());
                 if super::store::check() {
                     let mut again = vec![0; size as usize];
-                    let n = super::with_unpacked_source(request, 0, |compressed| super::inflate(compressed, &mut again)).ok();
+                    let n = super::with_unpacked_source(request, 0, refresh_demand, |compressed| super::inflate(compressed, &mut again)).ok();
                     wanted.checked(request, &decoded, n.map(|n| &again[..n]));
                 }
             }
@@ -298,7 +301,7 @@ fn serve_with_limit(
         }
         let decoding = std::time::Instant::now();
         let mut data = vec![0; size as usize];
-        let n = super::with_unpacked_source(request, 0, |compressed| {
+        let n = super::with_unpacked_source(request, 0, refresh_demand, |compressed| {
             super::inflate(compressed, &mut data).map_err(|hr| super::fail(request, hr, "zlib"))
         })?;
         data.truncate(n);
@@ -410,9 +413,11 @@ mod tests {
             tag: 0,
             name: std::ptr::null(),
         };
-        assert!(serve_with_limit(&req, 0, None).is_none());
-        let first = serve_with_limit(&req, MIB, None).unwrap().unwrap();
-        let again = serve_with_limit(&req, MIB, None).unwrap().unwrap();
+        let readiness_checks = std::cell::Cell::new(0);
+        let mut refresh_demand = || readiness_checks.set(readiness_checks.get() + 1);
+        assert!(serve_with_limit(&req, 0, None, &mut refresh_demand).is_none());
+        let first = serve_with_limit(&req, MIB, None, &mut refresh_demand).unwrap().unwrap();
+        let again = serve_with_limit(&req, MIB, None, &mut refresh_demand).unwrap().unwrap();
         assert!(Arc::ptr_eq(&first, &again));
         assert_eq!(first.as_slice(), &[0x41; 4096]);
         src.copy_from_slice(&[
@@ -420,10 +425,11 @@ mod tests {
             160, 115, 3, 15, 60, 32, 61,
         ]);
         req.source = src.as_ptr().cast();
-        let changed = serve_with_limit(&req, MIB, None).unwrap().unwrap();
+        let changed = serve_with_limit(&req, MIB, None, &mut refresh_demand).unwrap().unwrap();
         assert_eq!(changed.as_slice(), &[0x42; 4096]);
+        assert_eq!(readiness_checks.get(), 2);
         req.options |= super::super::BCPACK;
-        assert!(serve_with_limit(&req, MIB, None).is_none());
+        assert!(serve_with_limit(&req, MIB, None, &mut refresh_demand).is_none());
     }
 
     #[test]

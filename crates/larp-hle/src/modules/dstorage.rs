@@ -889,10 +889,8 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
     } else {
         larp_gpu::governor::Class::Background
     });
-    // Isolate bulk decompression onto E-cores / secondary L3 domain and
-    // BELOW_NORMAL priority (opt-out via `DAIRI_BG_PRIORITY=normal`) so
-    // streaming bursts never preempt `larp-relay` or title render threads.
-    crate::modules::placement::configure_background_worker(true);
+    let isolate_bulk = crate::modules::placement::storage_placement_enabled();
+    crate::modules::placement::configure_background_worker(!reserved || !isolate_bulk);
     // A worker kept for blocked reads waits for one above the title's
     // threads (`placement::worker_urgency`): woken at BELOW_NORMAL it would
     // queue behind them before it could raise itself.
@@ -930,25 +928,38 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
         if !job.blocked {
             larp_gpu::governor::pace_until(index, ahead, || waits::asks() != asks);
         }
-        // The title began to wait on a status since this read was taken:
-        // if it is one of the reads before it, it is a blocked read now,
-        // promoted in place (its decode slot and priority too).
-        if !job.blocked && waits::asks() != asks {
-            let mut lanes = scheduler.lock();
-            if lanes.promote(&mut job) {
-                waits::promoted_running();
-                drop(lanes);
-                if let Some(urgent) = crate::modules::placement::worker_urgency(reserved, Some(true), false) {
-                    crate::modules::placement::set_background_urgent(urgent);
-                }
+        // Recheck after pacing and after source I/O. A title wait can begin
+        // during either and should boost the decode before it starts.
+        let (lane, seq, staging) = (job.lane, job.seq, job.staging);
+        let mut checked_asks = asks;
+        let mut refresh_demand = |blocked: &mut bool| {
+            let asks = waits::asks();
+            if *blocked || checked_asks == asks {
+                return;
             }
+            checked_asks = asks;
+            let promoted = scheduler.lock().promote(lane, seq, staging, blocked);
+            if promoted {
+                waits::promoted_running();
+                crate::modules::placement::set_background_urgent(true);
+                if isolate_bulk {
+                    crate::modules::placement::place_storage_worker(true);
+                }
+                DECODING_BLOCKED.set(true);
+            }
+        };
+        refresh_demand(&mut job.blocked);
+        if isolate_bulk && !reserved {
+            crate::modules::placement::place_storage_worker(job.blocked);
         }
         let waited = job.queued.elapsed();
         waits::queued(job.blocked, waited);
         DECODING_BLOCKED.set(job.blocked);
         stats::started(job.queued);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let result = execute(&job.request, job.into.as_ref());
+            let result = execute(&job.request, job.into.as_ref(), || {
+                refresh_demand(&mut job.blocked);
+            });
             // Release source staging budget before synchronous mip landing so another
             // queued read can enter staging without waiting on GPU upload scheduling.
             if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -1189,21 +1200,20 @@ impl Lanes {
         }
     }
 
-    /// A read ahead a worker holds, not yet reading, that the title now
-    /// waits on becomes a blocked read in place: its staging moves to the
-    /// blocked reads' share. Whether it did.
-    fn promote(&mut self, job: &mut Job) -> bool {
-        if job.blocked {
+    /// Move an in-flight read's staging to the blocked readers' share
+    /// when the title asks for a status that depends on it.
+    fn promote(&mut self, lane: u64, seq: u64, staging: u64, blocked: &mut bool) -> bool {
+        if *blocked {
             return false;
         }
         let waited = self
             .lanes
-            .get(&job.lane)
+            .get(&lane)
             .and_then(Lane::blocked_before)
-            .is_some_and(|before| job.seq < before);
+            .is_some_and(|before| seq < before);
         if waited {
-            job.blocked = true;
-            self.staged_ahead -= job.staging;
+            *blocked = true;
+            self.staged_ahead -= staging;
         }
         waited
     }
@@ -1988,7 +1998,11 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(
+    request: &Request,
+    into: Option<&Destination>,
+    mut refresh_demand: impl FnMut(),
+) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -2034,6 +2048,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 }
                 scratch::with(scratch::Kind::Source, size, |data| {
                     read_into(request, data)?;
+                    refresh_demand();
                     out.copy_from_slice(data);
                     Ok(size)
                 })
@@ -2046,8 +2061,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // written from there through the same destination path as a decode;
     // zlib alone through the RAM working set first.
     let wanted = store::wanted(request, file_id(request));
-    if let Some(result) = inflate_cache::serve(request, wanted.as_ref()) {
+    if let Some(result) = inflate_cache::serve(request, wanted.as_ref(), &mut refresh_demand) {
         let data = result?;
+        refresh_demand();
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 out[..data.len()].copy_from_slice(&data);
@@ -2059,10 +2075,14 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
+        refresh_demand();
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = with_unpacked_source(request, bc, |source| unpack(request, bc, tables, source, &mut decoded)).ok();
+            let n = with_unpacked_source(request, bc, &mut refresh_demand, |source| {
+                unpack(request, bc, tables, source, &mut decoded)
+            })
+            .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
         let n = bytes.len().min(size);
@@ -2079,7 +2099,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let mut kept = None;
     let mut made = 0;
     let decoding = std::time::Instant::now();
-    with_unpacked_source(request, bc, |source| {
+    with_unpacked_source(request, bc, &mut refresh_demand, |source| {
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 let n = unpack(request, bc, tables, source, out)?;
@@ -2125,12 +2145,15 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 fn with_unpacked_source<R>(
     request: &Request,
     bc: u8,
+    refresh_demand: &mut impl FnMut(),
     f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
 ) -> Result<R, HRESULT> {
     with_source(request, |source| {
+        refresh_demand();
         if bc != 0 && request.options & ZLIB != 0 {
             return scratch::with(scratch::Kind::Packed, request.intermediate_size as usize, |packed| {
                 let n = inflate(source, packed).map_err(|hr| fail(request, hr, "zlib"))?;
+                refresh_demand();
                 f(&packed[..n])
             });
         }
@@ -2947,15 +2970,15 @@ mod queue_tests {
         let mut job = lanes.start().expect("a read ahead");
         assert!(!job.blocked);
         assert_eq!(lanes.staged_ahead, 1 << 20);
-        assert!(!lanes.promote(&mut job), "nothing waited on yet");
+        assert!(!lanes.promote(job.lane, job.seq, job.staging, &mut job.blocked), "nothing waited on yet");
         push_status(&mut lanes, 1, array, 0);
         let asks = waits::asks();
         assert_eq!(status_result(array, 0), E_PENDING);
         assert!(waits::asks() > asks, "a first ask is counted");
-        assert!(lanes.promote(&mut job));
+        assert!(lanes.promote(job.lane, job.seq, job.staging, &mut job.blocked));
         assert!(job.blocked);
         assert_eq!((lanes.staged, lanes.staged_ahead), (1 << 20, 0));
-        assert!(!lanes.promote(&mut job), "once");
+        assert!(!lanes.promote(job.lane, job.seq, job.staging, &mut job.blocked), "once");
         lanes.finish(&job, Ok(()));
         assert_eq!((lanes.staged, lanes.staged_ahead), (0, 0));
         assert!(is_complete(array, 0));

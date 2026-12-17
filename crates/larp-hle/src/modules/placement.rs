@@ -819,25 +819,66 @@ mod urgent_tests {
 /// P-core title/render threads on hybrid CPUs (e.g. i5-14600KF 6P+8E).
 pub(crate) fn bind_background_ecores(ecores_only: bool) {
     let Some(bg_mask) = background_ecores_mask() else { return };
-    // Restore the worker's original affinity on bulk loads. Its inherited
-    // mask may be narrower than the process-wide mask.
+    set_background_affinity(ecores_only.then_some(bg_mask));
+}
+
+pub(crate) fn storage_placement_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_gpu::enabled_by_default("DAIRI_DSTORAGE_BACKGROUND_CORES"))
+}
+
+/// Bulk storage uses the background domain on uniform multi-L3 CPUs too.
+/// A demand read can use the worker's original processors.
+pub(crate) fn place_storage_worker(blocked: bool) {
+    let mask = if blocked {
+        None
+    } else {
+        background_ecores_mask().or_else(|| {
+            let mask = BG_L3_MASK.load(Relaxed) as usize;
+            (mask != 0).then_some(mask)
+        })
+    };
+    set_background_affinity(mask);
+}
+
+fn current_group_affinity(thread: *mut c_void) -> Option<GroupAffinity> {
+    let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+    let mut affinity = GroupAffinity { mask: 0, group: 0, reserved: [0; 3] };
+    (get(thread, &mut affinity) != 0).then_some(affinity)
+}
+
+fn set_background_affinity(mask: Option<usize>) {
     thread_local! { static OLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     let previous = OLD.get();
-    if ecores_only == (previous != 0) { return; }
+    if mask.is_some() == (previous != 0) {
+        return;
+    }
+    let thread = current_thread();
+    let target = if let Some(mask) = mask {
+        let Some(current) = current_group_affinity(thread).filter(|current| current.group == 0) else {
+            return;
+        };
+        let allowed = current.mask & mask;
+        if allowed == 0 || allowed == current.mask {
+            return;
+        }
+        allowed
+    } else {
+        previous
+    };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
-    let old = set(current_thread(), if ecores_only { bg_mask } else { previous });
+    let old = set(thread, target);
     if old == 0 {
         tracing::debug!("thread placement: background affinity request declined");
         return;
     }
-    OLD.set(if ecores_only { old } else { 0 });
-    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if ecores_only && !LOGGED.swap(true, Relaxed) {
-        tracing::info!(
-            ecores = listed(bg_mask as u64),
-            count = bg_mask.count_ones(),
-            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1)"
-        );
+    OLD.set(if mask.is_some() { old } else { 0 });
+    if mask.is_some() {
+        let mask = target as u64;
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_or(mask, Relaxed) & mask != mask {
+            tracing::info!(processors = listed(mask), "thread placement: background affinity applied");
+        }
     }
 }
 
@@ -1510,7 +1551,29 @@ mod backoff_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+    use super::{
+        CONSOLE_PROCESSORS, current_group_affinity, current_thread, largest_cache_mask,
+        place_storage_worker, set_background_affinity,
+    };
+
+    #[test]
+    fn demand_work_restores_the_inherited_worker_affinity() {
+        std::thread::spawn(|| {
+            let thread = current_thread();
+            let Some(inherited) = current_group_affinity(thread)
+                .filter(|affinity| affinity.group == 0 && affinity.mask.count_ones() > 1)
+            else {
+                return;
+            };
+            let one_core = 1usize << inherited.mask.trailing_zeros();
+            set_background_affinity(Some(one_core));
+            assert_eq!(current_group_affinity(thread).unwrap().mask, one_core);
+            place_storage_worker(true);
+            assert_eq!(current_group_affinity(thread).unwrap().mask, inherited.mask);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn background_affinity_respects_classes_and_process_restrictions() {

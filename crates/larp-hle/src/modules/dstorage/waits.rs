@@ -111,8 +111,7 @@ pub(super) fn asks() -> u64 {
     ASKS.load(Relaxed)
 }
 
-/// A read a worker held (paced, not yet reading) became one the title
-/// waits on.
+/// The title began waiting on a read already held by a worker.
 pub(super) fn promoted_running() {
     PROMOTED_RUNNING.fetch_add(1, Relaxed);
 }
