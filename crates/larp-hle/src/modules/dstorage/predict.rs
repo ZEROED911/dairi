@@ -13,6 +13,7 @@ static ENABLED: LazyLock<bool> =
 static READS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static HITS: AtomicU64 = AtomicU64::new(0);
+static AIM_HINTS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ReadKey {
@@ -134,7 +135,8 @@ pub(super) fn observe(file: &File, offset: u64, length: u32) {
     let Some(next) = model.predict(read) else {
         return;
     };
-    let interval = Duration::from_millis(50);
+    let aiming = larp_gpu::inputtrace::aim_streaming();
+    let interval = Duration::from_millis(if aiming { 16 } else { 50 });
     let now = Instant::now();
     if next == model.last_hint || model.admitted.is_some_and(|last| now - last < interval) {
         return;
@@ -157,6 +159,9 @@ pub(super) fn observe(file: &File, offset: u64, length: u32) {
         })
         .is_ok()
     {
+        if aiming {
+            AIM_HINTS.fetch_add(1, Relaxed);
+        }
         if let Ok(mut model) = MODEL.try_lock() {
             model.last_hint = next;
         }
@@ -168,6 +173,7 @@ pub(super) fn report() {
         reads = READS.load(Relaxed),
         bytes = BYTES.load(Relaxed),
         matched_requests = HITS.load(Relaxed),
+        aim_hints = AIM_HINTS.load(Relaxed),
         "stream prediction"
     );
 }

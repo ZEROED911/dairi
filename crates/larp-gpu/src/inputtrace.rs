@@ -17,6 +17,15 @@ static AIM: LazyLock<bool> = LazyLock::new(|| crate::enabled_by_default("DAIRI_A
 static MAP: LazyLock<bool> = LazyLock::new(|| crate::enabled_by_default("DAIRI_MAP_TRACE"));
 static PAD: LazyLock<bool> = LazyLock::new(|| crate::enabled_by_default("DAIRI_PAD_TRACE"));
 
+static AIM_STREAM: LazyLock<bool> =
+    LazyLock::new(|| crate::enabled_by_default("DAIRI_AIM_PREFETCH"));
+static AIM_STREAM_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+pub fn aim_streaming() -> bool {
+    let until = AIM_STREAM_UNTIL.load(Relaxed);
+    until != 0 && now_us() < until
+}
+
 static AIM_SIGNALS: AtomicU64 = AtomicU64::new(0);
 static PAN: AtomicBool = AtomicBool::new(false);
 static STARTS: AtomicU64 = AtomicU64::new(0);
@@ -33,7 +42,7 @@ static PAD_SUM: AtomicU64 = AtomicU64::new(0);
 static FAST_POLLS: AtomicU64 = AtomicU64::new(0);
 
 pub fn aim_enabled() -> bool {
-    *AIM
+    *AIM || *AIM_STREAM
 }
 
 pub fn pad_enabled() -> bool {
@@ -46,6 +55,9 @@ fn now_us() -> u64 {
 
 /// Coalesce simultaneous inputs consumed by one camera frame.
 pub fn aim_start() {
+    if *AIM_STREAM {
+        AIM_STREAM_UNTIL.store(now_us().saturating_add(WINDOW_US), Relaxed);
+    }
     if *AIM {
         let _ = AIM_SIGNALS.compare_exchange(0, now_us(), Relaxed, Relaxed);
     }
