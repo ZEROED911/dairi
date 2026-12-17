@@ -254,6 +254,38 @@ pub(crate) struct Texture {
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
+/// Resolve title ranges against the actual host texture. The host API takes
+/// explicit counts for ranges, and uses MAX only as the whole-resource index.
+fn host_subresources(mut sub: [u32; 6], shape: [u32; 3]) -> Option<[u32; 6]> {
+    if sub[1] == 0 {
+        if sub[0] == ALL_SUBRESOURCES {
+            return Some(WHOLE);
+        }
+        let count = shape.into_iter().map(u64::from).product::<u64>();
+        return (u64::from(sub[0]) < count).then_some([sub[0], 0, 0, 0, 0, 0]);
+    }
+    for (range, total) in sub.chunks_exact_mut(2).zip(shape) {
+        range[1] = range[1].min(total.saturating_sub(range[0]));
+        if range[1] == 0 {
+            return None;
+        }
+    }
+    Some(sub)
+}
+
+#[test]
+fn title_texture_ranges_fit_the_host_shape() {
+    let shape = [4, 8, 2];
+    let all = ALL_SUBRESOURCES;
+    assert_eq!(host_subresources([1, all, 2, all, 1, all], shape), Some([1, 3, 2, 6, 1, 1]));
+    assert_eq!(host_subresources([0, 1, 1, all, 0, 1], [1, 2, 1]), Some([0, 1, 1, 1, 0, 1]));
+    assert_eq!(host_subresources([0, 1, 8, all, 0, 1], shape), None);
+    assert_eq!(host_subresources([0, 1, 0, 0, 0, 1], shape), None);
+    assert_eq!(host_subresources(WHOLE, shape), Some(WHOLE));
+    assert_eq!(host_subresources([63, 0, 0, 0, 0, 0], shape), Some([63, 0, 0, 0, 0, 0]));
+    assert_eq!(host_subresources([64, 0, 0, 0, 0, 0], shape), None);
+}
+
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these): a list whose entry takes a texture to one names it
@@ -1313,6 +1345,10 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
+        let Some(sub) = host_subresources(r.sub, copy.shape()) else {
+            self.refused += 1;
+            return;
+        };
         let [before, after] = [0, 1].map(|i| {
             side(title_texture_layout(r.layout[i]), r.access[i], r.sync[i], depth_unordered)
         });
@@ -1334,7 +1370,7 @@ impl Read {
                 self.take(Global { sync: r.sync, access: r.access });
             }
             if let Some(into_twin) = copy {
-                self.twins.push((into_twin, at, twin, r.sub));
+                self.twins.push((into_twin, at, twin, sub));
             }
         }
         self.textures.push(Texture {
@@ -1342,7 +1378,7 @@ impl Read {
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource,
-            sub: r.sub,
+            sub,
             flags: r.flags,
         });
         let writes = written_layout(r.layout[1])

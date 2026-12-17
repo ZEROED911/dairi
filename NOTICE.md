@@ -6,6 +6,9 @@ DAIRI is licensed under GPL-3.0-or-later. See LICENSE.
   [upstream PR #80](https://github.com/VGLALALA/vodka-rdna/pull/80),
   adapted there from [PR #107](https://github.com/VictoryX-dev/Revive/pull/107).
   The DAIRI implementation applies the budget to its own scheduler and reduces it under commit pressure.
+- Precise UAV fences and remaining-subresource range handling take inspiration from
+  MrEikka and the jaxe project at commit 7f9a303. DAIRI uses its own control-flow
+  analysis and the actual host texture shape.
 - The portable release includes component-specific notices in the licenses directory.
 
 ## fast-bcpack

@@ -291,8 +291,15 @@ void replay_dxr(ID3D12Device* dev, bool required) {
     CHECK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
     auto submit = [&](UINT64 value) {
         lane.submit(fence.Get(), value);
-        CHECK(fence->SetEventOnCompletion(value, nullptr));
+        HANDLE ready = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+        if (!ready) throw std::runtime_error("DXR fence event");
+        const HRESULT armed = fence->SetEventOnCompletion(value, ready);
+        const DWORD waited = SUCCEEDED(armed) ? WaitForSingleObject(ready, 30000) : WAIT_FAILED;
+        CloseHandle(ready);
+        CHECK(armed);
         CHECK(dev->GetDeviceRemovedReason());
+        if (waited != WAIT_OBJECT_0 || fence->GetCompletedValue() < value)
+            throw std::runtime_error("DXR fence timeout");
         CHECK(lane.alloc->Reset());
         CHECK(lane.cmd->Reset(lane.alloc.Get(), nullptr));
     };
