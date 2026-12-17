@@ -36,6 +36,29 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| crate::enabled_by_default("DAIRI_CARD_PROFILE")) && crate::cardzones::busy()
 }
 
+// Session totals and report deltas. Two relaxed adds per queue execution,
+// one per combined prelude, timed list or compute submission. Never query
+// the driver or acquire another lock on the submit path.
+static TOTAL: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static LAST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub(crate) fn totals() -> [u64; 5] {
+    TOTAL.each_ref().map(|a| a.load(Relaxed))
+}
+
+pub(crate) fn executed(lists: usize) {
+    TOTAL[0].fetch_add(1, Relaxed);
+    TOTAL[1].fetch_add(lists as u64, Relaxed);
+}
+
+pub(crate) fn saved(calls: usize) {
+    TOTAL[2].fetch_add(calls as u64, Relaxed);
+}
+
+pub(crate) fn compute_submitted() {
+    TOTAL[4].fetch_add(1, Relaxed);
+}
+
 /// Barrier counts: calls, globals, full waits, textures, to common.
 const BARRIER_KINDS: usize = 5;
 
@@ -170,6 +193,8 @@ struct Entry {
     barriers: [u32; BARRIER_KINDS],
     pipeline: (u32, Cow<'static, str>),
     targets: Cow<'static, str>,
+    // Only for detailed card timing, never inferred from draw counts.
+    spans: Vec<(Cow<'static, str>, u64)>,
 }
 
 struct Window {
@@ -185,13 +210,21 @@ const TOP: usize = 10;
 
 /// A list of `profile` landed on host queue `queue`, `ticks` of its clock
 /// from its start to its close.
-pub(crate) fn landed(queue: usize, profile: &Profile, ticks: u64) {
+pub(crate) fn landed(
+    queue: usize,
+    profile: &Profile,
+    ticks: u64,
+    spans: impl Iterator<Item = (Cow<'static, str>, u64)>,
+) {
     if !on() {
         return;
     }
     let barriers: [u32; BARRIER_KINDS] = std::array::from_fn(|i| profile.barriers[i].load(Relaxed));
     let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
     w.lists += 1;
+    if crate::cardzones::draws_by_pipeline() {
+        TOTAL[3].fetch_add(1, Relaxed);
+    }
     for (sum, n) in w.barriers.iter_mut().zip(barriers) {
         *sum += u64::from(n);
     }
@@ -210,6 +243,11 @@ pub(crate) fn landed(queue: usize, profile: &Profile, ticks: u64) {
         barriers,
         pipeline: n.longest.clone(),
         targets,
+        spans: if crate::cardzones::draws_by_pipeline() {
+            spans.take(crate::cardzones::PROFILE_SPANS).collect()
+        } else {
+            Vec::new()
+        },
     };
     drop(n);
     insert(&mut w.top, entry);
@@ -246,6 +284,17 @@ fn entry_text(e: &Entry, hz: [u64; 2]) -> String {
     if !e.pipeline.1.is_empty() {
         text.push_str(&format!(" longest_run={}x\"{}\"", e.pipeline.0, e.pipeline.1));
     }
+    if !e.spans.is_empty() {
+        use std::fmt::Write;
+        text.push_str(" first_spans_us=[");
+        for (i, (name, ticks)) in e.spans.iter().enumerate() {
+            if i != 0 {
+                text.push_str(", ");
+            }
+            let _ = write!(text, "{:.0} {name}", ms(*ticks, hz[e.queue.min(1)]) * 1e3);
+        }
+        text.push(']');
+    }
     text
 }
 
@@ -266,7 +315,15 @@ pub(crate) fn report(frames: f64) {
     let per = |n: u64| format!("{:.1}", n as f64 / frames);
     let hz = [0, 1].map(|q| crate::host::host().and_then(|h| h.queue_clock(q)).map_or(0, |(_, hz)| hz));
     let top: Vec<String> = w.top.iter().enumerate().map(|(i, e)| format!("{}) {}", i + 1, entry_text(e, hz))).collect();
+    let totals = totals();
+    let [executes, submitted_lists, saved, timed, compute] =
+        std::array::from_fn(|i| totals[i].saturating_sub(LAST[i].swap(totals[i], Relaxed)));
     tracing::info!(
+        queue_executes_per_frame = per(executes),
+        queue_lists_per_frame = per(submitted_lists),
+        barrier_calls_saved_per_frame = per(saved),
+        profile_timed_lists = timed,
+        compute_submissions = compute,
         lists_per_frame = per(w.lists),
         barrier_calls_per_frame = per(w.barriers[0]),
         globals_per_frame = per(w.barriers[1]),
@@ -292,7 +349,21 @@ mod tests {
             barriers: [0; BARRIER_KINDS],
             pipeline: (0, Cow::Borrowed("")),
             targets: Cow::Borrowed(""),
+            spans: Vec::new(),
         }
+    }
+
+    #[test]
+    fn mixed_list_keeps_dispatch_times_separate_from_longest_run() {
+        let mut e = entry(8200);
+        e.pipeline = (1, Cow::Borrowed("draws: pixel 1"));
+        e.spans = vec![
+            (Cow::Borrowed("draws: pixel 1"), 100),
+            (Cow::Borrowed("compute 2"), 7500),
+            (Cow::Borrowed("compute 3"), 600),
+        ];
+        let line = entry_text(&e, [1_000_000, 1]);
+        assert!(line.contains("first_spans_us=[100 draws: pixel 1, 7500 compute 2, 600 compute 3]"));
     }
 
     #[test]

@@ -740,11 +740,26 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+fn preserve_async(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
+#[test]
+fn compute_context_reservation_is_explicit() {
+    assert!(!preserve_async(None));
+    assert!(!preserve_async(Some("0")));
+    assert!(preserve_async(Some("1")));
+}
+
 /// The recording threads to run: honours explicit `DAIRI_SUBRENDER_WORKERS`
 /// (`LARP_SUBRENDER_WORKERS` fallback) `5..=8`, or uses `larp_gpu::thread_budget()`
 /// when set to `"auto"`, `"0"`, or unset.
 fn asked(most: usize) -> Option<usize> {
     let budget = larp_gpu::thread_budget().recording_threads.clamp(BUILT, most);
+    if preserve_async(larp_gpu::env_var("PRESERVE_ASYNC").ok().as_deref()) {
+        tracing::info!("recording threads: preserving original compute contexts");
+        return None;
+    }
     let Ok(text) = larp_gpu::env_var("SUBRENDER_WORKERS") else {
         return (budget > BUILT).then_some(budget);
     };

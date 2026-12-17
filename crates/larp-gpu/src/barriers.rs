@@ -1087,7 +1087,7 @@ fn barrier_merge_setting(value: Option<&str>) -> bool {
 /// leaving only the exact-duplicate removal and `FULL` collapse).
 fn barrier_merge_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| barrier_merge_setting(std::env::var("LARP_BARRIER_MERGE").ok().as_deref()))
+    *ON.get_or_init(|| barrier_merge_setting(crate::env_var("DAIRI_BARRIER_MERGE").ok().as_deref()))
 }
 
 /// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers
@@ -1108,84 +1108,90 @@ fn dedup_globals(kept: &mut Vec<Global>) {
 /// either step. When it is off, only the exact-duplicate removal and
 /// `FULL` collapse below run.
 fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
-    if merge_enabled && kept.len() > 1 {
-        if kept.contains(&FULL) {
-            // `FULL` covers every non-split entry; split halves keep
-            // their pairing beside it.
-            let splits: Vec<Global> = kept.iter().copied().filter(|&g| has_split(g)).collect();
-            kept.clear();
-            kept.push(FULL);
-            kept.extend(splits);
-            return;
-        }
-        // 1. Merge entries with identical sync masks when neither uses
-        //    `NO_ACCESS` and the combined access pair still satisfies
-        //    `Global::global_takes()`.
-        let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
-        for &g in kept.iter() {
-            if has_split(g) {
-                merged.push(g);
-                continue;
-            }
-            let mut combined = false;
-            for prev in &mut merged {
-                if has_split(*prev) {
-                    continue;
-                }
-                if prev.sync == g.sync
-                    && let (Some(a0), Some(a1)) =
-                        (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
-                {
-                    let candidate = Global { sync: prev.sync, access: [a0, a1] };
-                    if candidate.global_takes() {
-                        *prev = candidate;
-                        combined = true;
-                        break;
-                    }
-                }
-            }
-            if !combined {
-                merged.push(g);
-            }
-        }
-        // 2. Drop entries covered on both sync and both access slots by
-        //    another entry in the same call (exact duplicates keep the
-        //    first). Split entries are neither dropped nor coverers.
-        kept.clear();
-        for (i, &g) in merged.iter().enumerate() {
-            let covered = !has_split(g)
-                && merged.iter().enumerate().any(|(j, &other)| {
-                    i != j
-                        && !(g == other && i < j)
-                        && !has_split(other)
-                        && sync_covers(other.sync[0], g.sync[0])
-                        && sync_covers(other.sync[1], g.sync[1])
-                        && access_covers(other.access[0], g.access[0])
-                        && access_covers(other.access[1], g.access[1])
-                });
-            if !covered {
-                kept.push(g);
-            }
-        }
+    if kept.len() < 2 {
         return;
     }
-    if kept.len() <= 1 {
-        return;
-    }
-    if kept.contains(&FULL) {
-        kept.clear();
-        kept.push(FULL);
-        return;
-    }
+
+    // A split is an ordering boundary even in exact-dedup mode. Never
+    // move a FULL across it or discard a second half as a duplicate.
     let mut write = 0;
-    for read in 0..kept.len() {
-        let g = kept[read];
-        if !kept[..write].contains(&g) {
-            kept[write] = g;
+    let mut start = 0;
+    for i in 0..=kept.len() {
+        if i < kept.len() && !has_split(kept[i]) {
+            continue;
+        }
+        let count = compact_run(&mut kept[start..i], merge_enabled);
+        if write != start {
+            kept.copy_within(start..start + count, write);
+        }
+        write += count;
+        if i < kept.len() {
+            kept[write] = kept[i];
             write += 1;
+            start = i + 1;
         }
     }
     kept.truncate(write);
+}
+
+fn covers(a: Global, b: Global) -> bool {
+    sync_covers(a.sync[0], b.sync[0])
+        && sync_covers(a.sync[1], b.sync[1])
+        && access_covers(a.access[0], b.access[0])
+        && access_covers(a.access[1], b.access[1])
+}
+
+/// Compact in the thread-local read buffer. The write cursor never passes
+/// the read cursor and the unread suffix stays intact during both passes.
+fn compact_run(run: &mut [Global], merge: bool) -> usize {
+    if run.len() < 2 {
+        return run.len();
+    }
+    if run.contains(&FULL) {
+        run[0] = FULL;
+        return 1;
+    }
+    let mut n = 0;
+    'entry: for i in 0..run.len() {
+        let g = run[i];
+        for prev in &mut run[..n] {
+            if *prev == g {
+                continue 'entry;
+            }
+            if merge
+                && prev.sync == g.sync
+                && let (Some(a0), Some(a1)) =
+                    (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+            {
+                let candidate = Global { sync: prev.sync, access: [a0, a1] };
+                if candidate.global_takes() {
+                    *prev = candidate;
+                    continue 'entry;
+                }
+            }
+        }
+        run[n] = g;
+        n += 1;
+    }
+    if !merge || n < 2 {
+        return n;
+    }
+
+    // Two different encodings can cover each other (ALL_SHADING vs
+    // ALL_SHADING | COMPUTE). Keep the first in a tie. Testing just raw
+    // equality here used to delete BOTH and lose the dependency.
+    let mut write = 0;
+    for i in 0..n {
+        let g = run[i];
+        if run[..write].iter().any(|&earlier| covers(earlier, g))
+            || run[i + 1..n].iter().any(|&later| covers(later, g) && !covers(g, later))
+        {
+            continue;
+        }
+        run[write] = g;
+        write += 1;
+    }
+    write
 }
 
 impl Read {
@@ -1675,6 +1681,36 @@ pub(crate) struct Batch {
 // SAFETY: texture pointers reference free-threaded D3D12 resources. The
 // originating host list's layout entries hold them until the batch runs.
 unsafe impl Send for Batch {}
+
+// Only exact, adjacent global waits with no resource transition or split
+// half between them are redundant. Preserve the original call otherwise.
+fn duplicate_wait(a: &Batch, b: &Batch) -> bool {
+    a.textures.is_empty() && b.textures.is_empty() && a.globals == b.globals
+        && !a.globals.is_empty() && a.globals.iter().all(|g| !has_split(*g))
+}
+
+#[test]
+fn only_identical_unsplit_waits_can_fold() {
+    let plain = Batch::new(&[FULL], &[]);
+    let split = Batch::new(&[Global { sync: [SYNC_COPY, SYNC_SPLIT], ..FULL }], &[]);
+    assert!(duplicate_wait(&plain, &plain));
+    assert!(!duplicate_wait(&split, &split));
+    assert!(!duplicate_wait(&plain, &split));
+}
+
+pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) {
+    let mut saved = 0;
+    for (i, batch) in batches.iter().enumerate() {
+        if i > 0 && barrier_merge_enabled() && duplicate_wait(&batches[i-1], batch) {
+            saved += 1;
+        } else {
+            batch.record(list);
+        }
+    }
+    if saved != 0 {
+        crate::cardprofile::saved(saved);
+    }
+}
 
 impl Batch {
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
@@ -2527,6 +2563,34 @@ mod tests {
         let mut off_full = vec![g1, FULL, g2];
         dedup_globals_with(&mut off_full, false);
         assert_eq!(off_full, vec![FULL]);
+    }
+
+    #[test]
+    fn equivalent_aggregate_masks_do_not_erase_each_other() {
+        for aggregate in [SYNC_ALL_SHADING, SYNC_ALL] {
+            let a = Global {
+                sync: [aggregate, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            };
+            let b = Global { sync: [aggregate | SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], ..a };
+            for (first, other) in [(a, b), (b, a)] {
+                let mut kept = vec![first, other, first];
+                dedup_globals_with(&mut kept, true);
+                assert_eq!(kept, [first]);
+                assert!(kept[0].orders_indirect());
+            }
+        }
+    }
+
+    #[test]
+    fn split_halves_partition_runs_even_with_merging_disabled() {
+        let split = Global { sync: [SYNC_COPY, SYNC_SPLIT], ..FULL };
+        let narrow = Global { sync: [SYNC_COPY, SYNC_COPY], ..FULL };
+        for merge in [false, true] {
+            let mut kept = vec![split, split, narrow, narrow, split, FULL, narrow, split];
+            dedup_globals_with(&mut kept, merge);
+            assert_eq!(kept, [split, split, narrow, split, FULL, split]);
+        }
     }
 
     #[test]

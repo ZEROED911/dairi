@@ -120,7 +120,7 @@ pub(crate) fn times() -> bool {
 #[cold]
 #[inline(never)]
 fn times_init(on: &OnceLock<bool>) -> bool {
-    *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *on.get_or_init(|| crate::env_var("DAIRI_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
 /// Whether lists take their first and last timestamps for the card's busy
@@ -230,10 +230,22 @@ pub(crate) fn busy_summary() -> [u64; 2] {
     [sum / n.max(1), most]
 }
 
+pub(crate) const PROFILE_SPANS: usize = 12;
+
+/// Bounded per-pipeline timings for the profile. At most twelve extra
+/// timestamp writes per list and a longer readback. No additional fence
+/// or wait. The thirteenth mark closes the twelfth span even in long lists.
+pub(crate) fn spans() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::cardprofile::on() && crate::env_var("DAIRI_CARD_SPANS").is_ok_and(|v| crate::exp_value_on(&v))
+    })
+}
+
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() || spans()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
@@ -423,7 +435,12 @@ fn marked(
     if m.marks.is_empty() {
         let full = times() || larp_tracy::connected();
         (m.on, m.busy_only) = (full || busy(), !full);
-        let want = heap_size(full);
+        let want = if !full && spans() {
+            m.busy_only = false;
+            PROFILE_SPANS as u32 + 3
+        } else {
+            heap_size(full)
+        };
         if m.on && m.stamps.as_ref().is_none_or(|s| s.count < want) {
             m.stamps = stamps(want);
             m.on = m.stamps.is_some();
@@ -433,6 +450,12 @@ fn marked(
         return;
     }
     if m.busy_only && !m.marks.is_empty() {
+        zones.one.store(true, Ordering::Relaxed);
+        return;
+    }
+    if m.marks.len() > PROFILE_SPANS
+        && m.stamps.as_ref().is_some_and(|s| s.count == PROFILE_SPANS as u32 + 3)
+    {
         zones.one.store(true, Ordering::Relaxed);
         return;
     }
@@ -803,7 +826,10 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if busy() {
         busy_add(queue, t[0], t[m.closed - 1]);
-        crate::cardprofile::landed(queue, &zones.profile, t[m.closed - 1].saturating_sub(t[0]));
+        let spans = m.marks.iter().zip(t.windows(2)).map(|(mark, pair)| {
+            (mark.name.clone(), pair[1].saturating_sub(pair[0]))
+        });
+        crate::cardprofile::landed(queue, &zones.profile, t[m.closed - 1].saturating_sub(t[0]), spans);
     }
     if times() {
         sum(queue, &m.marks, t);
@@ -1147,7 +1173,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             .collect()
     });
     match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
+        Some(name) if draws_by_pipeline() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
     }

@@ -39,7 +39,7 @@ export async function analyze(lines) {
     const build=/DAIRI-BUILD-ID:([\w.-]+);/.exec(line)
     if (build) {
       s={line:i,id:build[1], metrics:{}, status:'incomplete', causes:Object.create(null), parts:Object.create(null),
-        lists:Object.create(null), cards:0, barriers:0, prepCount:0, memory:[], aim:[], psoStalls:0, waits:0, maxPso:0, peak:[]}
+        spans:Object.create(null), lists:Object.create(null), cards:0, barriers:0, prepCount:0, memory:[], aim:[], psoStalls:0, waits:0, maxPso:0, peak:[]}
       runs.push(s)
     }
     if (!s) continue
@@ -78,7 +78,10 @@ export async function analyze(lines) {
       for(const [j,item] of items.entries()) {
         const t=/\)\s+([\d.]+)ms/.exec(item)
         if(!t)continue
-        const key=[...item.matchAll(/\b(vertex|mesh|pixel|compute)\s+([0-9a-f]{16})\b/g)].map(m=>m[1]+'-'+m[2]).join('+')
+        const [list,spans]=item.split(' first_spans_us=')
+        for(const [,us,stage,id] of (spans??'').matchAll(/(\d+) (?:draws: )?(vertex|pixel|compute|mesh) ([0-9a-f]{16})\b/g))
+          add(s.spans,stage+'-'+id,+us,1)
+        const key=[...list.matchAll(/\b(vertex|mesh|pixel|compute)\s+([0-9a-f]{16})\b/g)].map(m=>m[1]+'-'+m[2]).join('+')
         const target=/targets="(\d+x\d+ formats \[[\d, ]*\])/.exec(item)?.[1]??'-'
         add(s.lists,target+' '+(key||'unidentified'),+t[1],Number(j===0))
       }
@@ -104,6 +107,7 @@ export function report(s) {
     'PSO stall lines='+s.psoStalls+' nonzero waits in logged hitches='+s.waits+' max reported ms='+s.maxPso,
     'Prep '+s.prepCount+' windows, mean ms/calls per frame (absent=0) '+top(s.parts).map(([k,x])=>k+'='+round(x.sum/s.prepCount)+'/'+round(x.calls/s.prepCount)).join(' '),
     'Card '+s.cards+' windows. Sampled list ms sum/max and first places, grouped by target and longest run, not shader self-time.',
+    ...top(s.spans).map(([k,x])=>['first span us sum/max/count',round(x.sum),x.max,x.calls,k].join(' ')),
     ...top(s.lists).map(([k,x])=>[round(x.sum),x.max,x.calls,k].join(' ')),
     'Memory line/private/free commit MB '+curve.map(a=>a.join('/')).join(' '),
     'Aim windows='+s.aim.length+' worst five '+JSON.stringify(s.aim.slice().sort((a,b)=>b.max_us-a.max_us).slice(0,5))

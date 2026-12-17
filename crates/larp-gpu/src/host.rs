@@ -1964,6 +1964,11 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("timer_acquires", crate::governor::summary()[8]),
         ("timer_releases", crate::governor::summary()[9]),
         ("scheduler_bg_io", crate::governor::summary()[10]),
+        ("queue_executes", crate::cardprofile::totals()[0]),
+        ("queue_lists", crate::cardprofile::totals()[1]),
+        ("barrier_calls_saved", crate::cardprofile::totals()[2]),
+        ("profile_timed_lists", crate::cardprofile::totals()[3]),
+        ("compute_submissions", crate::cardprofile::totals()[4]),
         ("heap_mapped", crate::heapfeed::direct_totals()[0]),
         ("heap_direct_ranges", crate::heapfeed::direct_totals()[1]),
         ("heap_direct_bytes", crate::heapfeed::direct_totals()[2]),
@@ -8068,9 +8073,7 @@ impl Host {
                 PreludeWork::Sync => crate::barriers::sync_on(list7.expect("barrier interface for a repeated wait")),
                 PreludeWork::TitleBarriers(batches) => {
                     let list7 = list7.expect("barrier interface for title barriers");
-                    for batch in batches {
-                        batch.record(list7);
-                    }
+                    crate::barriers::record_batches(list7, &batches);
                 }
                 PreludeWork::Fills(fills) => {
                     // Adjacent fills use separate scratch allocations. Order
@@ -18936,6 +18939,11 @@ mod mips_retire_batch_tests {
                 "timer_acquires",
                 "timer_releases",
                 "scheduler_bg_io",
+                "queue_executes",
+                "queue_lists",
+                "barrier_calls_saved",
+                "profile_timed_lists",
+                "compute_submissions",
                 "heap_mapped",
                 "heap_direct_ranges",
                 "heap_direct_bytes",
