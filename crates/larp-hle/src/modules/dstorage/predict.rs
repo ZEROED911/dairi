@@ -77,6 +77,7 @@ impl Model {
 
 struct Hint {
     file: std::fs::File,
+    generation: u64,
     offset: u64,
     length: u32,
 }
@@ -96,14 +97,21 @@ static WORKER: LazyLock<Option<mpsc::SyncSender<Hint>>> = LazyLock::new(|| {
         .spawn(move || {
             crate::modules::placement::set_background_urgent(false);
             let mut bytes = vec![0; BYTE_LIMIT as usize];
+            let mut reader = None::<(u64, std::fs::File)>;
             while let Ok(hint) = recv.recv() {
                 if larp_gpu::memory_critical() {
                     continue;
                 }
-                match hint
-                    .file
-                    .seek_read(&mut bytes[..hint.length as usize], hint.offset)
+                if reader
+                    .as_ref()
+                    .is_none_or(|(open, _)| *open != hint.generation)
                 {
+                    reader = super::reopen_read(&hint.file)
+                        .ok()
+                        .map(|file| (hint.generation, file));
+                }
+                let Some((_, file)) = &reader else { continue };
+                match file.seek_read(&mut bytes[..hint.length as usize], hint.offset) {
                     Ok(n) if n > 0 => {
                         READS.fetch_add(1, Relaxed);
                         BYTES.fetch_add(n as u64, Relaxed);
@@ -154,6 +162,7 @@ pub(super) fn observe(file: &File, offset: u64, length: u32) {
     if send
         .try_send(Hint {
             file: handle,
+            generation: next.file,
             offset: next.offset,
             length: limit,
         })
