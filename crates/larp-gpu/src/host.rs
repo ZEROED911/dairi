@@ -1957,6 +1957,9 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("arena_warm_mb", crate::pager::warm_and_fresh().0 >> 20),
         ("arena_fresh_mb", crate::pager::warm_and_fresh().1 >> 20),
         ("commit_sweeps", crate::pressure::sweeps()),
+        ("frame_variance_us2", crate::framehistory::summary()[0]),
+        ("over_100ms", crate::framehistory::summary()[1]),
+        ("over_250ms", crate::framehistory::summary()[2]),
         ("pressure_lines", crate::pressure::summary()[0]),
         ("pressure_given_mb", crate::pressure::summary()[1] >> 20),
         ("cpu_private_mb_most", crate::pressure::summary()[2] >> 20),
@@ -2225,6 +2228,18 @@ struct HitchSample {
     pso_wait_us: u64,
     draws: u64,
     making: u64,
+}
+
+fn hitch_reason(cause: Option<crate::hitchwatch::Cause>) -> &'static str {
+    use crate::hitchwatch::Cause;
+    match cause {
+        Some(Cause::Paging) => "memory paging",
+        Some(Cause::OurWait) => "runtime thread waiting",
+        Some(Cause::Starved) => "ready threads waiting for CPU",
+        Some(Cause::PresenterBusy) => "presenting thread busy",
+        Some(Cause::PresenterWaits) => "presenting thread waiting on an object or lock",
+        None => "insufficient samples",
+    }
 }
 
 impl HitchSample {
@@ -15221,6 +15236,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    moments: crate::framehistory::Moments,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -15242,6 +15258,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            moments: crate::framehistory::Moments::default(),
             caption: None,
             plots: Plots::new(),
             hitches: HitchAggregator::new(now),
@@ -15302,6 +15319,7 @@ impl Meter {
             let started_up = !crate::pipeline::startup_active();
             if started_up {
                 note_frame_time(u64::from(dt_us));
+                crate::framehistory::frame(&mut self.moments, dt_us);
                 crate::fpsmatch::note(u64::from(dt_us));
             }
             if u64::from(dt_us) >= SEVERE_HITCH_US && started_up {
@@ -15336,11 +15354,15 @@ impl Meter {
                     }
                 }
                 let (immediate, summary) = self.hitches.record(now, sample, log_all);
+                if !immediate && sample.dt_us > 100_000 && crate::framehistory::enabled() {
+                    tracing::warn!(dt_us = sample.dt_us, reason = hitch_reason(judged.as_ref().map(|j| j.cause)), "long frame");
+                }
                 if immediate {
                     // Samples overlap across workers and nested waits. They
                     // cannot be summed or subtracted from wall-clock time.
                     tracing::warn!(
                         dt_ms = format_args!("{:.1}", sample.dt_us as f64 / 1e3),
+                        reason = hitch_reason(judged.as_ref().map(|j| j.cause)),
                         present_ms = format_args!("{:.1}", sample.present_us as f64 / 1e3),
                         dlssfg_ms = format_args!("{:.1}", sample.dlssfg_us as f64 / 1e3),
                         prep_ms = format_args!("{:.1}", sample.prep_us as f64 / 1e3),
@@ -18894,6 +18916,9 @@ mod mips_retire_batch_tests {
                 "arena_warm_mb",
                 "arena_fresh_mb",
                 "commit_sweeps",
+                "frame_variance_us2",
+                "over_100ms",
+                "over_250ms",
                 "pressure_lines",
                 "pressure_given_mb",
                 "cpu_private_mb_most",

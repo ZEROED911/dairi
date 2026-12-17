@@ -413,6 +413,7 @@ pub(crate) fn start() {
 }
 
 fn record_pressure(now: &Sample, report: bool) {
+    crate::framehistory::memory(now.private, now.avail_commit);
     PRIVATE_MOST.fetch_max(now.private, Relaxed);
     // Both fields zero means the OS query failed. A true zero commit
     // reading with physical memory available must still trigger relief.

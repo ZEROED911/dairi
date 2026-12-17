@@ -437,6 +437,12 @@ unsafe fn thrown(p: &[usize]) -> String {
     }
 }
 
+static HISTORY: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+
+pub fn assertion_history(provider: fn() -> String) {
+    let _ = HISTORY.set(provider);
+}
+
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
@@ -469,6 +475,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push_str(&l);
         text.push('\n');
     };
+    if to_file && code as u32 == 0x8000_0003 && let Some(history) = HISTORY.get() {
+        let note = history();
+        if !note.is_empty() {
+            line(note);
+        }
+    }
     line(format!(
         "larp: {what} {:#010x} at {}{detail}",
         code as u32,

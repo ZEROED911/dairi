@@ -1040,6 +1040,9 @@ impl Runner {
         let runner = self.clone();
         let base = base.to_path_buf();
         output.message(format!("Starting {}", kind.label()));
+        if kind == Kind::Play && prior_assertion(&read_tail(&log_path, 512 * 1024)) {
+            output.note("The previous session stopped at an assertion. Its recent frame times are in the log.");
+        }
         thread::spawn(move || {
             output.note(format!(
                 "{}{} • {}",
@@ -1704,6 +1707,19 @@ pub(crate) fn sanitize_bug_report(raw: &str, username: Option<&str>) -> String {
         return scrubbed;
     }
     out
+}
+
+fn prior_assertion(tail: &str) -> bool {
+    tail.lines().rev().take_while(|s| !s.contains("DAIRI-BUILD-ID:") && !s.contains("SESSION SUMMARY:"))
+        .any(|s| s.contains("assertion history private_mb="))
+}
+
+#[test]
+fn crash_notice_stops_at_a_new_session() {
+    let note = "assertion history private_mb=123";
+    assert!(prior_assertion(note));
+    assert!(!prior_assertion(&format!("{note}\nDAIRI-BUILD-ID:dev;")));
+    assert!(!prior_assertion(&format!("{note}\nSESSION SUMMARY: secs=1")));
 }
 
 pub(crate) fn read_tail(path: &Path, max_bytes: u64) -> String {
