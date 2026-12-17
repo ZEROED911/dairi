@@ -207,15 +207,16 @@ static STICK_POLL: AtomicU64 = AtomicU64::new(0);
 static AIM_HELD: AtomicBool = AtomicBool::new(false);
 static VEHICLE_HELD: AtomicBool = AtomicBool::new(false);
 static FAST_UNTIL: AtomicU64 = AtomicU64::new(0);
-static FAST: LazyLock<bool> = LazyLock::new(|| {
-    larp_gpu::env_var("DAIRI_PAD_FAST").is_ok_and(|v| {
-        matches!(larp_gpu::env_value_unquoted(&v).to_ascii_lowercase().as_str(), "1" | "on" | "true")
-    })
-});
+static PAD_READ_UNTIL: AtomicU64 = AtomicU64::new(0);
+static FAST: LazyLock<bool> =
+    LazyLock::new(|| larp_gpu::enabled_by_default("DAIRI_PAD_FAST"));
 
 /// The title read the pad's current reading.
 pub(super) fn used(pad: &PadState, polled_at: u64) {
     let at = now();
+    if *FAST {
+        PAD_READ_UNTIL.store(at.saturating_add(125_000), Ordering::Relaxed);
+    }
     if inputtrace::aim_enabled() {
         // Hysteresis on the joined trigger. The camera checks the context,
         // since brakes, map zoom and aim share this input.
@@ -300,7 +301,8 @@ fn high_rate(at: u64, until: u64, in_menu: impl FnOnce() -> bool) -> bool {
 }
 
 pub(super) fn poll_period(at: u64, normal: Duration, least: Duration) -> u64 {
-    if high_rate(at, FAST_UNTIL.load(Ordering::Relaxed), || {
+    let until = FAST_UNTIL.load(Ordering::Relaxed).max(PAD_READ_UNTIL.load(Ordering::Relaxed));
+    if high_rate(at, until, || {
         super::f10_open() || crate::mouselook::menu_or_paused().is_some()
     }) {
         inputtrace::fast_poll();
