@@ -810,6 +810,7 @@ impl Scheduler {
 /// cache) across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
+    larp_gpu::on_every_report(predict::report);
 }
 
 /// Requests waiting for a worker and running, over every queue.

@@ -1976,6 +1976,7 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("waitable_presents", WAITABLE_PRESENTS.load(Ordering::Relaxed)),
         ("waitable_timeouts", WAITABLE_TIMEOUTS.load(Ordering::Relaxed)),
         ("ui_paced", UI_PACED.load(Ordering::Relaxed)),
+        ("early_title_signals", EARLY_RELAY_SIGNALS.load(Ordering::Relaxed)),
         ("heap_mapped", crate::heapfeed::direct_totals()[0]),
         ("heap_direct_ranges", crate::heapfeed::direct_totals()[1]),
         ("heap_direct_bytes", crate::heapfeed::direct_totals()[2]),
@@ -5107,6 +5108,39 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
+static EARLY_RELAY_SIGNALS: AtomicU64 = AtomicU64::new(0);
+
+fn early_title_signals() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::enabled_by_default("DAIRI_EARLY_TITLE_SIGNALS"))
+}
+
+// Land through the first ready signal before merging any unrelated later
+// copybacks. A run and all of its preceding writes still retire in order.
+fn through_first_signal(ready: impl Iterator<Item = bool>) -> usize {
+    let mut count = 0;
+    let mut signalled = false;
+    for signal in ready {
+        if signalled && !signal {
+            break;
+        }
+        signalled |= signal;
+        count += 1;
+    }
+    count
+}
+
+#[test]
+fn a_ready_signal_does_not_wait_for_later_copybacks() {
+    let fences = [Some((0, 2)), None, None, Some((1, 3)), None];
+    let signals = [false, false, true, false, true];
+    for (completed, expected) in [([1, 3], 0), ([2, 0], 3), ([2, 3], 3)] {
+        let ready = landable(&fences, completed);
+        assert_eq!(through_first_signal(signals[..ready].iter().copied()), expected);
+    }
+    assert_eq!(through_first_signal([false, true, true, false].into_iter()), 3);
+}
+
 fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
     line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
 }
@@ -7094,7 +7128,14 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let mut n = landable(&fences, completed);
+                if early_title_signals() {
+                    let smaller = through_first_signal(line.line[..n].iter().map(|item| matches!(item, Late::Signal(..))));
+                    if smaller < n {
+                        EARLY_RELAY_SIGNALS.fetch_add(1, Ordering::Relaxed);
+                        n = smaller;
+                    }
+                }
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
@@ -19032,6 +19073,7 @@ mod mips_retire_batch_tests {
                 "waitable_presents",
                 "waitable_timeouts",
                 "ui_paced",
+                "early_title_signals",
                 "heap_mapped",
                 "heap_direct_ranges",
                 "heap_direct_bytes",
