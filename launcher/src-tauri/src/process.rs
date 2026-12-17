@@ -2224,7 +2224,9 @@ mod tests {
         fs::write(&mfg, b"dll").unwrap();
 
         let mut launch = config::LaunchOptions::default();
-        assert!(launch.use_mfg_unlocker);
+        assert!(!launch.use_mfg_unlocker);
+        assert_eq!(resolve_mfg_unlocker(&root, &game, &launch, true, false).unwrap(), None);
+        launch.use_mfg_unlocker = true;
         assert_eq!(
             resolve_mfg_unlocker(&root, &game, &launch, false, false).unwrap(),
             None

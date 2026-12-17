@@ -1355,10 +1355,11 @@ mod tests {
 #[cfg(test)]
 mod output_tests {
     #[test]
-    fn output_dump() {
+    fn output_encodes_both_requested_dimensions() {
         let (at, old, new) = super::output(7680, 4320);
         assert_eq!((at, old.len(), new.len()), (0x224352b, 61, 61));
-        std::fs::write("/tmp/out_patch.bin", &new).unwrap();
+        assert_eq!(&new[1..5], &7680u32.to_le_bytes());
+        assert_eq!(&new[12..16], &4320u32.to_le_bytes());
     }
 
     #[test]
