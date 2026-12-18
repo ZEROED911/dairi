@@ -11,6 +11,10 @@
 use std::sync::Mutex;
 
 mod publication;
+
+pub(crate) fn publication_counts() -> [u64; 4] {
+    publication::counts()
+}
 #[cfg(test)]
 pub(crate) use publication::prove_publication;
 
