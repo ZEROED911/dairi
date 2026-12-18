@@ -247,10 +247,7 @@ impl Bindings {
         for (kind, heap) in self.heaps.iter().enumerate() {
             let Some(heap) = heap else { continue };
             list.keep(&heap.heap);
-            list.hold(Box::new(heap.clone()));
-            if pipeline.stages.iter().any(|stage| stage.reads_title_heap(kind)) {
-                list.hold_title_heap(heap.clone());
-            }
+            list.hold_title_heap(heap.clone(), pipeline.stages.iter().any(|stage| stage.reads_title_heap(kind)));
         }
         #[cfg(not(feature = "diagnostics"))]
         if let Some(heap) = &self.heaps[1] {

@@ -2150,9 +2150,9 @@ impl HostHeap {
         }
     }
 
-    pub(crate) fn prepare_publication(self: &std::sync::Arc<Self>, device: &ID3D12Device, queues: &[ID3D12CommandQueue; 2], fences: &[ID3D12Fence; 2], queue: usize) {
+    pub(crate) fn prepare_publication(self: &std::sync::Arc<Self>, device: &ID3D12Device, queues: &[ID3D12CommandQueue; 2], fences: &[ID3D12Fence; 2], queue: usize, reads: bool) {
         if let Some(publication) = &self.publication {
-            publication.prepare(self, device, &queues[queue], fences, queue);
+            publication.prepare(self, device, &queues[queue], fences, queue, reads);
         }
     }
 

@@ -182,7 +182,11 @@ impl Publication {
         consumer: &ID3D12CommandQueue,
         fences: &[ID3D12Fence; 2],
         queue: usize,
+        reads: bool,
     ) {
+        if crate::pressure::pressed() {
+            self.spare.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
         let mut dirty = self.dirty.take_all();
         dirty.sort_unstable();
@@ -235,7 +239,7 @@ impl Publication {
                 .send(page)
                 .unwrap_or_else(|_| fail(format_args!("descriptor publisher stopped")));
         }
-        if order.waited[queue] < order.version {
+        if reads && order.waited[queue] < order.version {
             // A previously queued wait also protects all later work on that queue.
             unsafe { consumer.Wait(&self.fence, order.version) }.unwrap_or_else(|e| {
                 fail(format_args!(
@@ -325,7 +329,7 @@ impl Page {
         drop(visible);
         {
             let mut spare = publication.spare.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < PENDING_PAGES {
+            if !crate::pressure::pressed() && spare.len() < PENDING_PAGES {
                 spare.push(self.descriptors);
             }
         }
@@ -511,7 +515,7 @@ pub(crate) fn prove_publication(device: &ID3D12Device) {
         device.CopyDescriptorsSimple(1, publication.cpu(0, step), at(&handles, 1, step), kind);
         *heap.kept[0].lock().unwrap() = Some(resources[1].clone());
         publication.mark(0);
-        publication.prepare(&heap, device, &queues[0], &fences, 0);
+        publication.prepare(&heap, device, &queues[0], &fences, 0, true);
         queues[0].Signal(&fences[0], 2).unwrap();
         assert_eq!(publication.fence.GetCompletedValue(), 0);
         gates[0].Signal(1).unwrap();

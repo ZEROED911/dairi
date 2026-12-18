@@ -4199,7 +4199,7 @@ impl State {
                 // Directly indexed slots and their resource holds belong to
                 // the host heap wrapper, not only to the D3D12 heap object.
                 if list.first_use(std::sync::Arc::as_ptr(heap) as usize) {
-                    list.hold(Box::new(heap.clone()));
+                    list.hold_title_heap(heap.clone(), false);
                 }
                 heaps[count] = Some(heap.heap.clone());
                 count += 1;
@@ -4215,7 +4215,7 @@ impl State {
                 && p.stages.iter().any(|stage| stage.reads_title_heap(kind))
                 && let Some(heap) = crate::descriptor::heap(title as This).host_shared()
             {
-                list.hold_title_heap(heap.clone());
+                list.hold_title_heap(heap.clone(), true);
                 self.publication_reads[kind] = true;
             }
         }

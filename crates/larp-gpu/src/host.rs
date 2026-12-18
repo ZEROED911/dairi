@@ -4808,7 +4808,7 @@ struct Deferred {
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
-    title_heaps: Vec<std::sync::Arc<crate::descriptor::host::HostHeap>>,
+    title_heaps: Vec<(std::sync::Arc<crate::descriptor::host::HostHeap>, bool)>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
@@ -12115,17 +12115,27 @@ impl Host {
         };
         // Seal descriptors after all submission-time texture drains, before any consumer runs.
         // The submission lock orders both the publication cut and the reader signals.
-        let mut title_heaps = Vec::new();
-        let mut seen_heaps = FastSet::default();
+        let mut title_heaps = Vec::<(std::sync::Arc<crate::descriptor::host::HostHeap>, bool)>::new();
         for run in runs {
-            for heap in &run.deferred().title_heaps {
-                if seen_heaps.insert(std::sync::Arc::as_ptr(heap) as usize) {
-                    title_heaps.push(heap.clone());
+            for (heap, reads) in &run.deferred().title_heaps {
+                if let Some((_, known)) = title_heaps.iter_mut().find(|(other, _)| std::sync::Arc::ptr_eq(other, heap)) {
+                    *known |= *reads;
+                } else {
+                    title_heaps.push((heap.clone(), *reads));
                 }
             }
         }
-        for heap in &title_heaps {
-            heap.prepare_publication(&self.device, &self.queues, &self.fences, queue);
+        if crate::pressure::pressed() {
+            // Idle title heaps can still hold an old visible incarnation.
+            // Snapshot registry ownership before taking any publication locks.
+            for heap in crate::descriptor::publication_heaps() {
+                if !title_heaps.iter().any(|(other, _)| std::sync::Arc::ptr_eq(other, &heap)) {
+                    title_heaps.push((heap, false));
+                }
+            }
+        }
+        for (heap, reads) in &title_heaps {
+            heap.prepare_publication(&self.device, &self.queues, &self.fences, queue, *reads);
         }
         let residency_value = Self::closed_residency(runs, &lists).map(|value| {
             value.max(prelude_sends.as_ref().map_or(0, |prelude| prelude.residency_value))
@@ -12172,8 +12182,10 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
-            for heap in &title_heaps {
-                heap.publication_read(queue, fence);
+            for (heap, reads) in &title_heaps {
+                if *reads {
+                    heap.publication_read(queue, fence);
+                }
             }
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(self);
@@ -14328,10 +14340,12 @@ impl HostList {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
     }
 
-    pub(crate) fn hold_title_heap(&self, heap: std::sync::Arc<crate::descriptor::host::HostHeap>) {
+    pub(crate) fn hold_title_heap(&self, heap: std::sync::Arc<crate::descriptor::host::HostHeap>, reads: bool) {
         let mut deferred = self.deferred();
-        if !deferred.title_heaps.iter().any(|other| std::sync::Arc::ptr_eq(other, &heap)) {
-            deferred.title_heaps.push(heap);
+        if let Some((_, known)) = deferred.title_heaps.iter_mut().find(|(other, _)| std::sync::Arc::ptr_eq(other, &heap)) {
+            *known |= reads;
+        } else {
+            deferred.title_heaps.push((heap, reads));
         }
     }
 
