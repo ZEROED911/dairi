@@ -339,9 +339,8 @@ struct State {
     initialised: Option<u32>,
     velocity_scale: [f32; 2],
     exposure_multiplier: f32,
-    /// A dispatch since the context was initialised: the first resets the
-    /// history.
-    evaluated: bool,
+    /// Last successful dispatch of the context; gaps reset temporal history.
+    last_evaluated: u64,
 }
 
 // SAFETY: the runtime's context is used under `state`'s lock alone.
@@ -494,7 +493,8 @@ pub(crate) fn dispatch(
     list: &crate::host::HostList,
     state: &mut crate::draw::State,
     d: &Dispatch,
-) -> Result<(), ()> {
+    dispatch: u64,
+) -> Result<bool, ()> {
     let _zone = larp_tracy::zone!("upscaler: XeSS execute");
     let (Some(api), Some(runtime)) = (API.get(), ctx.runtime.as_ref()) else {
         SKIPPED.fetch_add(1, Relaxed);
@@ -579,6 +579,7 @@ pub(crate) fn dispatch(
                 "XeSS: context initialised"
             );
             s.initialised = Some(flags);
+            s.last_evaluated = 0;
             flags
         }
     };
@@ -637,7 +638,7 @@ pub(crate) fn dispatch(
         output: output.as_raw(),
         jitter,
         exposure: 1.0,
-        reset_history: u32::from(d.reset || !s.evaluated),
+        reset_history: u32::from(crate::dlss::temporal_reset(s.last_evaluated, dispatch, d.reset)),
         input: d.render,
         color_base: [0, 0],
         velocity_base: [0, 0],
@@ -652,6 +653,7 @@ pub(crate) fn dispatch(
     // SAFETY: an initialised context, an open host list and live host
     // resources in the states the runtime asks.
     let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
+    s.last_evaluated = if result >= SUCCESS { dispatch } else { 0 };
     drop(s);
     // The runtime set its own heaps, root signature and pipeline.
     state.after_foreign(list);
@@ -661,9 +663,8 @@ pub(crate) fn dispatch(
         once_failed("executing", result);
         return Err(());
     }
-    runtime.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = true;
     EVALUATED.fetch_add(1, Relaxed);
-    Ok(())
+    Ok(params.reset_history != 0)
 }
 
 /// The XeSS part of the upscaler's report line (diagnostics builds).

@@ -1651,9 +1651,13 @@ fn prewarm_sr() -> bool {
         && crate::cardmem::figures().is_some_and(|m| prewarm_room(m.budget, m.used))
 }
 
+pub(crate) fn temporal_reset(last: u64, dispatch: u64, reset: bool) -> bool {
+    reset || last == 0 || last.checked_add(1) != Some(dispatch)
+}
+
 impl Feature {
     fn needs_reset(&self, dispatch: u64, reset: bool) -> bool {
-        reset || self.last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch)
+        temporal_reset(self.last_evaluated.load(Relaxed), dispatch, reset)
     }
 
     fn evaluated(&self, dispatch: u64, result: u32) {
@@ -2324,6 +2328,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
+    let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, `format` at +0x0C, `state` at +0x28 (0x30 bytes each).
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
@@ -2423,7 +2428,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, frame_ms);
+        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, frame_ms, dispatch);
     }
     if let Some(xess) = &ctx.xess {
         let mut code = FFX_ERROR;
@@ -2445,9 +2450,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
             };
-            if crate::xess::dispatch(xess, list, state, &asked).is_err() {
-                return;
-            }
+            let Ok(effective_reset) = crate::xess::dispatch(xess, list, state, &asked, dispatch) else { return };
             code = FFX_OK;
             crate::dlssfg::dispatched(
                 list,
@@ -2459,7 +2462,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     upscale,
                     vectors_scale: scale,
                     jitter,
-                    reset,
+                    reset: effective_reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -2486,7 +2489,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
-    let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
+    let mut frame_reset = reset;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
@@ -2633,6 +2636,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::rr::eval_succeeded();
                     EVALUATED.fetch_add(1, Relaxed);
                     RESETS.fetch_add(u64::from(rr_reset), Relaxed);
+                    frame_reset = rr_reset;
                     code = FFX_OK;
                 } else {
                     crate::rr::eval_failed(result);
@@ -2715,6 +2719,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::rr::took(false);
                     EVALUATED.fetch_add(1, Relaxed);
                     RESETS.fetch_add(u64::from(sr_reset), Relaxed);
+                    frame_reset = sr_reset;
                     code = FFX_OK;
                 } else {
                     once_failed("evaluating", result);
@@ -2752,7 +2757,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     upscale,
                     vectors_scale: scale,
                     jitter,
-                    reset,
+                    reset: frame_reset,
                     planes,
                     fov,
                     depth_inverted,
@@ -2822,6 +2827,15 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn temporal_history_resets_first_failed_and_skipped_dispatches() {
+        assert!(super::temporal_reset(0, 1, false));
+        assert!(!super::temporal_reset(1, 2, false));
+        assert!(super::temporal_reset(1, 3, false));
+        assert!(super::temporal_reset(0, 3, false));
+        assert!(super::temporal_reset(2, 3, true));
+    }
+
     #[test]
     fn requested_modes_survive_frame_resets_at_1440p() {
         for scale in [0.5, 0.58, super::QUALITY, 0.77, 1.0] {
