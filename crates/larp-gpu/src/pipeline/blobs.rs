@@ -655,6 +655,15 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    pipeline_with_bake(name, kind, create, || None)
+}
+
+pub(super) fn pipeline_with_bake(
+    name: &str,
+    kind: &str,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+    bake: impl FnOnce() -> Option<Vec<u8>>,
+) -> windows::core::Result<ID3D12PipelineState> {
     if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
@@ -719,7 +728,12 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        // The driver must accept the helper blob on the live device. If it
+        // refuses the blob or the helper dies, compile through the normal path.
+        match bake().and_then(|blob| create(Some(&blob)).ok()) {
+            Some(pso) => { super::driver::accepted(); pso },
+            None => create(None)?,
+        }
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);

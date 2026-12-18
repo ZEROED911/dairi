@@ -1097,6 +1097,7 @@ impl HostPipeline {
                 return None;
             }
         };
+        let serialized_root = root_blob.clone();
         // Only names the cached blobs from here on.
         let root_blob: Cow<'_, [u8]> = if places.is_empty() {
             Cow::Borrowed(&root_blob)
@@ -1126,7 +1127,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
+            let made = super::blobs::pipeline_with_bake(
                 &name,
                 "compute",
                 // SAFETY: the description points at live data; the cached
@@ -1134,6 +1135,7 @@ impl HostPipeline {
                 |cached| unsafe {
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
+                || super::driver::bake(&host.device, &serialized_root, code_bytes(&code(0))),
             );
             let pso = match made {
                 Ok(pso) => pso,
@@ -1344,7 +1346,7 @@ impl HostPipeline {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
-            super::blobs::pipeline(
+            super::blobs::pipeline_with_bake(
                 name,
                 "graphics",
                 // SAFETY: the description points at live data; the cached
@@ -1352,6 +1354,8 @@ impl HostPipeline {
                 |cached| unsafe {
                     host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
                 },
+                // SAFETY: the same live descriptor and backing data supply the native creation call.
+                || unsafe { super::driver::bake_graphics(&host.device, &serialized_root, desc) },
             )
         };
         // Before the host compiles it: a crash in the driver's compiler

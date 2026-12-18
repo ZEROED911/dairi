@@ -247,6 +247,9 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--driver-cache-worker") {
+        return larp_gpu::pipeline::driver_cache_worker().map_err(Into::into);
+    }
     larp_gpu::framehistory::launch();
     #[cfg(windows)]
     tune_allocator();

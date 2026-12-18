@@ -1231,6 +1231,8 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+mod driver;
+pub use driver::worker_main as driver_cache_worker;
 mod created;
 mod hot_capture;
 

@@ -1873,8 +1873,10 @@ fn progress() {
                     HOLD.store(false, Ordering::Release);
                     wake_all();
                     sync_driver_compiler_priority(false);
+                    let (isolated_attempts, isolated_accepted, isolated_worker_us) = super::driver::totals();
                     tracing::info!(
                         made,
+                        isolated_attempts, isolated_accepted, isolated_worker_ms = isolated_worker_us / 1000,
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
                         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
@@ -2137,6 +2139,14 @@ impl Queue {
     /// Ready PSOs remain eligible in the same worker pool.
     fn pop_cold(&mut self, worker: usize) -> Option<Work> {
         if let Some(pending) = self.pop_requested(worker) { return Some(Work::Pipeline(pending)); }
+        self.pop_cold_range(worker, 0, GRAPHICS_SCAN)
+            .or_else(|| self.pop_cold_range(worker, GRAPHICS_SCAN, usize::MAX))
+    }
+
+    /// Only look beyond the normal window when no worker can claim useful
+    /// work there. A block of permutations sharing a shader still in flight
+    /// must not leave every other cold-build worker idle.
+    fn pop_cold_range(&mut self, worker: usize, start: usize, limit: usize) -> Option<Work> {
         for lane in [&mut self.compute_queued, &mut self.preload_drawn, &mut self.preload_shadows,
             &mut self.preload_other, &mut self.queued]
         {
@@ -2145,7 +2155,7 @@ impl Queue {
             }
             let mut prepare = None;
             let mut ready = None;
-            for (at, pending) in lane.iter().take(GRAPHICS_SCAN).enumerate() {
+            for (at, pending) in lane.iter().enumerate().skip(start).take(limit) {
                 if pending.queue_state.load(Ordering::Relaxed) != QUEUED { continue; }
                 let mut missing = false;
                 for (shader, key) in pending.shaders.iter().zip(pending.stage_keys()) {
@@ -2158,6 +2168,7 @@ impl Queue {
                         prepare = Some((shader.clone(), key, quad));
                     }
                 }
+                if start != 0 && prepare.is_some() { break; }
                 if !missing {
                     ready.get_or_insert(at);
                     if !pending.stage_keys().any(|key| self.compiling.iter().any(|&(_, compiling)| compiling == key)) {
@@ -3036,6 +3047,27 @@ mod tests {
         assert!(b.translated.set(None).is_ok()); queue.preparing.remove(&b_key);
         let Some(Work::Pipeline(p)) = queue.pop_cold(1) else { panic!() };
         assert!(Arc::ptr_eq(&p, &independent));
+    }
+
+    #[test]
+    fn cold_queue_does_not_idle_behind_many_shared_shader_permutations() {
+        let shader = |hash: &str| Arc::new(Shader { stage: "compute", hash: hash.into(), cull: false,
+            container: Vec::new(), builder_spilled: OnceLock::new(), translated: OnceLock::new(),
+            unreplaced: OnceLock::new(), quad: OnceLock::new() });
+        let common = shader("shared");
+        let independent = shader("independent");
+        let mut queue = Queue::new();
+        for _ in 0..GRAPHICS_SCAN + 4 {
+            let pending = Arc::new(Pending::new(vec![common.clone()], None));
+            assert_eq!(queue.push(&pending, QUEUED), Some(true));
+        }
+        let pending = Arc::new(Pending::new(vec![independent.clone()], None));
+        assert_eq!(queue.push(&pending, QUEUED), Some(true));
+        let Some(Work::Shader { shader, .. }) = queue.pop_cold(0) else { panic!() };
+        assert!(Arc::ptr_eq(&shader, &common));
+        let Some(Work::Shader { shader, .. }) = queue.pop_cold(1) else { panic!() };
+        assert!(Arc::ptr_eq(&shader, &independent));
+        assert!(queue.pop_cold(2).is_none());
     }
 
     #[test]
