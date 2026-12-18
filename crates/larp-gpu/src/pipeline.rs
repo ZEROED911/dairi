@@ -18,7 +18,6 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -1282,49 +1281,26 @@ pub fn feed_watchdog_at(at: usize) {
 
 // Set once, before title code starts, only for builds with a verified loading
 // barrier. An unknown build or a failed hook retains the original menu hold.
-static PHASE_WAIT_INSTALLED: AtomicBool = AtomicBool::new(false);
-
-pub fn render_phase_wait_installed() {
-    PHASE_WAIT_INSTALLED.store(true, Ordering::Release);
-}
-
-fn startup_menu_hold_forced() -> bool {
-    static FORCED: OnceLock<bool> = OnceLock::new();
-    *FORCED.get_or_init(|| {
-        crate::env_var("STARTUP_MENU_HOLD").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-        })
-    })
-}
-
-fn gate_menu_input(startup: bool, phase_wait_installed: bool, force_hold: bool) -> bool {
-    startup && (force_hold || !phase_wait_installed)
-}
-
-/// All keyboard, controller and mouse paths consult the same gate. Background
-/// compilation still uses its full startup worker pool until the queue drains.
+/// Hold menu and gameplay controls while a startup build is active.
 pub fn holding_input() -> bool {
-    gate_menu_input(
-        make::startup_active(),
-        PHASE_WAIT_INSTALLED.load(Ordering::Acquire),
-        startup_menu_hold_forced(),
-    )
+    make::bulk_building()
 }
 
 pub(crate) fn startup_active() -> bool {
     make::startup_active()
 }
 
-#[test]
-fn only_a_working_render_phase_barrier_allows_input_during_startup() {
-    assert!(gate_menu_input(true, false, false));
-    assert!(!gate_menu_input(true, true, false));
-    assert!(gate_menu_input(true, true, true));
-    for installed in [false, true] {
-        for forced in [false, true] {
-            assert!(!gate_menu_input(false, installed, forced));
-        }
-    }
+/// The render-phase hook starts bulk preparation before the title creates
+/// its second batch of pipelines, then waits for the completed batch.
+pub fn begin_render_phases() {
+    make::begin_render_phases();
+}
+
+/// The first gameplay tick is an independent gate even if phase creation
+/// was finished earlier or another startup batch arrived in between.
+pub fn await_first_gameplay() {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(make::wait_until_all_made);
 }
 
 /// Holds the calling title thread until every queued pipeline is made

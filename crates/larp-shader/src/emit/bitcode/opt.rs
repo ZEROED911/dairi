@@ -777,38 +777,47 @@ impl Module {
     /// block and inside a short run of scalar arithmetic. The division and
     /// every consuming instruction keep their arithmetic and operands.
     fn schedule_reciprocals(&mut self) {
+        use std::collections::VecDeque;
         let mut moved = 0;
+        let mut trailing = VecDeque::with_capacity(16);
+        let mut ordered = Vec::new();
         for b in 0..self.blocks.len() {
-            for n in 0..self.blocks[b].body.len() {
-                let id = self.blocks[b].body[n];
-                let Op::Bin(Bin::UDiv | Bin::SDiv, numerator, denominator) = self.insts[id as usize].op else {
-                    continue;
-                };
-                if self.float_k(numerator) != Some(1.0) {
-                    continue;
-                }
-                let mut at = n;
-                while at > n.saturating_sub(16) {
-                    let prior = self.blocks[b].body[at - 1];
-                    if denominator == V::Inst(prior) {
-                        break;
+            let body = std::mem::take(&mut self.blocks[b].body);
+            ordered.reserve(body.len());
+            // Only scalar arithmetic behind the last ordering boundary can
+            // move past a reciprocal. Keep at most the same 16 instructions
+            // as the previous scheduler, emitting the rest in one walk.
+            for &id in &body {
+                match &self.insts[id as usize].op {
+                    Op::Bin(Bin::UDiv | Bin::SDiv, numerator, denominator) if self.float_k(*numerator) == Some(1.0) => {
+                        if let Some(at) = trailing.iter().position(|&prior| *denominator == V::Inst(prior)) {
+                            ordered.extend(trailing.drain(..=at));
+                        }
+                        moved += u64::from(!trailing.is_empty());
+                        ordered.push(id);
                     }
-                    let arithmetic = match &self.insts[prior as usize].op {
-                        Op::Bin(Bin::UDiv | Bin::SDiv, _, _) => false,
-                        Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Select(..) => true,
-                        Op::Call(f, _) => self.funcs[*f as usize].name == "dx.op.tertiary.f32",
-                        _ => false,
-                    };
-                    if !arithmetic {
-                        break;
+                    Op::Bin(Bin::UDiv | Bin::SDiv, ..) => {
+                        ordered.extend(trailing.drain(..));
+                        ordered.push(id);
                     }
-                    at -= 1;
-                }
-                if at < n {
-                    self.blocks[b].body[at..=n].rotate_right(1);
-                    moved += 1;
+                    Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Select(..) => {
+                        if trailing.len() == 16 { ordered.push(trailing.pop_front().unwrap()); }
+                        trailing.push_back(id);
+                    }
+                    Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.tertiary.f32" => {
+                        if trailing.len() == 16 { ordered.push(trailing.pop_front().unwrap()); }
+                        trailing.push_back(id);
+                    }
+                    _ => {
+                        ordered.extend(trailing.drain(..));
+                        ordered.push(id);
+                    }
                 }
             }
+            ordered.extend(trailing.drain(..));
+            self.blocks[b].body = std::mem::take(&mut ordered);
+            ordered = body;
+            ordered.clear();
         }
         if moved != 0 {
             RECIPROCALS_MOVED.fetch_add(moved, std::sync::atomic::Ordering::Relaxed);

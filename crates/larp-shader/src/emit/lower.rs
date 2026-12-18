@@ -136,6 +136,11 @@ fn potential_uav_access(i: &Inst) -> bool {
 /// that remains in the host program drains the incoming work, even when
 /// reached from a loop back edge. Treat loads as possible UAV reads.
 fn analyze_uav_fences(p: &Program, omitted: &HashSet<usize>) -> Option<HashSet<Site>> {
+    // The conservative lowering keeps all UAV fences. A pathological
+    // program can take that route without monopolizing a startup worker.
+    if p.blocks.len() > 65536 || p.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > 1_048_576 {
+        return None;
+    }
     let mut starts_dirty = vec![false; p.blocks.len()];
     let mut has_barrier = vec![false; p.blocks.len()];
     let mut dirty_exits = Vec::new();
@@ -156,6 +161,9 @@ fn analyze_uav_fences(p: &Program, omitted: &HashSet<usize>) -> Option<HashSet<S
         if dirty {
             dirty_exits.push(b);
         }
+    }
+    if !has_barrier.iter().any(|&barrier| barrier) {
+        return Some(HashSet::new());
     }
     while let Some(b) = dirty_exits.pop() {
         for next in p.blocks[b].exit.successors() {
@@ -1526,6 +1534,96 @@ pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     branch_regions(st, false)
 }
 
+/// The incoming edges of the compact lane CFG. A branch has at most two
+/// outgoing edges, but its join may have many incoming edges.
+fn lane_predecessors(succ: &[([usize; 2], u8)]) -> Vec<Vec<usize>> {
+    let mut predecessors = vec![Vec::new(); succ.len()];
+    for (from, (targets, count)) in succ.iter().enumerate() {
+        for &to in &targets[..usize::from(*count)] { predecessors[to].push(from); }
+    }
+    predecessors
+}
+
+/// Exact postdominators of the native lane CFG, allowing multiple exits.
+/// A changed row only makes its immediate predecessors dirty.
+fn lane_postdominators(succ: &[([usize; 2], u8)], predecessors: &[Vec<usize>]) -> Vec<u64> {
+    use std::collections::VecDeque;
+    let n = succ.len();
+    let words = n.div_ceil(64);
+    let mut pdom = vec![u64::MAX; n * words];
+    let mut queue = VecDeque::with_capacity(n);
+    let mut queued = vec![false; n];
+    for b in (0..n).rev() {
+        if succ[b].1 == 0 {
+            let row = &mut pdom[b * words..(b + 1) * words];
+            row.fill(0);
+            row[b / 64] = 1u64 << (b % 64);
+        } else {
+            queued[b] = true;
+            queue.push_back(b);
+        }
+    }
+    let mut scratch = vec![0; words];
+    while let Some(b) = queue.pop_front() {
+        queued[b] = false;
+        let (targets, count) = succ[b];
+        let first = targets[0] * words;
+        scratch.copy_from_slice(&pdom[first..first + words]);
+        if count == 2 {
+            let second = targets[1] * words;
+            for (left, right) in scratch.iter_mut().zip(&pdom[second..second + words]) {
+                *left &= right;
+            }
+        }
+        scratch[b / 64] |= 1u64 << (b % 64);
+        let row = &mut pdom[b * words..(b + 1) * words];
+        if row != scratch.as_slice() {
+            row.copy_from_slice(&scratch);
+            for &parent in &predecessors[b] {
+                if !std::mem::replace(&mut queued[parent], true) { queue.push_back(parent); }
+            }
+        }
+    }
+    pdom
+}
+
+#[test]
+#[ignore = "short cold CFG analysis benchmark"]
+fn bench_lane_postdominators() {
+    // An adversarial loop-heavy ordering of blocks makes full-range sweeps
+    // visit many unchanged rows. Compare against the previous exact solver.
+    let n: usize = 768;
+    let words = n.div_ceil(64);
+    let mut succ = vec![([0, 0], 0); n];
+    for (b, targets) in succ.iter_mut().enumerate().skip(1) {
+        *targets = if b % 7 == 0 && b + 1 < n { ([b - 1, b + 1], 2) } else { ([b - 1, 0], 1) };
+    }
+    let started = std::time::Instant::now();
+    let mut previous = vec![u64::MAX; n * words];
+    previous[..words].fill(0); previous[0] = 1;
+    let mut changed = true;
+    let mut scratch = vec![0; words];
+    while changed {
+        changed = false;
+        for b in (1..n).rev() {
+            let (targets, count) = succ[b];
+            scratch.copy_from_slice(&previous[targets[0] * words..(targets[0] + 1) * words]);
+            if count == 2 {
+                for (x, y) in scratch.iter_mut().zip(&previous[targets[1] * words..(targets[1] + 1) * words]) { *x &= y; }
+            }
+            scratch[b / 64] |= 1 << (b % 64);
+            let row = &mut previous[b * words..(b + 1) * words];
+            if row != scratch.as_slice() { row.copy_from_slice(&scratch); changed = true; }
+        }
+    }
+    let old = started.elapsed();
+    let started = std::time::Instant::now();
+    let new = lane_postdominators(&succ, &lane_predecessors(&succ));
+    let elapsed = started.elapsed();
+    assert_eq!(new, previous);
+    println!("cold postdominators blocks={n} old_ms={:.3} new_ms={:.3}", old.as_secs_f64() * 1000., elapsed.as_secs_f64() * 1000.);
+}
+
 /// [`lane_regions`]; with `every`, of every branch (a wave-wide or uniform one too).
 pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
@@ -1550,41 +1648,9 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
     if branches.is_empty() {
         return Some(Vec::new());
     }
-    // post-dominators (flat bitset: n * words u64s, zero allocations inside fixed-point loop)
     let words = n.div_ceil(64);
-    let mut pdom = vec![u64::MAX; n * words];
-    for b in 0..n {
-        if succ[b].1 == 0 {
-            let row = &mut pdom[b * words..(b + 1) * words];
-            row.fill(0);
-            row[b / 64] = 1u64 << (b % 64);
-        }
-    }
-    let mut scratch = vec![0u64; words];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            let (ts, cnt) = succ[b];
-            if cnt == 0 {
-                continue;
-            }
-            let t0 = ts[0] * words;
-            scratch.copy_from_slice(&pdom[t0..t0 + words]);
-            if cnt == 2 {
-                let t1 = ts[1] * words;
-                for w in 0..words {
-                    scratch[w] &= pdom[t1 + w];
-                }
-            }
-            scratch[b / 64] |= 1u64 << (b % 64);
-            let row = &mut pdom[b * words..(b + 1) * words];
-            if row != scratch.as_slice() {
-                row.copy_from_slice(&scratch);
-                changed = true;
-            }
-        }
-    }
+    let predecessors = lane_predecessors(&succ);
+    let pdom = lane_postdominators(&succ, &predecessors);
     let own = CONSOLE_BRANCHES.get();
     let mut regions = Vec::with_capacity(branches.len());
     let mut stack: Vec<usize> = Vec::new();
@@ -1625,10 +1691,7 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
                         continue;
                     }
                     if back {
-                        stack.extend((0..n).filter(|&q| {
-                            let (qs, qcnt) = succ[q];
-                            qs[..qcnt as usize].contains(&b)
-                        }));
+                        stack.extend_from_slice(&predecessors[b]);
                     } else {
                         let (bs, bcnt) = succ[b];
                         stack.extend_from_slice(&bs[..bcnt as usize]);
@@ -1699,51 +1762,26 @@ pub(super) fn quad_blocks(st: &Structured) -> Option<Vec<bool>> {
             || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_) | Atom::Quad(_) | Atom::QuadLive(_)))
     };
     let kill = |when: Bool| st.bools.support(when).iter().any(|a| matches!(a, Atom::QuadLive(_)));
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut succ = vec![([0usize; 2], 0u8); n];
     for (b, e) in st.exits.iter().enumerate() {
         match *e {
-            LaneExit::Jump(t) => succ[b].push(t),
+            LaneExit::Jump(t) => succ[b] = ([t, 0], 1),
             // (the way out of a kill: the side the lanes of a quad without a live lane take)
             LaneExit::Branch { when, taken, not_taken } if by_quad(b, when) && kill(when) => {
                 let leaves = |t: usize| matches!(st.exits[t], LaneExit::End);
                 match (leaves(taken), leaves(not_taken)) {
-                    (true, false) => succ[b].push(not_taken),
-                    (false, true) => succ[b].push(taken),
-                    _ => succ[b].extend([taken, not_taken]),
+                    (true, false) => succ[b] = ([not_taken, 0], 1),
+                    (false, true) => succ[b] = ([taken, 0], 1),
+                    _ => succ[b] = ([taken, not_taken], 2),
                 }
             }
-            LaneExit::Branch { taken, not_taken, .. } => succ[b].extend([taken, not_taken]),
+            LaneExit::Branch { taken, not_taken, .. } => succ[b] = ([taken, not_taken], 2),
             LaneExit::End => {}
             LaneExit::Indirect => return None,
         }
     }
-    // post-dominators (bitsets; a virtual exit after every End)
     let words = n.div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n)
-        .map(|b| {
-            let mut v = if succ[b].is_empty() { vec![0; words] } else { full.clone() };
-            v[b / 64] |= 1 << (b % 64);
-            v
-        })
-        .collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev().filter(|&b| !succ[b].is_empty()) {
-            let mut v = full.clone();
-            for &t in &succ[b] {
-                for w in 0..words {
-                    v[w] &= pdom[t][w];
-                }
-            }
-            v[b / 64] |= 1 << (b % 64);
-            if v != pdom[b] {
-                pdom[b] = v;
-                changed = true;
-            }
-        }
-    }
+    let pdom = lane_postdominators(&succ, &lane_predecessors(&succ));
     let mut whole = vec![true; n];
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
@@ -1752,13 +1790,15 @@ pub(super) fn quad_blocks(st: &Structured) -> Option<Vec<bool>> {
         }
         // the blocks reachable from the branch that do not post-dominate it
         let mut seen = vec![false; n];
-        let mut stack = succ[d].clone();
+        let (targets, count) = succ[d];
+        let mut stack = targets[..usize::from(count)].to_vec();
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+            if seen[b] || pdom[d * words + b / 64] >> (b % 64) & 1 == 1 {
                 continue;
             }
             seen[b] = true;
-            stack.extend(succ[b].iter().copied());
+            let (targets, count) = succ[b];
+            stack.extend_from_slice(&targets[..usize::from(count)]);
         }
         for b in (0..n).filter(|&b| seen[b]) {
             whole[b] = false;

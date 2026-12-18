@@ -1220,6 +1220,7 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
+    larp_gpu::pipeline::begin_render_phases();
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
     result
@@ -1239,9 +1240,7 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
         Ok(()) => {
-            // Only a successfully installed loading barrier can replace the menu input hold.
-            larp_gpu::pipeline::render_phase_wait_installed();
-            tracing::info!("pipelines: menu input enabled during startup, waiting at render phases");
+            tracing::info!("pipelines: startup and render phase barriers installed");
         }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
@@ -1256,6 +1255,7 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    larp_gpu::pipeline::await_first_gameplay();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();

@@ -220,6 +220,7 @@ type Entries = HashMap<[u8; 16], [u8; 16]>;
 
 struct Loaded {
     mode: Mode,
+    initially_empty: bool,
     path: PathBuf,
     identity: [u8; IDENTITY],
     state: Mutex<State>,
@@ -270,7 +271,7 @@ pub(crate) fn load() {
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded { mode, initially_empty: count == 0, path, identity, state: Mutex::new(State { entries, dirty: false }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -285,6 +286,10 @@ pub(crate) fn load() {
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
+}
+
+pub(super) fn initially_empty() -> bool {
+    MANIFEST.get().is_none_or(|loaded| loaded.initially_empty)
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
