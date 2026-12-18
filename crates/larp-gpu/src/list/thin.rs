@@ -48,7 +48,6 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -955,7 +954,7 @@ struct Inner {
     /// Strictly `true` while one thread is actively executing chunks on `back`
     /// (guarantees single-threaded FIFO access to the host command list).
     active: bool,
-    worker: Option<ActiveWorker>,
+    worker: Option<crate::deadline::Producer>,
     batch_waiters: smallvec::SmallVec<[Arc<BatchProgress>; 1]>,
     /// `true` while an `Arc<Recording>` entry is queued in global [`READY`].
     queued: bool,
@@ -978,67 +977,8 @@ impl Inner {
         }
     }
 
-    fn boost_worker(&mut self) {
-        if let Some(worker) = &mut self.worker {
-            worker.boost();
-        }
-    }
-}
-
-thread_local! {
-    static WAIT_PRIORITY: OnceLock<Arc<OwnedHandle>> = const { OnceLock::new() };
-}
-
-fn priority_handle() -> Option<Arc<OwnedHandle>> {
-    use windows_sys::Win32::Foundation::DuplicateHandle;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
-    };
-    let mut handle = std::ptr::null_mut();
-    // SAFETY: the source names the calling thread and the output handle is owned on success.
-    unsafe {
-        let process = GetCurrentProcess();
-        let ok = DuplicateHandle(
-            process, GetCurrentThread(), process, &mut handle,
-            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION, 0, 0,
-        );
-        (ok != 0).then(|| Arc::new(OwnedHandle::from_raw_handle(handle)))
-    }
-}
-
-/// The priority increase follows ownership of this recording through handoff.
-struct ActiveWorker {
-    handle: Arc<OwnedHandle>,
-    saved: Option<i32>,
-}
-
-impl ActiveWorker {
-    fn boost(&mut self) {
-        use windows_sys::Win32::System::Threading::{
-            GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-        };
-        if self.saved.is_none() {
-            // SAFETY: this handle can query and set priority and stays open during both calls.
-            unsafe {
-                let previous = GetThreadPriority(self.handle.as_raw_handle());
-                if previous < THREAD_PRIORITY_ABOVE_NORMAL
-                    && SetThreadPriority(self.handle.as_raw_handle(), THREAD_PRIORITY_ABOVE_NORMAL) != 0
-                {
-                    self.saved = Some(previous);
-                }
-            }
-        }
-    }
-}
-
-impl Drop for ActiveWorker {
-    fn drop(&mut self) {
-        if let Some(previous) = self.saved {
-            // SAFETY: the stable handle stays open while restoring its priority.
-            unsafe {
-                windows_sys::Win32::System::Threading::SetThreadPriority(self.handle.as_raw_handle(), previous);
-            }
-        }
+    fn boost_worker(&self) -> Option<crate::deadline::Loan> {
+        self.worker.as_ref()?.waiting()
     }
 }
 
@@ -1282,7 +1222,7 @@ impl Recording {
                     continue;
                 }
             }
-            let mut inner = held(&self.inner);
+            let inner = held(&self.inner);
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
                 return;
@@ -1293,7 +1233,7 @@ impl Recording {
             }
             // Wait briefly for the active worker to complete its current chunk
             // and hand off the remaining chunks to us.
-            inner.boost_worker();
+            let _loan = inner.boost_worker();
             let res = self.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
             drop(res);
         }
@@ -1321,8 +1261,7 @@ impl Recording {
                 false
             } else {
                 inner.active = true;
-                inner.worker = WAIT_PRIORITY.with(|priority| priority.get().cloned())
-                    .map(|handle| ActiveWorker { handle, saved: None });
+                inner.worker = crate::deadline::Producer::registered();
                 true
             }
         };
@@ -1604,10 +1543,9 @@ fn start() {
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 }
-            } else if boost_on_wait && let Some(handle) = priority_handle() {
-                WAIT_PRIORITY.with(|priority| {
-                    let _ = priority.set(handle);
-                });
+            }
+            if boost_on_wait || boost_prio {
+                let _ = crate::deadline::Producer::register();
             }
             loop {
                 let recording = READY_QUEUES.wait_for_work(i);
@@ -1709,6 +1647,7 @@ impl BatchProgress {
         // Other workers keep translating unless they already yield or finish.
         let _handoff = WaiterGuard::new(&pending[0]);
         let mut registered = Registered { batch: self, recordings: Default::default() };
+        let mut loans = smallvec::SmallVec::<[crate::deadline::Loan; 8]>::new();
         for rec in pending {
             let mut inner = held(&rec.inner);
             // Recheck under the worker's lock. Work may have become available
@@ -1719,7 +1658,7 @@ impl BatchProgress {
             if inner.batch_waiters.iter().any(|batch| Arc::ptr_eq(batch, self)) {
                 continue;
             }
-            inner.boost_worker();
+            loans.extend(inner.boost_worker());
             inner.batch_waiters.push(self.clone());
             registered.recordings.push(rec);
         }
@@ -1778,9 +1717,9 @@ fn drain_submission(
         }
         let target = &pending[0];
         let _waiter = WaiterGuard::new(target);
-        let mut inner = held(&target.inner);
+        let inner = held(&target.inner);
         if !target.done() && (REWRITING.get() || inner.active || inner.chunks.is_empty()) {
-            inner.boost_worker();
+            let _loan = inner.boost_worker();
             let park = std::time::Instant::now();
             let res = target.moved.wait_timeout(inner, std::time::Duration::from_micros(500));
             let timed_out = res.as_ref().is_ok_and(|(_, state)| state.timed_out());
@@ -2837,10 +2776,9 @@ mod submission_tests {
 mod pool_tests {
     #[test]
     fn blocking_wait_boosts_only_the_recording_owner_until_it_releases() {
-        use std::os::windows::io::AsRawHandle;
         use std::sync::mpsc::sync_channel;
         use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
             THREAD_PRIORITY_NORMAL,
         };
 
@@ -2849,22 +2787,24 @@ mod pool_tests {
         let worker = std::thread::spawn(move || {
             // SAFETY: this thread sets only its own priority.
             assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }, 0);
-            send.send(super::priority_handle().unwrap()).unwrap();
+            send.send(crate::deadline::Producer::register().unwrap()).unwrap();
             let _ = released.recv();
         });
         let handle = receive.recv().unwrap();
         // SAFETY: the Arc keeps the worker's handle valid for every query.
-        let priority = || unsafe { GetThreadPriority(handle.as_raw_handle()) };
+        let priority = || handle.priority();
         let mut recording = super::Inner {
             active: true,
-            worker: Some(super::ActiveWorker { handle: handle.clone(), saved: None }),
+            worker: Some(handle.clone()),
             ..Default::default()
         };
         assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
-        recording.boost_worker();
-        recording.boost_worker();
+        let loan = recording.boost_worker();
+        let other = recording.boost_worker();
         assert_eq!(priority(), THREAD_PRIORITY_ABOVE_NORMAL);
         recording.release();
+        drop(loan);
+        drop(other);
         assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
         release.send(()).unwrap();
         worker.join().unwrap();

@@ -19,6 +19,7 @@ mod submitzones;
 mod submitahead;
 pub mod framewaits;
 pub mod governor;
+pub mod deadline;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;

@@ -7111,11 +7111,14 @@ fn late_threads() {
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
+static RELAY_PRODUCER: std::sync::OnceLock<crate::deadline::Producer> = std::sync::OnceLock::new();
+
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
     }
+    let _loan = RELAY_PRODUCER.get().and_then(|producer| producer.waiting());
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     if line.line.iter().any(|item| matches!(item, Late::Run(f) if f.queue == crate::queues::COMPUTE)) {
@@ -7162,6 +7165,9 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     latency_critical_thread();
+    if crate::deadline::enabled() && let Some(producer) = crate::deadline::Producer::register() {
+        let _ = RELAY_PRODUCER.set(producer);
+    }
     let _mmcss = boost_mmcss_games();
     let Some(host) = host() else {
         return;

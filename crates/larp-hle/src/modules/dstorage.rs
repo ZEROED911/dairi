@@ -37,6 +37,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod inflate_cache;
+mod join;
 mod scratch;
 mod stats;
 mod store;
@@ -388,8 +389,9 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
         // The first ask while pending: its reads go first now, and a worker
         // kept for such reads may start one. Taken under the lock, so a
         // worker that looked before the flag was set is waiting already.
-        let lanes = scheduler.lock();
+        let mut lanes = scheduler.lock();
         waits::asked(lanes.moved_up(this, index));
+        lanes.lend_to_reads(this, index);
         scheduler.wake(&lanes);
     }
     result
@@ -563,7 +565,7 @@ struct Lane {
     signals: VecDeque<(u64, FenceSignal)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
-    running: BTreeMap<u64, Option<(usize, usize)>>,
+    running: BTreeMap<u64, RunningRead>,
     failures: BTreeMap<u64, HRESULT>,
     error_event: Arc<AtomicUsize>,
     error_count: u32,
@@ -575,6 +577,14 @@ struct Lane {
 // valid until the title has seen them complete; status arrays count their
 // references atomically.
 unsafe impl Send for Lane {}
+
+struct RunningRead {
+    destination: Option<(usize, usize)>,
+    producer: Option<larp_gpu::deadline::Producer>,
+    loan: Option<larp_gpu::deadline::Loan>,
+    tag: u64,
+    cancel: Option<Arc<join::Cancellation>>,
+}
 
 /// A read a worker runs.
 struct Job {
@@ -589,6 +599,7 @@ struct Job {
     queued: Stamp,
     /// The title was waiting on a status entry after it when it started.
     blocked: bool,
+    cancel: Option<Arc<join::Cancellation>>,
 }
 
 // SAFETY: as for `Lane`.
@@ -807,9 +818,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         );
         // What the memory line names as DirectStorage's: decoded data kept
         // for re-reads and data waiting for the store's writer.
-        larp_gpu::on_dstorage_bytes(|| inflate_cache::held() + store::pending_bytes());
+        larp_gpu::on_dstorage_bytes(|| inflate_cache::held() + store::pending_bytes() + join::held());
         // Under memory pressure the decoded working set shrinks to a quarter.
-        larp_gpu::on_pressure(inflate_cache::pressure);
+        larp_gpu::on_pressure(|pressed| { join::pressure(pressed); inflate_cache::pressure(pressed) });
         if overridden.is_some() {
             tracing::info!(workers = started, decode_slots = slots, "dstorage: decode slots set by DAIRI_EXP_DSTORAGE_SLOTS");
         } else {
@@ -889,6 +900,9 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
     } else {
         larp_gpu::governor::Class::Background
     });
+    if larp_gpu::deadline::enabled() {
+        let _ = larp_gpu::deadline::Producer::register();
+    }
     let isolate_bulk = crate::modules::placement::storage_placement_enabled();
     crate::modules::placement::configure_background_worker(!reserved || !isolate_bulk);
     // A worker kept for blocked reads waits for one above the title's
@@ -957,7 +971,7 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
         DECODING_BLOCKED.set(job.blocked);
         stats::started(job.queued);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let result = execute(&job.request, job.into.as_ref(), || {
+            let result = execute(&job.request, job.into.as_ref(), job.cancel.as_deref(), || {
                 refresh_demand(&mut job.blocked);
             });
             // Release source staging budget before synchronous mip landing so another
@@ -1166,7 +1180,10 @@ impl Lanes {
         let (_, at, blocked) = lane.next_read(after)?;
         let (seq, request, queued, into) = lane.reads.remove(at)?;
         let staging = staging_bytes(&request);
-        lane.running.insert(seq, request.address_destination());
+        let producer = larp_gpu::deadline::Producer::registered();
+        let loan = if blocked { producer.as_ref().and_then(|p| p.critical()) } else { None };
+        let cancel = (join::enabled() && request.shared_key().is_some()).then(|| Arc::new(join::Cancellation::default()));
+        lane.running.insert(seq, RunningRead { destination: request.address_destination(), producer, loan, tag: request.tag, cancel: cancel.clone() });
         self.staged += staging;
         if !blocked {
             self.staged_ahead += staging;
@@ -1185,6 +1202,7 @@ impl Lanes {
             staging,
             queued,
             blocked,
+            cancel,
         })
     }
 
@@ -1238,6 +1256,19 @@ impl Lanes {
         0
     }
 
+    fn lend_to_reads(&mut self, array: Array, index: u32) {
+        for lane in self.lanes.values_mut() {
+            let Some(&(seq, _)) = lane.statuses.iter().find(|(_, s)| s.array == array && s.index == index) else {
+                continue;
+            };
+            for (_, read) in lane.running.range_mut(..seq) {
+                if read.loan.is_none() {
+                    read.loan = read.producer.as_ref().and_then(|p| p.waiting());
+                }
+            }
+        }
+    }
+
     fn finish_with_signals(
         &mut self,
         job: &Job,
@@ -1247,7 +1278,9 @@ impl Lanes {
         self.give_back(job.staging, job.blocked);
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
-            if let Err(hr) = result {
+            if let Err(hr) = result
+                && !(hr == E_ABORT && job.cancel.as_ref().is_some_and(|cancel| cancel.cancelled()))
+            {
                 lane.failures.insert(job.seq, hr);
                 lane.record_error(hr);
             }
@@ -1555,6 +1588,16 @@ impl Request {
         (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
             .then(|| self.source.cast_mut().cast())
     }
+
+    fn shared_key(&self) -> Option<join::Key> {
+        if self.options & (ZLIB | BCPACK) == 0 || self.destination.is_null() { return None; }
+        let file = self.file_source()?;
+        // SAFETY: each queued request holds a file reference. The file is
+        // opened read-only with FILE_SHARE_READ, and each open has a generation.
+        let generation = unsafe { &*file }.state.generation;
+        Some(join::Key { generation, offset: self.offset, source_size: self.source_size,
+            destination_size: self.destination_size, intermediate_size: self.intermediate_size, options: self.options })
+    }
 }
 
 /// A queued read request, holding a reference on its file source (if any) so
@@ -1610,7 +1653,7 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     lanes.lanes.values().any(|l| {
         l.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
             || l.reads.iter().any(|r| meets(r.1.address_destination()))
-            || l.running.values().any(|&d| meets(d))
+            || l.running.values().any(|read| meets(read.destination))
     })
 }
 
@@ -1826,6 +1869,9 @@ extern "system" fn cancel_requests_with_tag(this: QueueRef, mask: u64, value: u6
             }
         }
         lane.reads = kept;
+        for running in lane.running.values() {
+            if running.tag & mask == value && let Some(cancel) = &running.cancel { cancel.cancel(); }
+        }
         lane.flush(&mut ready_signals);
     }
     scheduler.finished.notify_all();
@@ -2001,6 +2047,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 fn execute(
     request: &Request,
     into: Option<&Destination>,
+    cancel: Option<&join::Cancellation>,
     mut refresh_demand: impl FnMut(),
 ) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
@@ -2061,6 +2108,28 @@ fn execute(
     // written from there through the same destination path as a decode;
     // zlib alone through the RAM working set first.
     let wanted = store::wanted(request, file_id(request));
+    if let Some(cancel) = cancel {
+        if matches!(into, Some(Destination::Title | Destination::Buffer(_)))
+            && let Some(key) = request.shared_key()
+            && let Some(result) = join::decode(key, &mut refresh_demand, || cancel.cancelled(), |refresh| {
+                decode_shared(request, bc, wanted.as_ref(), || refresh())
+            })
+        {
+            let decoded = result?;
+            // The tag may have been cancelled during read, decode or fanout.
+            // Claim this destination before touching its memory.
+            if !cancel.begin_write() { return Err(E_ABORT); }
+            refresh_demand();
+            let data = decoded.bytes();
+            stats::timed(Phase::Write, || into_destination(request, into, size, |out| {
+                out[..data.len()].copy_from_slice(data);
+                Ok(data.len())
+            }))?;
+            return Ok(decoded.served());
+        }
+        // No shared reservation: the normal path owns this destination from here.
+        if !cancel.begin_write() { return Err(E_ABORT); }
+    }
     if let Some(result) = inflate_cache::serve(request, wanted.as_ref(), &mut refresh_demand) {
         let data = result?;
         refresh_demand();
@@ -2124,6 +2193,43 @@ fn execute(
         "dstorage: request done"
     );
     Ok(Served::Decoded)
+}
+
+/// Decode one immutable request independently of every destination. This
+/// executes the same cache, packed-source and codec paths as the ordinary read.
+fn decode_shared(
+    request: &Request, bc: u8, wanted: Option<&store::Wanted<'_>>,
+    mut refresh: impl FnMut(),
+) -> join::Decoded {
+    let size = request.destination_size as usize;
+    if let Some(result) = inflate_cache::serve(request, wanted, &mut refresh) {
+        return result.map(|bytes| (bytes, Served::Decoded));
+    }
+    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    if let Some(wanted) = wanted && let Some(stored) = stats::timed(Phase::Store, || wanted.get()) {
+        refresh();
+        let bytes = stored.bytes();
+        if store::check() {
+            let mut decoded = vec![0; size];
+            let n = with_unpacked_source(request, bc, &mut refresh, |source| unpack(request, bc, tables, source, &mut decoded)).ok();
+            wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+        }
+        let copying = std::time::Instant::now();
+        let decoded = Arc::new(bytes[..bytes.len().min(size)].to_vec());
+        wanted.copied(copying.elapsed());
+        return Ok((decoded, Served::Stored));
+    }
+    let decoding = std::time::Instant::now();
+    let mut decoded = Vec::new();
+    decoded.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
+    decoded.resize(size, 0);
+    let n = with_unpacked_source(request, bc, &mut refresh, |source| unpack(request, bc, tables, source, &mut decoded))?;
+    decoded.truncate(n);
+    if let Some(wanted) = wanted {
+        wanted.made(n, decoding.elapsed());
+        if let Some(kept) = stats::timed(Phase::Store, || wanted.keep(&decoded)) { wanted.put(kept); }
+    }
+    Ok((Arc::new(decoded), Served::Decoded))
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -2455,6 +2561,85 @@ mod queue_tests {
         assert_eq!(full, [0xA5; 4]);
         zero_rest(&mut full, 9);
         assert_eq!(full, [0xA5; 4]);
+    }
+
+    #[test]
+    fn file_decode_fans_out_exact_bytes_without_writing_cancelled_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let path = std::env::temp_dir().join(format!("dairi-storage-proof-{}.zlib", std::process::id()));
+        let compressed = [120u8, 156, 237, 193, 1, 13, 0, 0, 0, 194, 160, 108, 239,
+            95, 202, 30, 14, 40, 0, 0, 0, 160, 115, 3, 255, 173, 16, 61];
+        std::fs::write(&path, compressed).unwrap();
+        let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, None)) as usize;
+        let make_request = |out: &mut [u8]| {
+            let mut request = test_req(compressed.len() as u32, ZLIB);
+            request.destination = out.as_mut_ptr().cast();
+            request.destination_size = out.len() as u32;
+            request.source = file as *const c_void;
+            request
+        };
+        let mut scratch = [0u8; 8192];
+        let key = make_request(&mut scratch).shared_key().unwrap();
+        let ready = AtomicBool::new(false);
+        let release_decode = AtomicBool::new(false);
+        let cancel = join::Cancellation::default();
+        let started = Instant::now();
+        std::thread::scope(|threads| {
+            let leader = threads.spawn(|| {
+                let mut out = [0xA5u8; 8192];
+                let request = make_request(&mut out);
+                let cancellation = join::Cancellation::default();
+                let result = execute(&request, Some(&Destination::Title), Some(&cancellation), || {
+                    ready.store(true, Ordering::Release);
+                    while !release_decode.load(Ordering::Acquire) {
+                        assert!(started.elapsed() < Duration::from_secs(5));
+                        std::thread::yield_now();
+                    }
+                });
+                assert!(result.is_ok());
+                assert_eq!(&out[..4096], &[0x41; 4096]);
+                assert_eq!(&out[4096..], &[0xA5; 4096]);
+            });
+            while !ready.load(Ordering::Acquire) {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            let mut followers = Vec::new();
+            for i in 0..7 {
+                let make_request = &make_request;
+                let cancel = &cancel;
+                followers.push(threads.spawn(move || {
+                    let mut out = [0xA5u8; 8192];
+                    let request = make_request(&mut out);
+                    let local = join::Cancellation::default();
+                    let cancellation = if i == 0 { cancel } else { &local };
+                    let result = execute(&request, Some(&Destination::Title), Some(cancellation), || {});
+                    if i == 0 {
+                        assert!(matches!(result, Err(E_ABORT)));
+                        assert_eq!(out, [0xA5; 8192]);
+                    } else {
+                        assert!(result.is_ok());
+                        assert_eq!(&out[..4096], &[0x41; 4096]);
+                        assert_eq!(&out[4096..], &[0xA5; 4096]);
+                    }
+                }));
+            }
+            while join::member_count(key) != 8 {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            cancel.cancel();
+            release_decode.store(true, Ordering::Release);
+            leader.join().unwrap();
+            for follower in followers { follower.join().unwrap(); }
+        });
+        release(file as *mut Instance<File>);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(join::member_count(key), 0);
     }
 
     #[test]
