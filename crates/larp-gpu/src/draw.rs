@@ -448,6 +448,7 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
+    publication_reads: [bool; 2],
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
@@ -3063,6 +3064,7 @@ impl State {
             host_roots,
             sent: _,
             host_heaps,
+            publication_reads,
             heap_tables,
             heap_buffer_stamp,
             dynamic,
@@ -3142,6 +3144,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
+        *publication_reads = [false; 2];
         *heap_tables = [(0, 0); 2];
         *heap_buffer_stamp = (0, 0, 0, 0, 0, 0);
         dynamic.reuse();
@@ -4196,7 +4199,7 @@ impl State {
                 // Directly indexed slots and their resource holds belong to
                 // the host heap wrapper, not only to the D3D12 heap object.
                 if list.first_use(std::sync::Arc::as_ptr(heap) as usize) {
-                    list.hold_title_heap(heap.clone());
+                    list.hold(Box::new(heap.clone()));
                 }
                 heaps[count] = Some(heap.heap.clone());
                 count += 1;
@@ -4204,7 +4207,17 @@ impl State {
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps[..count]) };
             self.host_heaps = self.heaps;
+            self.publication_reads = [false; 2];
             self.host_roots = [0; 2];
+        }
+        for (kind, &title) in self.heaps.iter().enumerate() {
+            if title != 0 && !self.publication_reads[kind]
+                && p.stages.iter().any(|stage| stage.reads_title_heap(kind))
+                && let Some(heap) = crate::descriptor::heap(title as This).host_shared()
+            {
+                list.hold_title_heap(heap.clone());
+                self.publication_reads[kind] = true;
+            }
         }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {

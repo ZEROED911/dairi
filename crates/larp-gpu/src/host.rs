@@ -14329,7 +14329,10 @@ impl HostList {
     }
 
     pub(crate) fn hold_title_heap(&self, heap: std::sync::Arc<crate::descriptor::host::HostHeap>) {
-        self.deferred().title_heaps.push(heap);
+        let mut deferred = self.deferred();
+        if !deferred.title_heaps.iter().any(|other| std::sync::Arc::ptr_eq(other, &heap)) {
+            deferred.title_heaps.push(heap);
+        }
     }
 
     /// Keeps `object` alive until the list is reset.

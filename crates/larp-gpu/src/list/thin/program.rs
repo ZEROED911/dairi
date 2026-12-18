@@ -243,10 +243,14 @@ impl Bindings {
         (self.samplers.len() + self.views.len() + self.images.len() <= MAX_BINDINGS).then_some(())
     }
 
-    fn apply(&self, list: &HostList) {
-        for heap in self.heaps.iter().flatten() {
+    fn apply(&self, list: &HostList, pipeline: &HostPipeline) {
+        for (kind, heap) in self.heaps.iter().enumerate() {
+            let Some(heap) = heap else { continue };
             list.keep(&heap.heap);
-            list.hold_title_heap(heap.clone());
+            list.hold(Box::new(heap.clone()));
+            if pipeline.stages.iter().any(|stage| stage.reads_title_heap(kind)) {
+                list.hold_title_heap(heap.clone());
+            }
         }
         #[cfg(not(feature = "diagnostics"))]
         if let Some(heap) = &self.heaps[1] {
@@ -606,7 +610,7 @@ pub(super) fn install(recording: &Recording, host: HostList, probe: &Probe<'_>) 
     let list = unsafe { &*back.cast::<List>() };
     list.state.lock().unwrap_or_else(|e| e.into_inner()).reset(std::ptr::null());
     let host = list.host.as_ref().unwrap();
-    probe.bindings.apply(host);
+    probe.bindings.apply(host, &probe.pipeline);
     for (title, copy) in &probe.targets {
         host.uses(*title, copy, 0x4); // RENDER_TARGET, as for a translated draw.
     }

@@ -578,6 +578,7 @@ pub(crate) struct Plan {
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
     pub(crate) structures: bool,
+    title_reads: [bool; 2],
     /// The root SRV slots whose raw view's early bytes the shader adds
     /// (`USER_VIEW_BIAS`), one bit per slot.
     pub(crate) biased: [u64; 4],
@@ -698,10 +699,30 @@ impl Plan {
                 }
             })
             .collect();
+        // A translated view table contains private staged slot numbers, while
+        // resource-heap roots and replacement shaders can address title slots.
+        // Unknown containers retain conservative coverage.
+        let features = larp_shader::dxbc::Container::parse(&host.dxil).ok()
+            .and_then(|c| c.part(larp_shader::dxbc::FourCC::SFI0).and_then(|p| p.data.get(..4))
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap())));
+        let roots = |root| host.user_data.iter().any(|u| u.root == root) || t.used.iter().any(|u| u.root == root);
+        let lists = host.root_srvs.contains(&SLOT_TABLES);
+        let title_reads = [
+            t.replaced || features.is_none() || roots(RootType::ResourceHeap)
+                || host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES)
+                || host.root_srvs.contains(&SLOT_MEMORY)
+                || host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s))
+                || !lists && (features.is_some_and(|f| f & 0x200_0000 != 0)
+                    || table_used.iter().any(|u| u.kind != larp_shader::ResourceType::Sampler)),
+            t.replaced || features.is_none_or(|f| f & 0x400_0000 != 0)
+                || roots(RootType::SamplerHeap)
+                || table_used.iter().any(|u| u.kind == larp_shader::ResourceType::Sampler),
+        ];
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
+            title_reads,
             biased,
             structure_user,
             table_used,
@@ -716,6 +737,10 @@ impl Plan {
 }
 
 impl Stage {
+    pub(crate) fn reads_title_heap(&self, kind: usize) -> bool {
+        self.plan.title_reads[kind] || kind == 0 && (self.walks_listed || self.heap_structures)
+    }
+
     pub(crate) fn translated(&self) -> &Translated {
         if self.quad {
             self.shader.quad_translated()
