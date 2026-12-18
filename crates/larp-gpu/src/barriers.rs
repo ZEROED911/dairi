@@ -1167,27 +1167,57 @@ fn merge_access(a: u32, b: u32) -> Option<u32> {
     Some(if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b })
 }
 
-/// The `LARP_BARRIER_MERGE=0` kill-switch setting for a raw env value:
-/// only `0` (after trimming) disables the merge, anything else --
-/// including an unset variable -- leaves it on, so an A/B run differs
-/// only by that one variable.
+/// The same switch syntax and alias precedence as the other GPU features.
 fn barrier_merge_setting(value: Option<&str>) -> bool {
-    !matches!(value.map(str::trim), Some("0"))
+    !value.is_some_and(|value| {
+        let value = crate::env_value_unquoted(value);
+        value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false")
+    })
+}
+
+struct BarrierSettings {
+    batch: bool,
+    merge: bool,
+    batch_source: &'static str,
+    merge_source: &'static str,
+}
+
+fn barrier_settings() -> &'static BarrierSettings {
+    static SETTINGS: std::sync::OnceLock<BarrierSettings> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(|| {
+        let gate = |canonical: &'static str, legacy: &'static str| {
+            let (value, source) = if let Some(value) = std::env::var_os(canonical) {
+                (Some(value), canonical)
+            } else if let Some(value) = std::env::var_os(legacy) {
+                (Some(value), legacy)
+            } else {
+                (None, "default")
+            };
+            (barrier_merge_setting(value.as_ref().and_then(|v| v.to_str())), source)
+        };
+        let (batch, batch_source) = gate("DAIRI_BARRIER_BATCH", "LARP_BARRIER_BATCH");
+        let (merge, merge_source) = gate("DAIRI_BARRIER_MERGE", "LARP_BARRIER_MERGE");
+        BarrierSettings { batch, merge, batch_source, merge_source }
+    })
+}
+
+pub(crate) fn barrier_gate_sources() -> (bool, &'static str, &'static str) {
+    let settings = barrier_settings();
+    (settings.merge, settings.batch_source, settings.merge_source)
 }
 
 /// Join disjoint mip or array ranges of one texture across adjacent batches.
 /// DAIRI_BARRIER_BATCH=0 disables the join.
 pub(crate) fn barrier_batch_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_BARRIER_BATCH") && barrier_merge_enabled())
+    let settings = barrier_settings();
+    settings.batch && settings.merge
 }
 
 /// Whether the same-sync merge and subsumption in [`dedup_globals`] run
 /// (default on; `LARP_BARRIER_MERGE=0` turns them off for A/B runs,
 /// leaving only the exact-duplicate removal and `FULL` collapse).
 fn barrier_merge_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| barrier_merge_setting(crate::env_var("DAIRI_BARRIER_MERGE").ok().as_deref()))
+    barrier_settings().merge
 }
 
 /// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers
@@ -1932,11 +1962,21 @@ fn record_ordered_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) 
 }
 
 pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) {
-    if batches.len() > 1 && barrier_batch_enabled()
-        && (!crate::queues::async_compute() || unsafe { list.GetType() } !=
-            windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE)
+    if batches.len() <= 1 {
+        for batch in batches {
+            batch.record(list);
+        }
+        return;
+    }
+    let baseline = batches.iter().filter(|b| !b.globals.is_empty() || !b.textures.is_empty()).count();
+    let candidates = baseline.saturating_sub(1);
+    let enabled = barrier_batch_enabled();
+    let native_compute = candidates != 0 && enabled && crate::queues::async_compute() && unsafe { list.GetType() } ==
+        windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if candidates != 0 && enabled && !native_compute
     {
-        crate::cardprofile::saved(batches.len() - record_ordered_batches(list, batches));
+        let saved = baseline.saturating_sub(record_ordered_batches(list, batches));
+        note_batch_result(candidates, saved, true, false);
         return;
     }
     let mut saved = 0;
@@ -1963,9 +2003,34 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
         }
         i += 1;
     }
+    note_batch_result(candidates, saved, enabled, native_compute);
+}
+
+/// Nonempty adjacency candidates, calls actually saved, boundaries still
+/// emitted, and candidates subject to the disabled/conservative compute gates.
+static BATCH_COUNTS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn note_batch_result(candidates: usize, saved: usize, enabled: bool, compute: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
     if saved != 0 {
         crate::cardprofile::saved(saved);
     }
+    if candidates != 0 {
+        for (counter, count) in BATCH_COUNTS.iter().zip([
+            candidates, saved, candidates.saturating_sub(saved),
+            if enabled { 0 } else { candidates },
+            if compute { candidates } else { 0 },
+        ]) {
+            if count != 0 {
+                counter.fetch_add(count as u64, Relaxed);
+            }
+        }
+    }
+}
+
+pub(crate) fn batch_counts() -> [u64; 5] {
+    std::array::from_fn(|i| BATCH_COUNTS[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -2920,6 +2985,8 @@ mod tests {
         assert!(barrier_merge_setting(Some("")));
         assert!(!barrier_merge_setting(Some("0")));
         assert!(!barrier_merge_setting(Some(" 0 ")));
+        assert!(!barrier_merge_setting(Some("\"off\"")));
+        assert!(!barrier_merge_setting(Some("false")));
 
         let g1 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
         let g2 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE] };

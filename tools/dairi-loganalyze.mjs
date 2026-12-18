@@ -98,13 +98,19 @@ export async function analyze(lines) {
   }
   return runs.map(finish)
 }
+function unavailableLatency(s) {
+  return s.metrics.latency_available===0 ||
+    (s.metrics.latency_available==null && s.metrics.latency_avg_ms===0 && s.metrics.latency_p99_ms===0)
+}
 export function report(s) {
   const m=s.memory, curve=m.filter((_,i)=>i%Math.ceil(m.length/6)===0||i===m.length-1)
   const top=t=>Object.entries(t).sort((a,b)=>b[1].sum-a[1].sum).slice(0,10)
-  const selected=Object.entries(s.metrics).filter(([k])=>k in goals||/^(secs|frames|severe_hitches|image_boost_ups|psos_live|pso_waits|frame_variance_us2|first_post_startup_ms|over_100ms|over_250ms|commit_sweeps|compute_submissions|barrier_calls_saved|(?:logger|log|pso_post|heap_direct|pad|aim|map_pan|thin|scheduler|timer|frame_generation)_\w+)$/.test(k))
+  const selected=Object.entries(s.metrics)
+    .filter(([k])=>k in goals||/^(secs|frames|severe_hitches|image_boost_ups|psos_live|pso_waits|frame_variance_us2|first_post_startup_ms|over_100ms|over_250ms|commit_sweeps|compute_submissions|barrier_calls_saved|(?:logger|log|pso_post|heap_direct|heap_snapshot|pad|aim|map_pan|thin|scheduler|timer|frame_generation|gameplay|latency)_\w+)$/.test(k))
+    .filter(([k])=>!(/^latency_(avg|p99|most)_ms$/.test(k)&&unavailableLatency(s)))
   return [
     'Lines '+s.line+'-'+s.end+' '+s.id+' '+s.status+' limit='+(s.limit??'?'),
-    selected.map(([k,v])=>k+'='+round(v)).join(' '),
+    selected.map(([k,v])=>k+'='+round(v)).join(' ')+(unavailableLatency(s)?' latency=unavailable':''),
     'Hitch observations '+JSON.stringify(s.causes)+' worst '+JSON.stringify(s.peak),
     'PSO stall lines='+s.psoStalls+' nonzero waits in logged hitches='+s.waits+' max reported ms='+s.maxPso,
     'Prep '+s.prepCount+' windows, mean ms/calls per frame (absent=0) '+top(s.parts).map(([k,x])=>k+'='+round(x.sum/s.prepCount)+'/'+round(x.calls/s.prepCount)).join(' '),
@@ -117,7 +123,8 @@ export function report(s) {
 }
 export function diff(a,b) {
   return ['Metric | '+a.line+' | '+b.line+' | change | target | result',...Object.entries(goals).map(([k,t])=>{
-    const x=a.metrics[k],y=b.metrics[k], dir=Math.sign(t)
+    const metric=s=>k.startsWith('latency_') && unavailableLatency(s)?undefined:s.metrics[k]
+    const x=metric(a),y=metric(b), dir=Math.sign(t)
     return [k,x==null?'-':round(x),y==null?'-':round(y),x==null||y==null?'-':round(y-x),
       (t>0?'>=':'<=')+Math.abs(t),y==null?'unknown':dir*y>=dir*Math.abs(t)?'met':'miss'].join(' | ')
   })].join('\n')

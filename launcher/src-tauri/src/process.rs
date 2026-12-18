@@ -530,6 +530,31 @@ fn parse_custom_env(raw: &str) -> Vec<(String, String)> {
     pairs
 }
 
+/// The runtime gives canonical DAIRI keys priority over their legacy aliases.
+/// A deliberate custom legacy gate must therefore override an inherited
+/// canonical gate, unless the custom configuration also names the canonical
+/// one explicitly. Other user environment variables retain their spelling.
+fn custom_env_for_launch(raw: &str) -> Vec<(String, String)> {
+    let mut pairs = parse_custom_env(raw);
+    for suffix in [
+        "BARRIER_BATCH", "BARRIER_MERGE", "HEAP_DIRECT", "HEAP_RING",
+        "HEAP_TAIL_JOIN", "INDEXED_HEAP_BATCH", "ASYNC_COMPUTE",
+        "PRESERVE_ASYNC", "SUBMIT_MERGE",
+    ] {
+        let canonical = format!("DAIRI_{suffix}");
+        if pairs.iter().any(|(key, _)| key.eq_ignore_ascii_case(&canonical)) {
+            continue;
+        }
+        let legacy = format!("LARP_{suffix}");
+        if let Some(value) = pairs.iter().rev().find(|(key, _)| key.eq_ignore_ascii_case(&legacy))
+            .map(|(_, value)| value.clone())
+        {
+            pairs.push((canonical, value));
+        }
+    }
+    pairs
+}
+
 /// A Custom Env value as meant: trimmed, and out of one pair of matching
 /// surrounding quotes, so `KEY="1"` and `KEY='1'` pass `1` as `KEY=1` does
 /// (the quotes reached dairi.exe as part of the value before).
@@ -819,7 +844,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         let scale = format!("{:.2}", f64::from(pct.clamp(33, 100)) / 100.0);
         child.env("DAIRI_UPSCALER_SCALE", scale);
     }
-    for (key, val) in parse_custom_env(&launch.custom_env) {
+    for (key, val) in custom_env_for_launch(&launch.custom_env) {
         child.env(key, val);
     }
 
@@ -2457,6 +2482,15 @@ mod tests {
                 ("DAIRI_LOG".into(), "debug".into()),
             ]
         );
+    }
+
+    #[test]
+    fn custom_legacy_gpu_gate_overrides_inherited_canonical_gate() {
+        let pairs = custom_env_for_launch("larp_barrier_batch=off\nLARP_HEAP_RING=0\nDAIRI_HEAP_RING=1\nLARP_BARRIER_BATCH=on\nLARP_OTHER=4");
+        assert!(pairs.contains(&("DAIRI_BARRIER_BATCH".into(), "on".into())));
+        assert_eq!(pairs.iter().filter(|(key, _)| key == "DAIRI_HEAP_RING").count(), 1);
+        assert!(pairs.contains(&("DAIRI_HEAP_RING".into(), "1".into())));
+        assert!(!pairs.iter().any(|(key, _)| key == "DAIRI_OTHER"));
     }
 
     #[test]

@@ -1292,7 +1292,7 @@ extern "system" fn present(
             let exact = crate::host::exact_present_markers()
                 && !crate::dlssfg::presentation_plugin_requested();
             let reflex = (!exact).then(crate::reflex::present_begin);
-            let shown = host.present(&texture, &over, frame, exact);
+            let shown = host.present(&texture, &over, frame, plane.token, exact);
             if let Some(token) = reflex {
                 crate::reflex::present_end(token);
             }

@@ -404,6 +404,57 @@ struct ShardedSmallWrite {
     shard: u8,
 }
 
+static SHARD_TAIL_JOINS: AtomicU64 = AtomicU64::new(0);
+static SHARD_TAIL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn tail_join_totals() -> [u64; 2] {
+    [SHARD_TAIL_JOINS.load(Ordering::Relaxed), SHARD_TAIL_BYTES.load(Ordering::Relaxed)]
+}
+
+fn tail_join_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_HEAP_TAIL_JOIN"))
+}
+
+/// Fold a contained or right-extending announcement into the preceding
+/// cached snapshot only if we can claim its immediately following global
+/// sequence number. A different shard or a staged upload between them
+/// defeats the claim, preserving the cross-shard last-writer order.
+fn join_shard_tail(
+    scratch: &mut Vec<u8>,
+    previous: &mut ShardedSmallWrite,
+    sequence: &AtomicU64,
+    at: u64,
+    source: usize,
+    len: usize,
+) -> Option<usize> {
+    let before = usize::from(previous.len);
+    let offset = previous.scratch_off as usize;
+    let relative = usize::try_from(at.checked_sub(previous.at)?).ok()?;
+    if relative > before || offset + before != scratch.len() {
+        return None;
+    }
+    let after = before.max(relative.checked_add(len)?);
+    let grow = after - before;
+    let end = scratch.len().checked_add(grow)?;
+    // The conflict search looks back by SMALL_MAX; keep that invariant.
+    if after > SMALL_MAX || end > SHARD_SCRATCH_CAP {
+        return None;
+    }
+    let next = previous.seq.checked_add(1)?;
+    sequence.compare_exchange(next, next.checked_add(1)?, Ordering::Relaxed, Ordering::Relaxed).ok()?;
+    scratch.reserve(grow);
+    // SAFETY: the old tail and its reserved extension exclusively belong to
+    // this shard under its lock. take initializes any newly exposed bytes.
+    unsafe {
+        take(source, scratch.as_mut_ptr().add(offset + relative), len);
+        scratch.set_len(end);
+    }
+    previous.len = after as u16;
+    previous.seq = next;
+    Some(len - grow)
+}
+
 impl SmallEntry for ShardedSmallWrite {
     #[inline]
     fn at(&self) -> u64 {
@@ -1774,18 +1825,29 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                 // write-combined stalls, zero `writers_done` waits, and full
                 // cross-shard coalescing at `send()` time.
                 if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
-                    let scratch_off = append_snapshot(&mut s.scratch, a, byte_len);
                     let at = (a - start) as u64;
-                    let seq = next_seq();
                     s.pending_min_at = s.pending_min_at.min(at);
                     s.pending_max_end = s.pending_max_end.max(at + byte_len as u64);
-                    s.pending_small.push(ShardedSmallWrite {
-                        at,
-                        seq,
-                        scratch_off: scratch_off as u32,
-                        len: byte_len as u16,
-                        shard: index as u8,
-                    });
+                    let saved = if tail_join_enabled() {
+                        let Shard { pending_small, scratch, .. } = &mut *s;
+                        pending_small.last_mut().and_then(|previous| join_shard_tail(scratch, previous, &SEQ, at, a, byte_len))
+                    } else {
+                        None
+                    };
+                    if let Some(saved) = saved {
+                        SHARD_TAIL_JOINS.fetch_add(1, Ordering::Relaxed);
+                        SHARD_TAIL_BYTES.fetch_add(saved as u64, Ordering::Relaxed);
+                    } else {
+                        let scratch_off = append_snapshot(&mut s.scratch, a, byte_len);
+                        let seq = next_seq();
+                        s.pending_small.push(ShardedSmallWrite {
+                            at,
+                            seq,
+                            scratch_off: scratch_off as u32,
+                            len: byte_len as u16,
+                            shard: index as u8,
+                        });
+                    }
                     s.counts[2 * event as usize] += 1;
                     s.counts[2 * event as usize + 1] += byte_len as u64;
                     i += 1;
@@ -4296,6 +4358,27 @@ mod layer_piece_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shard_tail_joins_keep_the_latest_bytes_and_never_cross_another_producer() {
+        let sequence = AtomicU64::new(5);
+        let mut scratch = vec![1, 2, 3, 4];
+        let mut previous = ShardedSmallWrite {
+            at: 100, seq: 4, scratch_off: 0, len: 4, shard: 0,
+        };
+        let next = [8u8, 9, 10, 11];
+        assert_eq!(join_shard_tail(&mut scratch, &mut previous, &sequence, 102, next.as_ptr() as usize, next.len()), Some(2));
+        assert_eq!(scratch, [1, 2, 8, 9, 10, 11]);
+        assert_eq!((previous.seq, previous.len), (5, 6));
+        let overwrite = [7u8, 6];
+        assert_eq!(join_shard_tail(&mut scratch, &mut previous, &sequence, 101, overwrite.as_ptr() as usize, overwrite.len()), Some(2));
+        assert_eq!(scratch, [1, 7, 6, 9, 10, 11]);
+        // A different shard accepted sequence seven.
+        sequence.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(join_shard_tail(&mut scratch, &mut previous, &sequence, 101, overwrite.as_ptr() as usize, overwrite.len()), None);
+        assert_eq!(previous.seq, 6);
+        assert_eq!(scratch, [1, 7, 6, 9, 10, 11]);
+    }
 
     #[test]
     fn a_finishing_writer_wakes_the_sleeping_submission_before_its_timer() {

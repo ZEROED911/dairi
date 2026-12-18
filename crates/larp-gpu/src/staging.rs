@@ -34,6 +34,28 @@ pub(crate) const COALESCED_HEAP_ARENA: &str = "upload memory of the fed graphics
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static CARD_RING_SLOTS: AtomicU64 = AtomicU64::new(0);
 static CARD_RING_ARENAS: AtomicU64 = AtomicU64::new(0);
+/// The coalesced heap's system route, and the five bounded card-route
+/// rejection reasons: disabled, pressure, unsupported, busy, allocation.
+static RING_ROUTES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(crate) fn ring_routes() -> [u64; 6] {
+    std::array::from_fn(|i| RING_ROUTES[i].load(Relaxed))
+}
+
+struct CardRingSlot(&'static AtomicU64);
+
+impl CardRingSlot {
+    fn take(slots: &'static AtomicU64) -> Option<Self> {
+        slots.fetch_update(Relaxed, Relaxed, |used| (used < 2).then_some(used + 1)).ok()?;
+        Some(Self(slots))
+    }
+}
+
+impl Drop for CardRingSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
 
 pub(crate) fn card_ring_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -63,12 +85,15 @@ pub(crate) struct Piece {
 }
 
 /// One arena of upload memory.
-struct Arena<B = ID3D12Resource> {
+pub(crate) struct Arena<B = ID3D12Resource> {
     buffer: B,
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
     usage: Usage,
+    // The reservation is dropped after the buffer itself, including when an
+    // idle arena is returned to its caller to release outside the user lock.
+    _card_slot: Option<CardRingSlot>,
 }
 
 #[derive(Default)]
@@ -177,18 +202,21 @@ impl<B> Staging<B> {
     /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
     /// Keeps the current arena ready for the next cut. Appends evicted buffers
     /// into caller-provided `released` to avoid heap allocations when idle.
-    pub(crate) fn trim_into(&mut self, finished: u64, now: u64, released: &mut Vec<B>) {
+    fn trim_into(&mut self, finished: u64, now: u64, pressure: bool, released: &mut Vec<Arena<B>>) {
         let mut idle = 0usize;
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) == self.current {
+            if !pressure && Some(i) == self.current {
                 continue;
             }
             let Some(arena) = slot.as_mut() else {
                 continue;
             };
             if arena.usage.reusable(finished) {
-                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
-                    released.push(slot.take().unwrap().buffer);
+                if pressure || arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                    released.push(slot.take().unwrap());
+                    if self.current == Some(i) {
+                        self.current = None;
+                    }
                 } else {
                     idle += 1;
                 }
@@ -210,9 +238,9 @@ impl<B> Staging<B> {
     /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
     /// Keeps the current arena ready for the next cut. The caller drops the
     /// returned buffers outside its lock.
-    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<Arena<B>> {
         let mut released = Vec::new();
-        self.trim_into(finished, now, &mut released);
+        self.trim_into(finished, now, crate::memory_critical(), &mut released);
         released
     }
 }
@@ -264,7 +292,10 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let arena = Some(Arena {
+            buffer: made.buffer, data: made.data, used: 0, usage: Usage::default(),
+            _card_slot: made.card_slot,
+        });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
@@ -337,25 +368,44 @@ impl Want {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
         let pool = crate::hostmem::Pool::Upload;
-        let device = if !self.own && self.name == COALESCED_HEAP_ARENA
-            && card_ring_enabled() && !crate::memory_critical()
-            && host.card_mapped_supported()
-            && CARD_RING_SLOTS.fetch_update(Relaxed, Relaxed, |used| (used < 2).then_some(used + 1)).is_ok()
-        {
-            host.card_mapped_buffer(pool, bytes)
-        } else {
-            None
-        };
+        let coalesced = !self.own && self.name == COALESCED_HEAP_ARENA;
+        let mut slot = None;
+        let mut device = None;
+        if coalesced {
+            let rejected = if !card_ring_enabled() {
+                1
+            } else if crate::memory_critical() {
+                2
+            } else if !host.card_mapped_supported() {
+                3
+            } else if let Some(reservation) = CardRingSlot::take(&CARD_RING_SLOTS) {
+                device = host.card_mapped_buffer(pool, bytes);
+                if device.is_some() {
+                    slot = Some(reservation);
+                    0
+                } else {
+                    5
+                }
+            } else {
+                4
+            };
+            if rejected != 0 {
+                RING_ROUTES[rejected].fetch_add(1, Relaxed);
+            }
+        }
         if device.is_some() {
             CARD_RING_ARENAS.fetch_add(1, Relaxed);
         }
         let (buffer, data) = device.or_else(|| host.upload_buffer(pool, bytes))?;
+        if coalesced && slot.is_none() {
+            RING_ROUTES[0].fetch_add(1, Relaxed);
+        }
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
         }
         (self.made)(!self.own, bytes);
-        Some(Made { buffer, data, own: self.own, len: bytes })
+        Some(Made { buffer, data, own: self.own, len: bytes, card_slot: slot })
     }
 }
 
@@ -365,11 +415,42 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+    card_slot: Option<CardRingSlot>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_ring_slots_return_after_failed_creation_and_fenced_arena_retirement() {
+        static SLOTS: AtomicU64 = AtomicU64::new(0);
+        let first = CardRingSlot::take(&SLOTS).unwrap();
+        let failed = CardRingSlot::take(&SLOTS).unwrap();
+        assert!(CardRingSlot::take(&SLOTS).is_none());
+        drop(failed);
+        let second = CardRingSlot::take(&SLOTS).unwrap();
+        let mut staging = Staging {
+            arenas: vec![Some(Arena {
+                buffer: 7, data: std::ptr::null_mut(), used: ARENA,
+                usage: Usage { waiting: 0, sent_in: 12, idle_since: None },
+                _card_slot: Some(second),
+            })],
+            current: Some(0), next_probe: 0, name: "test upload", made: |_, _| {},
+        };
+        let mut released = Vec::new();
+        staging.trim_into(11, 0, true, &mut released);
+        assert!(released.is_empty());
+        assert!(CardRingSlot::take(&SLOTS).is_none());
+        staging.trim_into(12, 0, true, &mut released);
+        assert_eq!(released.len(), 1);
+        assert!(staging.current.is_none());
+        assert!(CardRingSlot::take(&SLOTS).is_none());
+        drop(released);
+        assert!(CardRingSlot::take(&SLOTS).is_some());
+        drop(first);
+        assert_eq!(SLOTS.load(Relaxed), 0);
+    }
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
@@ -390,6 +471,7 @@ mod tests {
                 data: std::ptr::null_mut(),
                 used: ARENA,
                 usage: Usage { waiting, sent_in, idle_since },
+                _card_slot: None,
             })
         };
         let mut staging = Staging {
@@ -413,7 +495,7 @@ mod tests {
             made: |_, _| {},
         };
         let released = staging.trim(10, IDLE_MS + 1);
-        assert_eq!(released, vec![4, 9, 10]);
+        assert_eq!(released.iter().map(|a| a.buffer).collect::<Vec<_>>(), [4, 9, 10]);
         assert_eq!(staging.arenas.len(), 9);
         assert!(staging.arenas[0].is_none());
         assert!(staging.arenas[4].is_none());
@@ -448,6 +530,7 @@ mod tests {
                 data: std::ptr::null_mut(),
                 used: ARENA,
                 usage: Usage { waiting: 0, sent_in, idle_since: None },
+                _card_slot: None,
             })
         };
         let mut staging = Staging {

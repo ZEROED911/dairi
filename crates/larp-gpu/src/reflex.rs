@@ -389,16 +389,65 @@ type Frame = (u64, bool);
 
 /// Frames whose token item the render thread has posted and the submit
 /// thread has not run, oldest first, and the frame the submit thread is in.
-#[derive(Default)]
 struct Submitting {
     posted: VecDeque<Frame>,
     current: Option<Frame>,
+    engine: [(u64, u64); ENGINE_FRAMES],
+    ambiguous: bool,
+    last_origin: u64,
+    last_gameplay_present: Option<(u64, Instant)>,
 }
 
 /// The render thread ends a frame only when the submit thread has made the
 /// present before last (one present is in flight), so more posted frames
 /// than this are of items that did not come to the origin event.
 const POSTED: usize = 4;
+const ENGINE_FRAMES: usize = 64;
+
+impl Default for Submitting {
+    fn default() -> Self {
+        Self {
+            posted: VecDeque::with_capacity(POSTED + 1),
+            current: None,
+            engine: [(0, 0); ENGINE_FRAMES],
+            ambiguous: false,
+            last_origin: 0,
+            last_gameplay_present: None,
+        }
+    }
+}
+
+impl Submitting {
+    fn bind_engine(&mut self, title: u64, frame: Frame) {
+        let at = title as usize % ENGINE_FRAMES;
+        if self.engine[at].1 != 0 {
+            UNMATCHED.fetch_add(1, Relaxed);
+        }
+        // After a lost origin the order alone cannot identify later posts.
+        // Keep vendor markers but refuse ambiguous engine samples.
+        self.engine[at] = (title, if !self.ambiguous && frame.1 { frame.0 } else { 0 });
+        self.last_origin = title;
+    }
+
+    fn take_engine(&mut self, title: u64, success: bool) -> Option<u64> {
+        if title == 0 {
+            return None;
+        }
+        let slot = &mut self.engine[title as usize % ENGINE_FRAMES];
+        if slot.0 != title {
+            return None;
+        }
+        // Once the latest real origin has reached Present and the render
+        // handoff is empty, the old ambiguous prefix has drained.
+        if success && self.ambiguous && self.last_origin == title && self.posted.is_empty() {
+            self.ambiguous = false;
+        }
+        if slot.1 == 0 {
+            return None;
+        }
+        Some(std::mem::take(&mut slot.1))
+    }
+}
 
 fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
     static SUBMITTING: OnceLock<Mutex<Submitting>> = OnceLock::new();
@@ -418,11 +467,9 @@ static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-/// Simulation start to present end of each frame, from the latency markers
-/// the layer passes on ([`mark`]): the session summary's
-/// `latency_avg_ms`, `latency_p99_ms` and `latency_most_ms`. The driver's
-/// own report (input sample to display) is not read: its layout is not in
-/// this tree.
+/// Bounded histogram of complete engine observations. The latency summary
+/// measures simulation start through the successful Present of the matched
+/// title frame; it does not include display scanout.
 pub(crate) struct Latency {
     /// By [`LATENCY_STEP_US`] to [`LATENCY_FINE_US`], then by
     /// [`LATENCY_COARSE_STEP_US`] to [`LATENCY_TOP_US`]; the last holds
@@ -477,15 +524,15 @@ impl Latency {
     pub(crate) fn record(&self, us: u64) {
         let at = Self::bucket(us);
         self.buckets[at].fetch_add(1, Relaxed);
-        self.count.fetch_add(1, Relaxed);
         self.sum_us.fetch_add(us, Relaxed);
         self.most_us.fetch_max(us, Relaxed);
+        self.count.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Average, 99th percentile (the top of its bucket) and longest, in
     /// microseconds; zeros with none recorded.
     pub(crate) fn summary(&self) -> [u64; 3] {
-        let count = self.count.load(Relaxed);
+        let count = self.count.load(std::sync::atomic::Ordering::Acquire);
         if count == 0 {
             return [0; 3];
         }
@@ -506,34 +553,74 @@ impl Latency {
 }
 
 static LATENCY: Latency = Latency::new();
-/// The simulation starts of the last frames, by frame number mod their count.
-static SIM_STARTS: Mutex<[(u64, Option<Instant>); 16]> = Mutex::new([(0, None); 16]);
+static SIM_STARTS: Mutex<[(u64, Option<Instant>); ENGINE_FRAMES]> = Mutex::new([(0, None); ENGINE_FRAMES]);
+static VENDOR_STARTS: Mutex<[(u64, Option<Instant>); 16]> = Mutex::new([(0, None); 16]);
+static SIMULATIONS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_FAILURES: AtomicU64 = AtomicU64::new(0);
+static UNMATCHED: AtomicU64 = AtomicU64::new(0);
+static POST_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+static GAMEPLAY: Latency = Latency::new();
+static GAMEPLAY_LONG: AtomicU64 = AtomicU64::new(0);
 
-/// A marker of frame `frame` passed on: a present end closes the frame
-/// whose simulation start was seen.
-fn note_latency(kind: Kind, frame: u64) {
-    let at = (frame % 16) as usize;
-    match kind {
-        Kind::SimulationStart => SIM_STARTS.lock().unwrap_or_else(PoisonError::into_inner)[at] = (frame, Some(Instant::now())),
-        Kind::PresentEnd => {
-            let start = {
-                let mut starts = SIM_STARTS.lock().unwrap_or_else(PoisonError::into_inner);
-                match starts[at] {
-                    (f, Some(start)) if f == frame => {
-                        starts[at].1 = None;
-                        Some(start)
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(start) = start {
-                let us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-                LATENCY.record(us);
-                recent_note(us);
+fn sim_started(frame: u64) {
+    SIMULATIONS.fetch_add(1, Relaxed);
+    SIM_STARTS.lock().unwrap_or_else(PoisonError::into_inner)[frame as usize % ENGINE_FRAMES] =
+        (frame, Some(Instant::now()));
+}
+
+/// Called after the real host Present, independent of the Reflex mode.
+/// The plane's frame token must match its origin event; repeated presents,
+/// stale slots and unsuccessful presents never manufacture a latency sample.
+pub(crate) fn observe_present(title: u64, success: bool) {
+    PRESENT_ATTEMPTS.fetch_add(1, Relaxed);
+    let now = Instant::now();
+    let (simulation, previous) = {
+        let mut state = submitting();
+        let simulation = state.take_engine(title, success);
+        // An extra present of the same title frame still belongs in the
+        // interval leading to the next base frame. A different unmatched
+        // token breaks the covered sequence.
+        let previous = if simulation.is_some()
+            || state.last_gameplay_present.is_some_and(|(last, _)| last != title)
+        {
+            state.last_gameplay_present.take()
+        } else {
+            None
+        };
+        (simulation, previous)
+    };
+    if !success {
+        PRESENT_FAILURES.fetch_add(1, Relaxed);
+        return;
+    }
+    let Some(simulation) = simulation else {
+        UNMATCHED.fetch_add(1, Relaxed);
+        return;
+    };
+    let start = {
+        let mut starts = SIM_STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = &mut starts[simulation as usize % ENGINE_FRAMES];
+        (slot.0 == simulation).then(|| slot.1.take()).flatten()
+    };
+    let Some(start) = start else {
+        UNMATCHED.fetch_add(1, Relaxed);
+        return;
+    };
+    let us = now.saturating_duration_since(start).as_micros() as u64;
+    LATENCY.record(us);
+    if let Some((prior_token, prior_time)) = previous
+        && prior_token.checked_add(1) == Some(title)
+    {
+        let dt = now.saturating_duration_since(prior_time).as_micros() as u64;
+        if dt != 0 {
+            GAMEPLAY.record(dt);
+            if dt > 100_000 {
+                GAMEPLAY_LONG.fetch_add(1, Relaxed);
             }
         }
-        _ => {}
     }
+    submitting().last_gameplay_present = Some((title, now));
 }
 
 /// [`Latency::summary`] of the session so far.
@@ -541,8 +628,62 @@ pub(crate) fn latency() -> [u64; 3] {
     LATENCY.summary()
 }
 
+pub(crate) fn coverage() -> [u64; 6] {
+    [
+        LATENCY.count.load(Relaxed),
+        SIMULATIONS.load(Relaxed),
+        PRESENT_ATTEMPTS.load(Relaxed),
+        PRESENT_FAILURES.load(Relaxed),
+        UNMATCHED.load(Relaxed),
+        POST_OVERFLOW.load(Relaxed),
+    ]
+}
+
+/// Interval-based gameplay FPS in milli-FPS, with inverse frame-time
+/// quantiles as in the existing low-FPS report.
+pub(crate) fn gameplay() -> [u64; 6] {
+    let frames = GAMEPLAY.count.load(std::sync::atomic::Ordering::Acquire);
+    let total = GAMEPLAY.sum_us.load(Relaxed);
+    if frames == 0 || total == 0 {
+        return [0; 6];
+    }
+    let inverse = |us: u64| 1_000_000_000 / us.max(1);
+    let slowest = |denominator: u64| {
+        let rank = frames - frames.div_ceil(denominator) + 1;
+        let mut seen = 0;
+        let most = GAMEPLAY.most_us.load(Relaxed);
+        let at = GAMEPLAY.buckets.iter().position(|b| {
+            seen += b.load(Relaxed);
+            seen >= rank
+        });
+        inverse(at.filter(|&at| at < LATENCY_BUCKETS - 1).map_or(most, |at| Latency::top(at).min(most)))
+    };
+    [
+        frames,
+        frames.saturating_mul(1_000_000_000) / total,
+        slowest(2),
+        slowest(100),
+        slowest(1000),
+        GAMEPLAY_LONG.load(Relaxed),
+    ]
+}
+
 fn mark(api: Backend, frame: u64, kind: Kind) {
-    note_latency(kind, frame);
+    // Preserve the driver's marker-based recent metric for the existing
+    // frame-generation controller, separately from engine observation.
+    let at = frame as usize % 16;
+    match kind {
+        Kind::SimulationStart => {
+            VENDOR_STARTS.lock().unwrap_or_else(PoisonError::into_inner)[at] = (frame, Some(Instant::now()));
+        }
+        Kind::PresentEnd => {
+            let mut starts = VENDOR_STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+            if starts[at].0 == frame && let Some(start) = starts[at].1.take() {
+                recent_note(start.elapsed().as_micros() as u64);
+            }
+        }
+        _ => {}
+    }
     let given = match api {
         Backend::Streamline => crate::streamline::marker(kind as u32, frame),
         Backend::Nvapi(api) => {
@@ -559,10 +700,10 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
-    let Some(api) = api() else { return };
+    let api = api();
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    {
+    if let Some(api) = api {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {
@@ -580,7 +721,10 @@ pub fn tick_begin() {
         LONGEST_US.fetch_max(slept, Relaxed);
     }
     TICK.store(frame, Relaxed);
-    mark(api, frame, Kind::SimulationStart);
+    sim_started(frame);
+    if let Some(api) = api {
+        mark(api, frame, Kind::SimulationStart);
+    }
 }
 
 /// The game tick [`tick_begin`] opened has returned.
@@ -615,29 +759,30 @@ pub fn frame_posted(token: u64) {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
         return;
     }
-    if !ACTIVE.load(Relaxed) {
-        return;
-    }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
     let mut submitting = submitting();
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
         submitting.posted.pop_front();
         NOT_RUN.fetch_add(1, Relaxed);
+        POST_OVERFLOW.fetch_add(1, Relaxed);
+        submitting.ambiguous = true;
     }
 }
 
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
-pub(crate) fn submit_begin() {
-    let Some(api) = api() else { return };
+pub(crate) fn submit_begin(title: u64) {
     let frame = {
         let mut submitting = submitting();
         let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
         submitting.current = Some(frame);
+        submitting.bind_engine(title, frame);
         frame.0
     };
-    mark(api, frame, Kind::SubmitStart);
+    if let Some(api) = api() {
+        mark(api, frame, Kind::SubmitStart);
+    }
 }
 
 /// Monotonic floor of presented frame tokens so Reflex + Streamline never see
@@ -700,7 +845,30 @@ pub(crate) fn line() {
 
 #[cfg(test)]
 mod latency_tests {
-    use super::Latency;
+    use super::{Latency, Submitting, ENGINE_FRAMES};
+
+    #[test]
+    fn engine_tokens_match_once_across_wrap_and_recover_after_a_drained_prefix() {
+        let mut s = Submitting::default();
+        s.bind_engine(1, (10, true));
+        s.bind_engine(1 + ENGINE_FRAMES as u64, (20, true));
+        assert_eq!(s.take_engine(1, true), None);
+        assert_eq!(s.take_engine(1 + ENGINE_FRAMES as u64, true), Some(20));
+        assert_eq!(s.take_engine(1 + ENGINE_FRAMES as u64, true), None);
+        s.ambiguous = true;
+        s.posted.push_back((30, true));
+        s.bind_engine(100, (25, true));
+        assert_eq!(s.take_engine(100, true), None);
+        assert!(s.ambiguous);
+        s.posted.pop_front();
+        s.bind_engine(101, (30, true));
+        assert_eq!(s.take_engine(101, false), None);
+        assert!(s.ambiguous);
+        assert_eq!(s.take_engine(101, true), None);
+        assert!(!s.ambiguous);
+        s.bind_engine(102, (40, true));
+        assert_eq!(s.take_engine(102, true), Some(40));
+    }
 
     #[test]
     fn latency_says_its_average_99th_percentile_and_longest() {

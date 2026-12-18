@@ -427,7 +427,7 @@ pub(crate) extern "system" fn wait(
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
         crate::stall::start();
-        crate::reflex::submit_begin();
+        crate::reflex::submit_begin(frame);
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };

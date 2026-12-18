@@ -1098,7 +1098,7 @@ struct Feature {
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
     Generated(usize),
-    Kept,
+    Kept(u64),
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -1237,7 +1237,7 @@ impl Presenting {
     fn show(&mut self, host: &Host, shown: Shown) {
         let Some(pictures) = self.pictures.clone() else { return };
         let source = match shown {
-            Shown::Kept => &pictures.kept,
+            Shown::Kept(_) => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
         // SAFETY: our swap chain.
@@ -1289,15 +1289,21 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.present(shown);
+        } else if let Shown::Kept(token) = shown {
+            crate::reflex::observe_present(token, false);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, shown: Shown) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+        let result = unsafe { self.swap_chain.Present(sync_interval, flags) };
+        if let Shown::Kept(token) = shown {
+            crate::reflex::observe_present(token, result.0 == 0);
+        }
+        crate::host::presented(result);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1310,9 +1316,9 @@ impl Presenting {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
                 }
-                Shown::Kept => {
+                Shown::Kept(token) => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    self.show(host, Shown::Kept(token));
                 }
             }
         }
@@ -1523,6 +1529,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    title_token: u64,
 ) -> bool {
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
@@ -1747,7 +1754,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        p.show(host, Shown::Kept(title_token));
         return true;
     }
     p.failures = 0;
@@ -1762,7 +1769,7 @@ pub(crate) fn present(
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back((now + step * each, Shown::Kept(title_token)));
     drop(presenting);
     WAITING.notify_one();
     true

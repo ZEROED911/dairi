@@ -1876,6 +1876,12 @@ impl SessionStats {
 /// textures the drain made itself (`crate::mips`), and DirectStorage
 /// decodes that waited for a decode slot, with the ms waited.
 fn streaming_counters() -> Vec<(&'static str, u64)> {
+    let latency = crate::reflex::latency();
+    let coverage = crate::reflex::coverage();
+    let gameplay = crate::reflex::gameplay();
+    let heap_ring_routes = crate::staging::ring_routes();
+    let heap_tail = crate::heapfeed::tail_join_totals();
+    let barrier_batches = crate::barriers::batch_counts();
     vec![
         ("mips_paced", crate::mips::paced_total()),
         ("mips_inline", crate::mips::inline_total()),
@@ -1925,9 +1931,23 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("input_poll_most_ms", INPUT_POLLS[3].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("input_poll_lock_wait_most_ms", INPUT_POLLS[4].load(Ordering::Relaxed).saturating_add(500) / 1000),
         ("input_callbacks_most_ms", INPUT_POLLS[5].load(Ordering::Relaxed).saturating_add(500) / 1000),
-        ("latency_avg_ms", crate::reflex::latency()[0].saturating_add(500) / 1000),
-        ("latency_p99_ms", crate::reflex::latency()[1].saturating_add(500) / 1000),
-        ("latency_most_ms", crate::reflex::latency()[2].saturating_add(500) / 1000),
+        ("latency_avg_ms", latency[0].saturating_add(500) / 1000),
+        ("latency_p99_ms", latency[1].saturating_add(500) / 1000),
+        ("latency_most_ms", latency[2].saturating_add(500) / 1000),
+        ("latency_available", u64::from(coverage[0] != 0)),
+        ("latency_samples", coverage[0]),
+        ("latency_simulations", coverage[1]),
+        ("latency_sim_coverage_pct", coverage[0].saturating_mul(100) / coverage[1].max(1)),
+        ("latency_present_attempts", coverage[2]),
+        ("latency_present_failures", coverage[3]),
+        ("latency_unmatched", coverage[4]),
+        ("latency_post_overflow", coverage[5]),
+        ("gameplay_intervals", gameplay[0]),
+        ("gameplay_fps_avg_milli", gameplay[1]),
+        ("gameplay_fps_med_milli", gameplay[2]),
+        ("gameplay_fps_low1_milli", gameplay[3]),
+        ("gameplay_fps_low01_milli", gameplay[4]),
+        ("gameplay_over100ms", gameplay[5]),
         ("frame_generation_slow_pauses", crate::dlssfg::slow_pauses()),
         ("frame_generation_late_pauses", crate::dlssfg::late_pauses()),
         ("frame_generation_count_switches", 0),
@@ -1970,6 +1990,11 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("queue_executes", crate::cardprofile::totals()[0]),
         ("queue_lists", crate::cardprofile::totals()[1]),
         ("barrier_calls_saved", crate::cardprofile::totals()[2]),
+        ("barrier_batch_candidates", barrier_batches[0]),
+        ("barrier_batch_accepted", barrier_batches[1]),
+        ("barrier_batch_rejected", barrier_batches[2]),
+        ("barrier_batch_gate_off", barrier_batches[3]),
+        ("barrier_batch_compute", barrier_batches[4]),
         ("shader_uav_fences_elided", larp_shader::emit::exact_lowering_totals()[0]),
         ("shader_legacy_zeros_elided", larp_shader::emit::exact_lowering_totals()[1]),
         ("shader_reciprocals_scheduled", larp_shader::emit::exact_lowering_totals()[2]),
@@ -1979,6 +2004,12 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("host_translation_budget", crate::thread_budget().translate_workers as u64),
         ("compute_submissions", crate::cardprofile::totals()[4]),
         ("heap_ring_arenas", crate::staging::card_ring_arenas()),
+        ("heap_ring_system_arenas", heap_ring_routes[0]),
+        ("heap_ring_disabled", heap_ring_routes[1]),
+        ("heap_ring_pressure", heap_ring_routes[2]),
+        ("heap_ring_unsupported", heap_ring_routes[3]),
+        ("heap_ring_busy", heap_ring_routes[4]),
+        ("heap_ring_allocation_fail", heap_ring_routes[5]),
         ("waitable_presents", WAITABLE_PRESENTS.load(Ordering::Relaxed)),
         ("waitable_timeouts", WAITABLE_TIMEOUTS.load(Ordering::Relaxed)),
         ("ui_paced", UI_PACED.load(Ordering::Relaxed)),
@@ -1987,6 +2018,8 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("heap_direct_ranges", crate::heapfeed::direct_totals()[1]),
         ("heap_direct_bytes", crate::heapfeed::direct_totals()[2]),
         ("heap_direct_batches", crate::heapfeed::direct_totals()[3]),
+        ("heap_tail_joins", heap_tail[0]),
+        ("heap_tail_bytes_saved", heap_tail[1]),
         ("heap_snapshot_expanded", HEAP_SNAPSHOT_COUNTS[0].load(Ordering::Relaxed)),
         ("heap_snapshot_reused", HEAP_SNAPSHOT_COUNTS[1].load(Ordering::Relaxed)),
         ("heap_snapshot_ranges", HEAP_SNAPSHOT_COUNTS[2].load(Ordering::Relaxed)),
@@ -2242,6 +2275,29 @@ pub(crate) fn goals_line(summary: &str) -> String {
             && let Some(n) = severe_per_min
         {
             out.push_str(&format!(" severe_per_min={n:.1}"));
+        }
+        if *goal == "instant" && get("latency_available") == Some("0") {
+            out.push_str(" latency=unavailable");
+            continue;
+        }
+        if let Some(intervals) = get("gameplay_intervals")
+            && matches!(*goal, "smooth" | "fast")
+        {
+            if intervals == "0" {
+                out.push_str(" gameplay=unavailable");
+            } else {
+                let gameplay_keys: &[&str] = if *goal == "smooth" {
+                    &["gameplay_fps_low01_milli"]
+                } else {
+                    &["gameplay_fps_avg_milli", "gameplay_fps_low1_milli"]
+                };
+                for key in gameplay_keys {
+                    if let Some(fps) = get(key).and_then(|s| s.parse::<f64>().ok()) {
+                        out.push_str(&format!(" {}={:.1}", key.trim_end_matches("_milli"), fps / 1000.0));
+                    }
+                }
+            }
+            continue;
         }
         for key in *keys {
             if let Some(v) = get(key) {
@@ -2614,9 +2670,13 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         })?;
+        let (barrier_merge, barrier_batch_source, barrier_merge_source) = crate::barriers::barrier_gate_sources();
         tracing::info!(
             async_preserved = crate::preserve_async(),
             barrier_batch = crate::barriers::barrier_batch_enabled(),
+            barrier_merge,
+            barrier_batch_source,
+            barrier_merge_source,
             early_title_signals = early_title_signals(),
             heap_ring = crate::staging::card_ring_enabled(),
             gpu_detile_wide = crate::detile_gpu::wide_enabled(),
@@ -16270,6 +16330,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        title_token: u64,
         exact_markers: bool,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
@@ -16397,7 +16458,7 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, title_token);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -16567,6 +16628,7 @@ impl Host {
                     let _sl_sync = crate::streamline::present_sync();
                     p.swap_chain.Present(sync_interval, flags)
                 };
+                crate::reflex::observe_present(title_token, present_hr.0 == 0);
                 if let Some(token) = reflex {
                     crate::reflex::present_end(token);
                 }
@@ -19255,6 +19317,11 @@ mod mips_retire_batch_tests {
 
     #[test]
     fn the_goals_line_picks_each_goal_s_keys_from_the_summary() {
+        let unavailable = super::goals_line("SESSION SUMMARY: secs=1 fps_avg=60 fps_low1=60 latency_avg_ms=0 latency_p99_ms=0 latency_available=0 gameplay_intervals=0");
+        assert!(unavailable.contains("instant latency=unavailable"));
+        assert!(unavailable.contains("fast gameplay=unavailable"));
+        let measured = super::goals_line("SESSION SUMMARY: secs=20 gameplay_intervals=4 gameplay_fps_avg_milli=30125 gameplay_fps_low1_milli=20200 latency_available=1 latency_avg_ms=40 latency_p99_ms=62");
+        assert!(measured.contains("fast gameplay_fps_avg=30.1 gameplay_fps_low1=20.2"));
         let summary = "SESSION SUMMARY: secs=600 frames=10800 fps_avg=18.0 fps_med=18.4 fps_p10=14.0 fps_low1=6.2 \
                        fps_low01=3.1 prep_ms=22.0 severe_hitches=30 limit=cpu dstorage_reads_late=900 \
                        dstorage_blocked_reads_late=12 dstorage_read_most_ms=410 dstorage_queue_most_ms=95 \
@@ -19426,6 +19493,20 @@ mod mips_retire_batch_tests {
                 "latency_avg_ms",
                 "latency_p99_ms",
                 "latency_most_ms",
+                "latency_available",
+                "latency_samples",
+                "latency_simulations",
+                "latency_sim_coverage_pct",
+                "latency_present_attempts",
+                "latency_present_failures",
+                "latency_unmatched",
+                "latency_post_overflow",
+                "gameplay_intervals",
+                "gameplay_fps_avg_milli",
+                "gameplay_fps_med_milli",
+                "gameplay_fps_low1_milli",
+                "gameplay_fps_low01_milli",
+                "gameplay_over100ms",
                 "frame_generation_slow_pauses",
                 "frame_generation_late_pauses",
                 "frame_generation_count_switches",
@@ -19468,6 +19549,11 @@ mod mips_retire_batch_tests {
                 "queue_executes",
                 "queue_lists",
                 "barrier_calls_saved",
+                "barrier_batch_candidates",
+                "barrier_batch_accepted",
+                "barrier_batch_rejected",
+                "barrier_batch_gate_off",
+                "barrier_batch_compute",
                 "shader_uav_fences_elided",
                 "shader_legacy_zeros_elided",
                 "shader_reciprocals_scheduled",
@@ -19477,6 +19563,12 @@ mod mips_retire_batch_tests {
                 "host_translation_budget",
                 "compute_submissions",
                 "heap_ring_arenas",
+                "heap_ring_system_arenas",
+                "heap_ring_disabled",
+                "heap_ring_pressure",
+                "heap_ring_unsupported",
+                "heap_ring_busy",
+                "heap_ring_allocation_fail",
                 "waitable_presents",
                 "waitable_timeouts",
                 "ui_paced",
@@ -19485,6 +19577,11 @@ mod mips_retire_batch_tests {
                 "heap_direct_ranges",
                 "heap_direct_bytes",
                 "heap_direct_batches",
+                "heap_tail_joins",
+                "heap_tail_bytes_saved",
+                "heap_snapshot_expanded",
+                "heap_snapshot_reused",
+                "heap_snapshot_ranges",
                 "commit_sweeps",
                 "frame_variance_us2",
                 "over_100ms",
