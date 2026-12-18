@@ -908,13 +908,40 @@ int main(int argc, char** argv) try {
     cmd->SetComputeRootShaderResourceView(0,data->GetGPUVirtualAddress());
     auto words=UINT(expected.size()/4);
     cmd->SetComputeRoot32BitConstant(2,words,0);
-    D3D12_RESOURCE_BARRIER barriers[2];
-    for(int i=0;i<2;i++){
+    // Explicit shader pairs in retail mode get an A/B/B/A GPU timestamp
+    // comparison. Validation runs retain their original two dispatches.
+    const bool timePair = argc == 5 && !validate;
+    ComPtr<ID3D12QueryHeap> timestamps;
+    Buffer timingReadback;
+    UINT64 tickFrequency = 0;
+    if (timePair) {
+        D3D12_QUERY_HEAP_DESC query{};
+        query.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        query.Count = 8;
+        CHECK(dev->CreateQueryHeap(&query, IID_PPV_ARGS(&timestamps)));
+        timingReadback = buffer(8 * sizeof(UINT64), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        CHECK(compute.queue->GetTimestampFrequency(&tickFrequency));
+    }
+    const int order[] = {0, 1, 1, 0};
+    for (unsigned sample = 0; sample < (timePair ? 4u : 2u); ++sample) {
+        const int i = order[sample];
         cmd->SetPipelineState(states[i].Get());
         cmd->SetComputeRootUnorderedAccessView(1,out[i]->GetGPUVirtualAddress());
+        if (timePair) cmd->EndQuery(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, sample * 2);
         cmd->Dispatch((words+63)/64,1,1);
-        barriers[i]=transition(out[i].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+        if (timePair) {
+            cmd->EndQuery(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, sample * 2 + 1);
+            D3D12_RESOURCE_BARRIER reuse{};
+            reuse.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            reuse.UAV.pResource = out[i].Get();
+            cmd->ResourceBarrier(1, &reuse);
+        }
     }
+    if (timePair) cmd->ResolveQueryData(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 8, timingReadback.Get(), 0);
+    D3D12_RESOURCE_BARRIER barriers[2] = {
+        transition(out[0].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+        transition(out[1].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)
+    };
     cmd->ResourceBarrier(2,barriers);
     compute.submit(fence.Get(),2);
     CHECK(reader.queue->Wait(fence.Get(),2));
@@ -927,6 +954,16 @@ int main(int argc, char** argv) try {
     CloseHandle(event);
     CHECK(dev->GetDeviceRemovedReason());
     if(status!=WAIT_OBJECT_0 || fence->GetCompletedValue()!=3) throw std::runtime_error("fence");
+    if (timePair) {
+        D3D12_RANGE range{0, 8 * sizeof(UINT64)};
+        CHECK(timingReadback->Map(0, &range, &mapped));
+        const auto ticks = static_cast<const UINT64*>(mapped);
+        const double us = 1e6 / static_cast<double>(tickFrequency);
+        const double reference = ((ticks[1] - ticks[0]) + (ticks[7] - ticks[6])) * us / 2;
+        const double candidate = ((ticks[3] - ticks[2]) + (ticks[5] - ticks[4])) * us / 2;
+        timingReadback->Unmap(0, &none);
+        printf("shader pair GPU reference_us=%.2f candidate_us=%.2f\n", reference, candidate);
+    }
     // Replay 28 generations, nine or ten lists per side. Never overwrite a
     // mapped stripe before the GPU has consumed the previous generation.
     constexpr unsigned generations=28, bytes=4096;

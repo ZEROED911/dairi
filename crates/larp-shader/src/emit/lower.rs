@@ -6,6 +6,9 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
+#[cfg(test)]
+thread_local! { static FUSED_EXCHANGES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -1220,6 +1223,8 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// Second pair of scratch dwords for exchanges that share group meetings.
+    exchange_second: Option<u32>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -3507,6 +3512,7 @@ impl<'a> Lower<'a> {
         let mut lds_left = LdsLeft::default();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut exchange_second = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -3680,6 +3686,18 @@ impl<'a> Lower<'a> {
             if group > 32 && crate::ir::gone_on() && !crate::ir::left(p).is_empty() {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
+            }
+            // A masked first-lane read can publish its value and presence
+            // together, sharing the group meetings. Keep the old two-word
+            // path if this would exceed the 32 KiB groupshared limit.
+            let words = 2 * group.div_ceil(64);
+            if exchange.is_some() && !own_barriers && group > 32
+                && super::shader_opt() & super::FUSED_EXCHANGE != 0
+                && s.lds_dwords.saturating_add(words) <= 8192
+                && insts().any(|i| i.name() == "v_readfirstlane_b32")
+            {
+                exchange_second = Some(s.lds_dwords);
+                s.lds_dwords += words;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -3868,6 +3886,7 @@ impl<'a> Lower<'a> {
             lane_batch: HashMap::new(),
             own_bits,
             exchange,
+            exchange_second,
             clane: None,
             pair: None,
             halves,
@@ -4413,8 +4432,7 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo);
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi);
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_two(self.cur, r_lo, r_hi);
             let c = self.cur;
             let d0 = self
                 .s
@@ -6627,6 +6645,46 @@ impl<'a> Lower<'a> {
         let result = self.s.m.load(at, ptr);
         self.group_sync(at);
         result
+    }
+
+    /// Publish two wave-uniform words before the same group meeting and
+    /// read both peer words before reusing either slot. The order of halves
+    /// is retained independently for each word, including exceptional bits.
+    fn exchange_two(&mut self, at: usize, first: V, second: V) -> ((V, V), (V, V)) {
+        let Some(second_slot) = self.exchange_second.filter(|_| !self.local) else {
+            return (self.exchange_halves(at, first), self.exchange_halves(at, second));
+        };
+        let slot = self.exchange.as_ref().unwrap().0;
+        let pair = self.exchange_pair(slot);
+        let offset = self.s.m.i32(second_slot - slot);
+        let other_pair = self.s.m.bin(at, Bin::Add, pair, offset);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let one = self.s.m.i32(1);
+        let peer = self.s.m.bin(at, Bin::Xor, half, one);
+        let lds = self.s.lds();
+        for (base, value) in [(pair, first), (other_pair, second)] {
+            let index = self.s.m.bin(at, Bin::Add, base, half);
+            let ptr = self.s.m.element(at, lds, index);
+            self.s.m.store(at, ptr, value);
+        }
+        self.group_sync(at);
+        let first_peer = self.s.m.bin(at, Bin::Add, pair, peer);
+        let first_peer = self.s.m.element(at, lds, first_peer);
+        let first_peer = self.s.m.load(at, first_peer);
+        let second_peer = self.s.m.bin(at, Bin::Add, other_pair, peer);
+        let second_peer = self.s.m.element(at, lds, second_peer);
+        let second_peer = self.s.m.load(at, second_peer);
+        self.group_sync(at);
+        let k32 = self.s.m.i32(32);
+        let upper = self.s.m.cmp(at, pred::IUGE, cl, k32);
+        #[cfg(test)]
+        FUSED_EXCHANGES.set(FUSED_EXCHANGES.get() + 1);
+        (
+            (self.s.m.select(at, upper, first_peer, first), self.s.m.select(at, upper, first, first_peer)),
+            (self.s.m.select(at, upper, second_peer, second), self.s.m.select(at, upper, second, second_peer)),
+        )
     }
 
     /// A prefix or an unmasked first-lane read needs only the lower
@@ -12221,8 +12279,7 @@ impl<'a> Lower<'a> {
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
-                        let (lo, hi) = self.exchange_halves(c, mine);
+                        let ((lo_has, hi_has), (lo, hi)) = self.exchange_two(c, has, mine);
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
@@ -16963,6 +17020,28 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn paired_first_lane_with_partial_exec_shares_group_meetings() {
+        struct Restore(Option<bool>);
+        impl Drop for Restore { fn drop(&mut self) { super::TEST_HOST_WAVE32.set(self.0); } }
+        let _restore = Restore(super::TEST_HOST_WAVE32.replace(Some(true)));
+        super::FUSED_EXCHANGES.set(0);
+        // Compute the console lane, then leave only lane 32 in EXEC.
+        let mut body = vop3(0x365, 6, 193, 128, 128).to_vec();
+        body.extend_from_slice(&vop3(0x366, 6, 193, 256 + 6, 128));
+        body.push(0x7C00_0000 | 0xC2 << 17 | 6 << 9 | 160);
+        body.push(0xBE80_0000 | 20 << 16 | 0x24 << 8 | 106);
+        body.push(vop1(0x002, 2, 256 + 6));
+        body.push(0xBE80_0000 | 126 << 16 | 0x04 << 8 | 20);
+        body.push(vop1(0x001, 0, 2));
+        let mut dxil = emit_image_load_cs_wave(image_load_2d(5, 1, 16, 1), &body, true);
+        if let Some(path) = crate::emit::validator::Validator::default_path() {
+            crate::emit::validator::Validator::load(Some(&path)).unwrap().validate(&mut dxil).unwrap();
+        }
+        assert!(super::FUSED_EXCHANGES.get() > 0, "partial EXEC must exercise the fused exchange");
+        assert!(dxil_names(&dxil).iter().any(|name| name == "dx.op.barrier"));
     }
 
     #[test]
