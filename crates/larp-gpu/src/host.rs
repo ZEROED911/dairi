@@ -7714,6 +7714,7 @@ fn coalesce_sends() -> bool {
 #[derive(Default)]
 struct PreludeSends {
     lists: Vec<Option<ID3D12CommandList>>,
+    residency_value: u64,
     /// Loaded mip handles whose upload was deferred in `lists`; notified via
     /// `crate::mips::sent` immediately after `ExecuteCommandLists`.
     mips_sent: Vec<u64>,
@@ -7730,7 +7731,8 @@ impl PreludeSends {
         self.lists.is_empty()
     }
 
-    fn push(&mut self, list: ID3D12CommandList) {
+    fn push(&mut self, list: ID3D12CommandList, residency_value: u64) {
+        self.residency_value = self.residency_value.max(residency_value);
         self.lists.push(Some(list));
     }
 
@@ -7749,6 +7751,7 @@ impl PreludeSends {
     }
 
     fn finish(&mut self, host: &Host) {
+        self.residency_value = 0;
         if let Some(scatter) = self.heap_scatter.take() {
             scatter.signal(host);
         }
@@ -8354,9 +8357,9 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     if let Some(batch) = coalesce {
-                        batch.push(list.cast()?);
+                        batch.push(list.cast()?, 0);
                     } else {
-                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        crate::residency::execute_known(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)], 0);
                     }
                     Ok(())
                 })?;
@@ -8517,10 +8520,10 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 list.Close()?;
                 if let Some(batch) = prelude {
-                    batch.push(list.cast()?);
+                    batch.push(list.cast()?, 0);
                     batch.heap_scatter = Some(scatter);
                 } else {
-                    crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                    crate::residency::execute_known(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)], 0);
                     scatter.signal(self);
                 }
                 Ok(())
@@ -8600,7 +8603,7 @@ impl Host {
                     counts[2 * copy.class as usize + 1] += len;
                 });
                 list.Close()?;
-                crate::residency::execute(&self.copy_queue, &[Some((*list).clone())]);
+                crate::residency::execute_known(&self.copy_queue, &[Some((*list).clone())], 0);
                 Ok(())
             })
         };
@@ -8768,6 +8771,7 @@ impl Host {
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
+            let residency_value = crate::residency::required_for(textures.iter().map(|(_, texture)| *texture));
             let ahead = coalesce.is_none();
             crate::cardzones::layer(&list, ahead, "layer: texture uploads");
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
@@ -8809,9 +8813,9 @@ impl Host {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
                         if let Some(batch) = coalesce.as_deref_mut() {
-                            batch.push(list.cast()?);
+                            batch.push(list.cast()?, residency_value);
                         } else {
-                            crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                            crate::residency::execute_known(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)], residency_value);
                         }
                         Ok(())
                     })?;
@@ -8953,6 +8957,7 @@ impl Host {
                 }
             }
         }
+        let residency_value = crate::residency::required_for(seen.iter().map(|texture| &texture.texture));
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -9107,9 +9112,9 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     if let Some(batch) = coalesce.as_deref_mut() {
-                        batch.push(list.cast()?);
+                        batch.push(list.cast()?, residency_value);
                     } else {
-                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        crate::residency::execute_known(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)], residency_value);
                     }
                     Ok(())
                 })?;
@@ -9217,6 +9222,7 @@ impl Host {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
         crate::cardzones::layer(&list, ahead, "layer: uploads into texture objects");
+        let residency_value = crate::residency::required_for(uploads.iter().map(|u| &u.host.texture));
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints
         // inside them.
@@ -9252,9 +9258,9 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     if let Some(batch) = coalesce {
-                        batch.push(list.cast()?);
+                        batch.push(list.cast()?, residency_value);
                     } else {
-                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        crate::residency::execute_known(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)], residency_value);
                     }
                     Ok(())
                 })?;
@@ -9477,7 +9483,7 @@ impl Host {
         crate::cardzones::layers_flush_prepended(self, crate::queues::GRAPHICS);
         crate::submitzones::host(|| {
             // SAFETY: closed lists and our graphics queue.
-            unsafe { crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &prelude.lists) };
+            unsafe { crate::residency::execute_known(&self.queues[crate::queues::GRAPHICS], &prelude.lists, prelude.residency_value) };
         });
         prelude.lists.clear();
         self.card_sent(crate::queues::GRAPHICS);
@@ -9698,7 +9704,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        crate::residency::execute_known(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)], 0);
                         Ok(())
                     })?;
                     Ok(())
@@ -9735,7 +9741,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        crate::residency::execute_known(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)], 0);
                         Ok(())
                     })?;
                     Ok(())
@@ -10145,7 +10151,7 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
-                crate::residency::execute(graphics, &lists);
+                crate::residency::execute_known(graphics, &lists, 0);
                 graphics.Signal(&fence, sent)?;
                 {
                     let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -10589,7 +10595,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                    crate::residency::execute_known(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)], 0);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
@@ -10697,6 +10703,29 @@ impl Host {
         Ok(value)
     }
 
+    /// Closed program and whole-texture copy recordings prove their
+    /// complete bindings. A batch containing any additional native list
+    /// must use the full gate unless the helper supplies its own value.
+    pub(crate) fn closed_residency(runs: &[&HostList], lists: &[Option<ID3D12CommandList>]) -> Option<u64> {
+        if !crate::residency::precise_waits() || runs.len() != lists.len()
+            || !runs.iter().zip(lists).all(|(run, list)| {
+                (run.replay.is_some() || run.program_replay.is_some())
+                    && list.as_ref().is_some_and(|list| list.as_raw() == run.list.as_raw())
+            })
+        {
+            return None;
+        }
+        if !crate::residency::pending() {
+            return Some(0);
+        }
+        let mut value = 0;
+        for run in runs {
+            let named = run.named.lock().unwrap_or_else(|e| e.into_inner());
+            value = value.max(crate::residency::required_for(named.values().map(|n| &n._copy.texture)));
+        }
+        Some(value)
+    }
+
     /// Sends a submission's `lists` to host queue `queue` and signals its
     /// fence behind them: the value. Counted as sent beside the other
     /// queue's work where that queue has work the card may still run that
@@ -10706,13 +10735,14 @@ impl Host {
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
+        residency_value: Option<u64>,
     ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            unsafe { crate::residency::execute(&self.queues[queue], lists) };
+            unsafe { crate::residency::execute_scoped(&self.queues[queue], lists, residency_value) };
         }
         #[cfg(not(feature = "diagnostics"))]
         if !lists.is_empty() { crate::queues::sent(queue, false); }
@@ -10743,6 +10773,7 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
+        residency_value: Option<u64>,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let actions = plan_group_actions(ends);
         let mut marks = Vec::with_capacity(ends.len());
@@ -10752,7 +10783,7 @@ impl Host {
                 GroupAction::ExecuteAndSignal(a, b) => {
                     crate::cardzones::sending(self, queue);
                     // SAFETY: closed lists and our queue.
-                    unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) };
+                    unsafe { crate::residency::execute_scoped(&self.queues[queue], &lists[a..b], residency_value) };
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;
@@ -10767,7 +10798,7 @@ impl Host {
                 }
             }
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let last = self.send_lists(submitted, queue, &lists[start..], residency_value)?;
         Ok((marks, last))
     }
 
@@ -11853,6 +11884,9 @@ impl Host {
         } else {
             None
         };
+        let residency_value = Self::closed_residency(runs, &lists).map(|value| {
+            value.max(prelude_sends.as_ref().map_or(0, |prelude| prelude.residency_value))
+        });
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -11880,7 +11914,7 @@ impl Host {
                 // Skipping this wait on `own` lets a 0.05 ms Present finish and
                 // reset/free copy-queue allocators & buffers mid-DMA (0x887A0006).
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &ends, residency_value)
             });
             cut_executed.fire();
             self.card_sent(queue);
@@ -11982,7 +12016,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, residency_value).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });

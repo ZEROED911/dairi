@@ -1878,7 +1878,16 @@ impl HostHeap {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let kept = make(view, self.cpu(index));
+        debug_assert!(index >= self.dynamic_base);
+        // Single slots are reserved by State::single and stay owned by the
+        // recording until its final fence. Reusing the title-slot publication
+        // path here needlessly waits for paging on the recording thread.
+        let slot = if crate::residency::precise_waits() {
+            crate::residency::Slot::Staged
+        } else {
+            crate::residency::Slot::InPlace
+        };
+        let kept = make_inner(view, self.cpu(index), slot).map(|(kept, shift, _)| (kept, shift));
         let stand_in = if kept.is_none() { neutral_for(view, self.cpu(index)) } else { None };
         self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
         let kept = kept.map(|k| k.0);

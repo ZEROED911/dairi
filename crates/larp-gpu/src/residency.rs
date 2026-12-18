@@ -215,14 +215,54 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
 /// The lists must be closed, valid for this queue, and their resources
 /// kept alive until the GPU completes the batch.
 pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
-    gate(queue);
-    // SAFETY: the caller meets ExecuteCommandLists' requirements.
+    unsafe { execute_scoped(queue, lists, None) };
+}
+
+pub(crate) fn pending() -> bool {
+    PENDING.load(Ordering::Acquire) != 0
+}
+
+pub(crate) fn precise_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_PRECISE_RESIDENCY"))
+}
+
+/// The highest paging value of the explicitly named textures. A known
+/// buffer-only list has value zero. Call after acquiring all its resources.
+pub(crate) fn required_for<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> u64 {
+    if !precise_waits() || PENDING.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let Some(fence) = FENCE_FOR_WAITS.get() else { return 0 };
+    if resident_without_lock(fence) {
+        return 0;
+    }
+    let keys: crate::host::FastSet<_> = resources.into_iter().map(|r| r.as_raw() as usize).collect();
+    let mut retired = Vec::new();
+    let mut p = paging();
+    prune(&mut p, &mut retired);
+    p.pending.iter().rev().find(|e| keys.contains(&(e.resource.as_raw() as usize)))
+        .map_or(0, |e| e.value)
+}
+
+/// Execute a layer-owned list with an exhaustive residency requirement.
+/// The caller must keep every resource alive and include all textures used
+/// by the list (including through descriptors and copies).
+pub(crate) unsafe fn execute_known(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>], required: u64) {
+    unsafe { execute_scoped(queue, lists, Some(required)) };
+}
+
+/// A supplied value must cover every pageable texture referenced by the lists.
+/// Unknown submissions retain the full paging gate.
+pub(crate) unsafe fn execute_scoped(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>], required: Option<u64>) {
+    gate(queue, if precise_waits() { required } else { None });
     unsafe { queue.ExecuteCommandLists(lists) };
     crate::cardprofile::executed(lists.len());
 }
 
-fn gate(queue: &ID3D12CommandQueue) {
-    if PENDING.load(Ordering::Acquire) == 0 {
+fn gate(queue: &ID3D12CommandQueue, required: Option<u64>) {
+    if required.is_some_and(|value| COMPLETED.load(Ordering::Acquire) >= value)
+        || PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
     let Some(fence) = FENCE_FOR_WAITS.get() else { return };
@@ -233,7 +273,9 @@ fn gate(queue: &ID3D12CommandQueue) {
     let key = queue.as_raw() as usize;
     let mut p = paging();
     prune(&mut p, &mut retired);
-    let highest = p.pending.last().map(|e| e.value);
+    let highest = required.or_else(|| p.pending.last().map(|e| e.value))
+        .filter(|&value| value > COMPLETED.load(Ordering::Acquire));
+    let previous = p.waited.iter().find(|(q, _)| *q == key).map(|(_, value)| *value);
     let Some(value) = wait_needed(&mut p.waited, key, highest) else { return };
     // SAFETY: our queue and our fence. One wait covers every texture
     // pending: the fence reaches `value` only after every value before it.
@@ -242,7 +284,13 @@ fn gate(queue: &ID3D12CommandQueue) {
             ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
         }
         Err(err) => {
-            // Never submit a reference to memory that is still being paged in.
+            // The failed queue wait must never be visible as a successful
+            // gate to another submitter while this thread waits on the CPU.
+            if let Some(previous) = previous {
+                p.waited.iter_mut().find(|(q, _)| *q == key).unwrap().1 = previous;
+            } else {
+                p.waited.retain(|(q, _)| *q != key);
+            }
             drop(p);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
@@ -360,6 +408,123 @@ pub(crate) fn async_counts() -> [u64; 4] {
 /// of pending textures that did not wait (`residency_waits_spared`).
 pub(crate) fn waits() -> [u64; 5] {
     [3, 2, 4, 5, 6].map(|i| ASYNC_COUNTS[i].load(Ordering::Relaxed))
+}
+
+// Isolated native replay: delay the paging timeline deterministically, then
+// verify independent buffer work and each queue's exact residency dependency.
+#[cfg(test)]
+pub(crate) fn prove_precise_waits(device: &ID3D12Device) {
+    use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+
+    fn reached(fence: &ID3D12Fence, value: u64) -> bool {
+        let start = Instant::now();
+        while unsafe { fence.GetCompletedValue() } < value {
+            if start.elapsed() >= Duration::from_secs(5) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    assert!(precise_waits());
+    unsafe {
+        let info: ID3D12InfoQueue = device.cast().unwrap();
+        info.ClearStoredMessages();
+        let make = |heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state| {
+            let mut out: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES {
+                Type: heap,
+                CreationNodeMask: 1,
+                VisibleNodeMask: 1,
+                ..Default::default()
+            }, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut out).unwrap();
+            out.unwrap()
+        };
+        let image = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let first = make(D3D12_HEAP_TYPE_DEFAULT, &image, D3D12_RESOURCE_STATE_COMMON);
+        let second = make(D3D12_HEAP_TYPE_DEFAULT, &image, D3D12_RESOURCE_STATE_COMMON);
+        let paging_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        FENCE_FOR_WAITS.set(paging_fence.clone()).unwrap();
+        {
+            let mut p = paging();
+            p.pending.push(Pending { resource: first.clone(), value: 1 });
+            p.pending.push(Pending { resource: second.clone(), value: 2 });
+        }
+        HIGHEST.store(2, Ordering::Release);
+        PENDING.store(2, Ordering::Release);
+        assert_eq!(required_for([&first]), 1);
+        assert_eq!(required_for([&first, &second]), 2);
+        assert_eq!(required_for([]), 0);
+        settle_for(Slot::Staged, &first);
+        assert_eq!(waits()[1], 0);
+
+        let queue = |ty| device.CreateCommandQueue::<ID3D12CommandQueue>(
+            &D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }).unwrap();
+        let direct = queue(D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let compute = queue(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        let done: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let compute_done: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let buffer = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let upload = make(D3D12_HEAP_TYPE_UPLOAD, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let readback = make(D3D12_HEAP_TYPE_READBACK, &buffer, D3D12_RESOURCE_STATE_COPY_DEST);
+        let data: Vec<u8> = (0..4096).map(|i| (i * 31) as u8).collect();
+        let mut mapped = std::ptr::null_mut();
+        upload.Map(0, None, Some(&mut mapped)).unwrap();
+        std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.cast(), data.len());
+        upload.Unmap(0, None);
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+        list.CopyBufferRegion(&readback, 0, &upload, 0, 4096);
+        list.Close().unwrap();
+        execute_known(&direct, &[Some(list.cast().unwrap())], 0);
+        direct.Signal(&done, 1).unwrap();
+        if !reached(&done, 1) {
+            paging_fence.Signal(2).unwrap();
+            panic!("independent copy was blocked by texture paging");
+        }
+        readback.Map(0, None, Some(&mut mapped)).unwrap();
+        assert_eq!(std::slice::from_raw_parts(mapped.cast::<u8>(), data.len()), data);
+        readback.Unmap(0, None);
+
+        gate(&direct, Some(required_for([&first])));
+        direct.Signal(&done, 2).unwrap();
+        gate(&compute, Some(required_for([&second])));
+        compute.Signal(&compute_done, 1).unwrap();
+        assert_eq!(done.GetCompletedValue(), 1);
+        assert_eq!(compute_done.GetCompletedValue(), 0);
+        paging_fence.Signal(1).unwrap();
+        if !reached(&done, 2) {
+            paging_fence.Signal(2).unwrap();
+            panic!("direct queue waited for unrelated texture");
+        }
+        assert_eq!(compute_done.GetCompletedValue(), 0);
+        paging_fence.Signal(2).unwrap();
+        assert!(reached(&compute_done, 1));
+        assert_eq!(required_for([&first, &second]), 0);
+        assert_eq!(waits()[0], 2);
+        assert_eq!(info.GetNumStoredMessages(), 0);
+        assert!(device.GetDeviceRemovedReason().is_ok());
+    }
 }
 
 #[cfg(test)]

@@ -355,6 +355,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "isolated delayed-residency replay with GPU validation"]
+    fn prove_precise_residency() {
+        crate::residency::prove_precise_waits(&choose_device());
+    }
+
+    #[test]
     #[ignore = "native D3D12 fed-heap benchmark"]
     fn bench_native_mapped_feed() {
         crate::host::wait_test_support::DEVICE.set(choose_device()).unwrap();
@@ -872,6 +878,9 @@ mod tests {
             let parts = prepare(eligible, target);
             let elapsed = start.elapsed();
             let list = parts.0[0].host();
+            let native = [Some(list.list.cast().unwrap())];
+            assert_eq!(crate::host::Host::closed_residency(&[list], &native).is_some(),
+                list.program_replay.is_some() && crate::residency::precise_waits());
             let result = (list.list.as_raw(), list.program_replay.is_some(), elapsed);
             execute(parts); result
         };
