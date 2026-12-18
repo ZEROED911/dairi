@@ -320,3 +320,36 @@ fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
         assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
     }
 }
+
+#[test]
+fn forwarding_phis_follow_late_substitutions_through_long_join_chains() {
+    let chain = 4096u32;
+    let mut blocks = vec![Block {
+        offset: 0,
+        preds: Vec::new(),
+        phis: (0..chain).map(|i| Phi {
+            reg: Reg::S(0),
+            value: Value(i),
+            args: vec![Value(i + 1), Value(chain)],
+        }).collect(),
+        insts: Vec::new(),
+        exit: Exit::End,
+    }];
+    // A real merge must survive, with both original distinct inputs.
+    blocks[0].phis.push(Phi {
+        reg: Reg::S(1),
+        value: Value(chain + 2),
+        args: vec![Value(0), Value(chain + 1)],
+    });
+    // A cyclic forwarding phi with only an external input resolves too.
+    blocks[0].phis.push(Phi {
+        reg: Reg::S(2),
+        value: Value(chain + 3),
+        args: vec![Value(chain + 3), Value(0)],
+    });
+    remove_trivial_phis(&mut blocks, chain + 4);
+    assert_eq!(blocks[0].phis, vec![Phi {
+        reg: Reg::S(1), value: Value(chain + 2),
+        args: vec![Value(chain), Value(chain + 1)],
+    }]);
+}

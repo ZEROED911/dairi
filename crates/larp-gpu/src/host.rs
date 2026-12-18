@@ -2570,15 +2570,16 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
-        let mut device: Option<ID3D12Device> = None;
         #[cfg(test)]
-        if let Some(chosen) = wait_test_support::DEVICE.get() {
-            device = Some(chosen.clone());
-        }
-        if device.is_none() {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-        }
-        let device = device.ok_or_else(windows::core::Error::empty)?;
+        let chosen = wait_test_support::DEVICE.get().cloned();
+        #[cfg(not(test))]
+        let chosen: Option<ID3D12Device> = None;
+        let device = if let Some(chosen) = chosen {
+            enhanced_barriers(&chosen)?;
+            chosen
+        } else {
+            create_compatible_device()?
+        };
         // Before any swap chain is made (skip Streamline in offline probe or when Intel XeSS FG is requested).
         if !offline && !crate::xefg::on() {
             crate::streamline::init(&device);
@@ -2587,7 +2588,6 @@ fn create() -> windows::core::Result<Host> {
         if !offline {
             crate::aftermath::initialize(&device);
         }
-        enhanced_barriers(&device)?;
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -2689,6 +2689,56 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             gpu_upload_supported,
         })
+    }
+}
+
+/// Respect the default Windows adapter if it can run the layer. On hybrid
+/// systems the default may lack enhanced barriers even with a compatible
+/// discrete adapter installed. Consider hardware in high-performance order
+/// only after that default has failed the actual device/command-list probes.
+fn create_compatible_device() -> windows::core::Result<ID3D12Device> {
+    // SAFETY: device/factory creation and their capability queries.
+    unsafe {
+        let mut default = None;
+        let failure = match D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut default)
+            .and_then(|()| default.ok_or_else(windows::core::Error::empty))
+            .and_then(|device| {
+                enhanced_barriers(&device)?;
+                Ok(device)
+            })
+        {
+            Ok(device) => return Ok(device),
+            Err(error) => error,
+        };
+        if !crate::enabled_by_default("DAIRI_ADAPTER_FALLBACK") {
+            return Err(failure);
+        }
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return Err(failure);
+        };
+        let preferred = factory.cast::<IDXGIFactory6>().ok();
+        for index in 0.. {
+            let adapter: windows::core::Result<IDXGIAdapter1> = match &preferred {
+                Some(factory) => factory.EnumAdapterByGpuPreference(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE),
+                None => factory.EnumAdapters1(index),
+            };
+            let Ok(adapter) = adapter else { break };
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let mut device = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                continue;
+            }
+            let Some(device) = device else { continue };
+            if enhanced_barriers(&device).is_ok() {
+                tracing::info!(vendor = desc.VendorId, device = desc.DeviceId,
+                    "host device: selected compatible hardware adapter after the default failed");
+                return Ok(device);
+            }
+        }
+        Err(failure)
     }
 }
 

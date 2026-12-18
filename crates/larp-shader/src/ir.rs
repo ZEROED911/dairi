@@ -2081,23 +2081,35 @@ fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
     }
     let mut live_in = vec![empty; blocks.len()];
     let mut live_out = vec![empty; blocks.len()];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in order.iter().rev() {
-            let mut out = empty;
-            for s in blocks[b].exit.successors() {
-                for (o, i) in out.iter_mut().zip(&live_in[s]) {
-                    *o |= i;
+    // Seed in backward CFG order, then revisit only predecessors whose
+    // successor's live-in mask actually grew. Unreachable blocks retain
+    // their empty masks, just as in the ordered fixed-point solver.
+    let mut reachable = vec![false; blocks.len()];
+    for &b in order {
+        reachable[b] = true;
+    }
+    let mut queued = reachable.clone();
+    let mut pending: std::collections::VecDeque<_> = order.iter().rev().copied().collect();
+    while let Some(b) = pending.pop_front() {
+        queued[b] = false;
+        let mut out = empty;
+        for s in blocks[b].exit.successors() {
+            for (o, i) in out.iter_mut().zip(&live_in[s]) {
+                *o |= i;
+            }
+        }
+        let mut inn = empty;
+        for w in 0..inn.len() {
+            inn[w] = uses[b][w] | out[w] & !defs[b][w];
+        }
+        live_out[b] = out;
+        if inn != live_in[b] {
+            live_in[b] = inn;
+            for &p in &blocks[b].preds {
+                if reachable[p] && !queued[p] {
+                    queued[p] = true;
+                    pending.push_back(p);
                 }
-            }
-            let mut inn = empty;
-            for w in 0..inn.len() {
-                inn[w] = uses[b][w] | out[w] & !defs[b][w];
-            }
-            if inn != live_in[b] || out != live_out[b] {
-                (live_in[b], live_out[b]) = (inn, out);
-                changed = true;
             }
         }
     }
@@ -2107,45 +2119,81 @@ fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
 /// Phis are placed for every live register at every join; those whose
 /// arguments are all one value (or the phi itself) are replaced by it.
 fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
-    let mut replaced: Vec<Value> = (0..values).map(Value).collect();
-    let find = |replaced: &[Value], mut v: Value| {
+    use std::collections::{HashMap, VecDeque};
+
+    fn find(replaced: &mut [Value], mut v: Value) -> Value {
         while replaced[v.0 as usize] != v {
-            v = replaced[v.0 as usize];
+            // Path halving keeps long chains of forwarding phis cheap.
+            let parent = replaced[v.0 as usize];
+            let grandparent = replaced[parent.0 as usize];
+            replaced[v.0 as usize] = grandparent;
+            v = grandparent;
         }
         v
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in blocks.iter_mut() {
-            block.phis.retain(|phi| {
-                let mut only = None;
-                for &a in &phi.args {
-                    let a = find(&replaced, a);
-                    if a == phi.value || Some(a) == only {
-                        continue;
-                    }
-                    if only.is_some() {
-                        return true;
-                    }
-                    only = Some(a);
+    }
+
+    let mut replaced: Vec<Value> = (0..values).map(Value).collect();
+    // Only values feeding phis need reverse edges. Keep the storage sparse
+    // for large straight-line programs with few joins.
+    let mut users: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    let mut pending = VecDeque::new();
+    let mut queued = vec![false; values as usize];
+    for (b, block) in blocks.iter().enumerate() {
+        for (i, phi) in block.phis.iter().enumerate() {
+            for &arg in &phi.args {
+                if arg != phi.value {
+                    users.entry(arg).or_default().push((b, i));
                 }
-                let Some(v) = only else { return true };
-                replaced[phi.value.0 as usize] = v;
-                changed = true;
-                false
-            });
+            }
+            pending.push_back((b, i));
+            queued[phi.value.0 as usize] = true;
+        }
+    }
+    while let Some((b, i)) = pending.pop_front() {
+        let phi = &blocks[b].phis[i];
+        let id = phi.value.0 as usize;
+        queued[id] = false;
+        if replaced[id] != phi.value {
+            continue;
+        }
+        let mut inputs = phi.args.iter().copied()
+            .map(|arg| find(&mut replaced, arg))
+            .filter(|&arg| arg != phi.value);
+        let Some(only) = inputs.next() else { continue };
+        if inputs.any(|arg| arg != only) {
+            continue;
+        }
+        replaced[id] = only;
+        // The root changed. Every phi using it may have become trivial.
+        // Move the reverse edges to the new root for future substitutions.
+        if let Some(affected) = users.remove(&phi.value) {
+            let next = users.entry(only).or_default();
+            for (b, i) in affected {
+                let user = blocks[b].phis[i].value;
+                let j = user.0 as usize;
+                if replaced[j] != user {
+                    continue;
+                }
+                if !queued[j] {
+                    queued[j] = true;
+                    pending.push_back((b, i));
+                }
+                if user != only {
+                    next.push((b, i));
+                }
+            }
         }
     }
     for block in blocks {
+        block.phis.retain(|phi| replaced[phi.value.0 as usize] == phi.value);
         for phi in &mut block.phis {
             for a in &mut phi.args {
-                *a = find(&replaced, *a);
+                *a = find(&mut replaced, *a);
             }
         }
         for inst in &mut block.insts {
             for (_, v) in &mut inst.reads {
-                *v = find(&replaced, *v);
+                *v = find(&mut replaced, *v);
             }
         }
     }

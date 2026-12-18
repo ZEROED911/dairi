@@ -45,9 +45,10 @@ pub(crate) fn counts() -> (u64, u64) {
 
 /// Probes the host D3D12 device so view-heap limits and host wave width
 /// match `larp run` before offline cache warming (`prepare-shaders`).
-pub fn prepare_host_for_cache() {
-    let _ = crate::host::host();
+pub fn prepare_host_for_cache() -> Result<(), String> {
+    crate::host::host().ok_or_else(|| "no compatible D3D12 device for the gameplay shader cache".to_owned())?;
     crate::descriptor::host::probe_view_limit();
+    Ok(())
 }
 
 /// Translates `container` through the disk shader cache using the exact same
@@ -393,12 +394,12 @@ fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<Hos
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
 /// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
+/// translation out. Retain the freshly translated object until cache publication.
 struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
-    ran: AtomicBool,
+    fresh: std::sync::Mutex<Option<HostShader>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -410,10 +411,11 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
         let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+        let encoded = encode(&shader);
+        *self.fresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(encoded)
     }
 }
 
@@ -442,24 +444,24 @@ fn cached(
     let converter = Translate {
         id,
         translate,
-        ran: AtomicBool::new(false),
+        fresh: std::sync::Mutex::new(None),
     };
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
+        if let Some(shader) = converter.fresh.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: translated and cached");
+            return Ok(shader);
+        }
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
             std::fs::read(&path).ok().and_then(|b| decode(&b))
         };
         if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
+            HITS.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: from the cache");
             return Ok(shader);
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");

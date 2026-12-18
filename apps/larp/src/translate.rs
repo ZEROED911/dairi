@@ -1009,7 +1009,7 @@ pub fn prepare_shaders(
     // Offline shader pre-warm only needs adapter/wave/tier probes; skip Streamline,
     // Aftermath, PIX capture, and gameplay DRED hooks (#988).
     larp_gpu::set_offline_probe(true);
-    larp_hle::modules::d3d12x::prepare_host_for_cache();
+    larp_hle::modules::d3d12x::prepare_host_for_cache().map_err(anyhow::Error::msg)?;
     let mut device = open_host(pipelines, Host::new)?.map(|h| (h, host::stub_ps()));
 
     println!("cache_dir    {}", cache_dir.display());

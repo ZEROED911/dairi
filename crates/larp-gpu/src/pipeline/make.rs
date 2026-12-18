@@ -2028,6 +2028,29 @@ enum Work {
     Shader { shader: Arc<Shader>, key: usize, quad: bool },
 }
 
+/// Tail translations discovered once when the ordinary cold window runs
+/// out of work. A shader shared by thousands of variants occupies one entry.
+#[derive(Default)]
+struct ColdStages {
+    seen: BTreeSet<usize>,
+    pending: VecDeque<(Arc<Shader>, usize, bool)>,
+}
+
+impl ColdStages {
+    fn add(&mut self, pipeline: &Pending) {
+        for (shader, key) in pipeline.shaders.iter().zip(pipeline.stage_keys()) {
+            if !matches!(shader.stage, "compute" | "vertex" | "pixel" | "mesh") {
+                continue;
+            }
+            let quad = key & 1 != 0;
+            let translated = if quad { shader.quad.get().is_some() } else { shader.translated.get().is_some() };
+            if !translated && self.seen.insert(key) {
+                self.pending.push_back((shader.clone(), key, quad));
+            }
+        }
+    }
+}
+
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few.
@@ -2049,6 +2072,7 @@ struct Queue {
     compiling: Vec<(usize, usize)>,
     preparing: BTreeSet<usize>,
     failed_preparation: BTreeSet<usize>,
+    cold_stages: Option<ColdStages>,
 }
 
 impl Queue {
@@ -2064,6 +2088,7 @@ impl Queue {
             compiling: Vec::new(),
             preparing: BTreeSet::new(),
             failed_preparation: BTreeSet::new(),
+            cold_stages: None,
         }
     }
 
@@ -2080,6 +2105,9 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
+        if let Some(stages) = &mut self.cold_stages {
+            stages.add(p);
+        }
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if p.computes() {
@@ -2139,8 +2167,34 @@ impl Queue {
     /// Ready PSOs remain eligible in the same worker pool.
     fn pop_cold(&mut self, worker: usize) -> Option<Work> {
         if let Some(pending) = self.pop_requested(worker) { return Some(Work::Pipeline(pending)); }
-        self.pop_cold_range(worker, 0, GRAPHICS_SCAN)
-            .or_else(|| self.pop_cold_range(worker, GRAPHICS_SCAN, usize::MAX))
+        if let Some(work) = self.pop_cold_range(worker, 0, GRAPHICS_SCAN) {
+            return Some(work);
+        }
+        static INDEXED: OnceLock<bool> = OnceLock::new();
+        if *INDEXED.get_or_init(|| crate::enabled_by_default("DAIRI_PIPELINE_COLD_INDEX")) {
+            let stages = self.cold_stages.get_or_insert_with(|| {
+                let mut stages = ColdStages::default();
+                for lane in [&self.compute_queued, &self.preload_drawn, &self.preload_shadows,
+                    &self.preload_other, &self.queued]
+                {
+                    for p in lane.iter().skip(GRAPHICS_SCAN) {
+                        if p.queue_state.load(Ordering::Relaxed) == QUEUED {
+                            stages.add(p);
+                        }
+                    }
+                }
+                stages
+            });
+            while let Some((shader, key, quad)) = stages.pending.pop_front() {
+                let translated = if quad { shader.quad.get().is_some() } else { shader.translated.get().is_some() };
+                if !translated && !self.failed_preparation.contains(&key) && self.preparing.insert(key) {
+                    return Some(Work::Shader { shader, key, quad });
+                }
+            }
+        }
+        // With no pending tail translations, a PSO outside the normal
+        // window can still be ready. Keep the existing ready-work search.
+        self.pop_cold_range(worker, GRAPHICS_SCAN, usize::MAX)
     }
 
     /// Only look beyond the normal window when no worker can claim useful
@@ -2337,6 +2391,9 @@ fn next(worker: usize, steady: usize) -> Work {
         }
         let cold = bulk && LISTED_QUEUED.load(Ordering::Acquire) && super::manifest::initially_empty()
             && *PRETRANSLATE.get_or_init(|| crate::enabled_by_default("DAIRI_PIPELINE_PRETRANSLATE"));
+        if !cold && queue.cold_stages.is_some() {
+            queue.cold_stages = None;
+        }
         let work = if cold {
             queue.pop_cold(worker)
         } else if bulk || lane == WorkerLane::All {
@@ -3067,6 +3124,14 @@ mod tests {
         assert!(Arc::ptr_eq(&shader, &common));
         let Some(Work::Shader { shader, .. }) = queue.pop_cold(1) else { panic!() };
         assert!(Arc::ptr_eq(&shader, &independent));
+        // More cold variants can arrive after the first tail traversal.
+        let late = Arc::new(Shader { stage: "compute", hash: "late".into(), cull: false,
+            container: Vec::new(), builder_spilled: OnceLock::new(), translated: OnceLock::new(),
+            unreplaced: OnceLock::new(), quad: OnceLock::new() });
+        let pending = Arc::new(Pending::new(vec![late.clone()], None));
+        assert_eq!(queue.push(&pending, QUEUED), Some(true));
+        let Some(Work::Shader { shader, .. }) = queue.pop_cold(2) else { panic!() };
+        assert!(Arc::ptr_eq(&shader, &late));
         assert!(queue.pop_cold(2).is_none());
     }
 
