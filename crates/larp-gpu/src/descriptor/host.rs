@@ -242,6 +242,7 @@ struct DirtyState {
 struct DirtySlots {
     bits: Box<[std::sync::atomic::AtomicU64]>,
     has_any: std::sync::atomic::AtomicBool,
+    revision: std::sync::atomic::AtomicU64,
     dirty: Mutex<DirtyState>,
 }
 
@@ -251,6 +252,7 @@ impl DirtySlots {
         Self {
             bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             has_any: std::sync::atomic::AtomicBool::new(false),
+            revision: std::sync::atomic::AtomicU64::new(0),
             dirty: Mutex::default(),
         }
     }
@@ -263,17 +265,20 @@ impl DirtySlots {
             let bit = 1u64 << (index & 63);
             let prev = slot.fetch_or(bit, AcqRel);
             if prev != 0 {
+                self.revision.fetch_add(1, Release);
                 // Word is already recorded in `dirty.words`: lock-free fast path!
                 return;
             }
             let mut state = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
             state.words.push(word as u32);
             self.has_any.store(true, Release);
+            self.revision.fetch_add(1, Release);
             return;
         }
         let mut state = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
         state.overflow.insert(index);
         self.has_any.store(true, Release);
+        self.revision.fetch_add(1, Release);
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
@@ -1730,6 +1735,12 @@ impl HostHeap {
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         self.changed.take_all()
+    }
+
+    /// A recorder sees the revision even if another recorder consumed the bits.
+    pub(crate) fn buffer_revision(&self) -> (u64, bool) {
+        use std::sync::atomic::Ordering::Acquire;
+        (self.changed.revision.load(Acquire), self.changed.has_any.load(Acquire))
     }
 
     /// Whether title slot `index` is among those the next

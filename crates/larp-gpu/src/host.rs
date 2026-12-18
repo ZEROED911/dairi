@@ -1987,6 +1987,9 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("heap_direct_ranges", crate::heapfeed::direct_totals()[1]),
         ("heap_direct_bytes", crate::heapfeed::direct_totals()[2]),
         ("heap_direct_batches", crate::heapfeed::direct_totals()[3]),
+        ("heap_snapshot_expanded", HEAP_SNAPSHOT_COUNTS[0].load(Ordering::Relaxed)),
+        ("heap_snapshot_reused", HEAP_SNAPSHOT_COUNTS[1].load(Ordering::Relaxed)),
+        ("heap_snapshot_ranges", HEAP_SNAPSHOT_COUNTS[2].load(Ordering::Relaxed)),
         ("commit_sweeps", crate::pressure::sweeps()),
         ("frame_variance_us2", crate::framehistory::summary()[0]),
         ("over_100ms", crate::framehistory::summary()[1]),
@@ -2814,6 +2817,8 @@ const DIRTY_SCRATCH: u16 = 1 << 10;
 const DIRTY_CARD_FILLS: u16 = 1 << 11;
 const DIRTY_CARD_DECLARED: u16 = 1 << 12;
 const DIRTY_CARD_CLOSED: u16 = 1 << 13;
+const DIRTY_HEAP_RECIPE: u16 = 1 << 14;
+const DIRTY_TITLE_WRITE: u16 = 1 << 15;
 
 /// A mask can add a second field to one already marked by this recording.
 /// Only skip the atomic update when *all* the requested fields are dirty.
@@ -4696,6 +4701,9 @@ enum Step {
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes. With who asked (diagnostics, `crate::askwhy`).
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
+    /// An immutable set of ranges reachable through computed heap indices.
+    /// Expanded in actual submission order before the dependency planner.
+    HeapRefresh(HeapRefreshSnapshot),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
@@ -4788,47 +4796,135 @@ struct Deferred {
     ends_at_write: bool,
 }
 
-/// Batched handle for deferring multiple buffer refreshes / owned holds under one
-/// [`HostList::deferred`] lock acquisition.
-pub(crate) struct DeferredRefreshBatch<'a> {
-    deferred: &'a mut Deferred,
-    held_lately: &'a [std::sync::atomic::AtomicUsize; HELD_LATELY],
+type HeapRefreshSnapshot = std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>;
+
+/// Materialized work is temporary: the recording keeps the compact recipe
+/// for replay, while all existing watch, planning and refresh code sees
+/// ordinary steps with unique addresses for this particular submission.
+struct ExpandedHeapRefreshes<'a> {
+    lists: Vec<ExpandedHeapList<'a>>,
 }
 
-impl DeferredRefreshBatch<'_> {
-    #[inline]
-    pub(crate) fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
-        let len = len.min(shadow.left(address)) as usize;
-        let address = address as usize;
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if self.deferred.refreshed.insert(key) {
-            self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+struct ExpandedHeapList<'a> {
+    list: &'a HostList,
+    recording: Vec<Step>,
+    inserted: Vec<std::ops::Range<usize>>,
+}
+
+static HEAP_SNAPSHOT_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn heap_snapshot_batching() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_INDEXED_HEAP_BATCH"))
+}
+
+fn select_heap_snapshots(
+    steps: &[Step],
+    seen: &mut FastSet<usize>,
+    repeated: bool,
+) -> Vec<(usize, HeapRefreshSnapshot)> {
+    let mut selected = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        match step {
+            Step::HeapRefresh(spans) => {
+                let identity = std::sync::Arc::as_ptr(spans).cast::<()>() as usize;
+                if repeated || seen.insert(identity) {
+                    selected.push((index, spans.clone()));
+                } else {
+                    HEAP_SNAPSHOT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Step::Copy(..) | Step::Run(_) => seen.clear(),
+            _ => {}
         }
     }
+    selected
+}
 
-    #[inline]
-    pub(crate) fn hold_plain(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        let lately = &self.held_lately[held_lately_slot(copy)];
-        if lately.load(Ordering::Relaxed) == copy {
-            #[cfg(feature = "diagnostics")]
-            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
-            return;
+impl<'a> ExpandedHeapRefreshes<'a> {
+    fn new(runs: &[&'a HostList]) -> Self {
+        let mut guard = Self { lists: Vec::new() };
+        if !runs.iter().any(|list| list.has_dirty(DIRTY_HEAP_RECIPE)) {
+            return guard;
         }
-        let first = match self.deferred.copies_held.entry(copy) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(shadow.clone());
-                true
+        let mut listed = FastSet::default();
+        let repeated = !heap_snapshot_batching() || runs.iter().any(|list| !listed.insert(list.id()));
+        listed.clear();
+        let mut seen = FastSet::default();
+        for &list in runs {
+            if !listed.insert(list.id()) {
+                continue;
             }
-            std::collections::hash_map::Entry::Occupied(_) => false,
-        };
-        lately.store(copy, Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::descriptor::host::drawstat;
-            drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
+            if !list.has_dirty(DIRTY_HEAP_RECIPE) {
+                if list.has_dirty(DIRTY_TITLE_WRITE) {
+                    seen.clear();
+                }
+                continue;
+            }
+            let mut deferred = list.deferred();
+            let selected = select_heap_snapshots(&deferred.copies, &mut seen, repeated);
+            if selected.is_empty() {
+                continue;
+            }
+            let mut selected = selected.into_iter().peekable();
+            let mut recording = std::mem::take(&mut deferred.copies);
+            let mut expanded = Vec::with_capacity(recording.len());
+            let mut inserted = Vec::new();
+            let mut owned = Vec::new();
+            for (index, step) in recording.drain(..).enumerate() {
+                expanded.push(step);
+                if selected.peek().is_none_or(|(at, _)| *at != index) {
+                    continue;
+                }
+                let (_, spans) = selected.next().unwrap();
+                HEAP_SNAPSHOT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+                HEAP_SNAPSHOT_COUNTS[2].fetch_add(spans.len() as u64, Ordering::Relaxed);
+                let begin = expanded.len();
+                for (shadow, from, to) in spans.iter() {
+                    let len = (to - from).min(shadow.left(*from));
+                    let ask = Ask::sized(Who::HeapViews, len);
+                    if shadow.only_held() {
+                        // The recipe keeps plain owned shadows alive and
+                        // Touch accounts for their GPU reads. Only the object
+                        // upload/open-lock and diagnostic paths need a hold
+                        // expanded into per-list bookkeeping.
+                        if cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded() {
+                            owned.push((shadow.clone(), *from, len, ask));
+                        }
+                    } else if len != 0 {
+                        expanded.push(Step::Refresh(shadow.clone(), *from as usize, len as usize, ask));
+                    }
+                }
+                if begin < expanded.len() {
+                    inserted.push(begin..expanded.len());
+                }
+            }
+            deferred.copies = expanded;
+            drop(deferred);
+            guard.lists.push(ExpandedHeapList { list, recording, inserted });
+            for (shadow, from, len, ask) in owned {
+                shadow.owned_use(list, from, len, ask);
+            }
         }
-        let _ = first;
+        guard
+    }
+}
+
+impl Drop for ExpandedHeapRefreshes<'_> {
+    fn drop(&mut self) {
+        for entry in &mut self.lists {
+            let mut deferred = entry.list.deferred();
+            let mut inserted = entry.inserted.iter().peekable();
+            for (index, step) in deferred.copies.drain(..).enumerate() {
+                while inserted.peek().is_some_and(|range| index >= range.end) {
+                    inserted.next();
+                }
+                if inserted.peek().is_none_or(|range| index < range.start) {
+                    entry.recording.push(step);
+                }
+            }
+            deferred.copies = std::mem::take(&mut entry.recording);
+        }
     }
 }
 
@@ -5526,6 +5622,7 @@ impl Touch {
     fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
         use std::sync::Arc;
         let mut t = Touch { from, ..Touch::default() };
+        let mut heap_snapshots = FastSet::default();
         let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
             to.entry(shadow).or_default().push((from, end));
         };
@@ -5546,6 +5643,20 @@ impl Touch {
                         }
                         Step::GpuWrite(shadow, address, len) => {
                             add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len)
+                        }
+                        Step::HeapRefresh(spans) => {
+                            // A deferred flight may construct its touch after
+                            // the submission's temporary steps were removed.
+                            if heap_snapshots.insert(Arc::as_ptr(spans).cast::<()>() as usize) {
+                                for (shadow, from, to) in spans.iter() {
+                                    let key = Arc::as_ptr(shadow) as usize;
+                                    if shadow.only_held() {
+                                        t.held.insert(key);
+                                    } else {
+                                        add(&mut t.reads, key, *from as usize, *to as usize);
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -6330,7 +6441,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 &Step::HostRead(src, len, _) => item(3, src, len, 0, 0),
                 Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Arc::as_ptr(shadow) as usize),
                 Step::Run(_) => item(5, 0, 0, 0, 0),
-                Step::Host(_) => continue,
+                Step::Host(_) | Step::HeapRefresh(_) => continue,
             });
         }
     }
@@ -6815,7 +6926,7 @@ fn blocked_by_steps<'a>(
                 }
             }
             Step::Run(_) => return Some((WHY_RUN, None)),
-            Step::GpuWrite(..) | Step::Host(_) => {}
+            Step::GpuWrite(..) | Step::Host(_) | Step::HeapRefresh(_) => {}
         }
     }
     read_stat.map(|stat| (WHY_READ, stat))
@@ -11403,6 +11514,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        let _heap_refreshes = ExpandedHeapRefreshes::new(runs);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -13427,6 +13539,7 @@ impl HostList {
     /// far: a call into the kernel for some 480 bytes, 14,042 times a frame
     /// in one run (6.8 MB; "moves 19 ms" with the refreshes' own reads).
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
+        self.mark_dirty(DIRTY_TITLE_WRITE);
         let mut deferred = self.deferred();
         deferred
             .copies
@@ -13622,11 +13735,12 @@ impl HostList {
         }
     }
 
-    /// Runs `f` with a [`DeferredRefreshBatch`] holding `self`'s deferred lock once.
-    pub(crate) fn defer_refresh_batch(&self, f: impl FnOnce(&mut DeferredRefreshBatch<'_>)) {
-        let mut deferred = self.deferred();
-        let mut batch = DeferredRefreshBatch { deferred: &mut deferred, held_lately: &self.held_lately };
-        f(&mut batch);
+    /// Keeps the range recipe without cloning every shadow on every recorder.
+    pub(crate) fn defer_heap_refresh(&self, spans: HeapRefreshSnapshot) {
+        if !spans.is_empty() {
+            self.mark_dirty(DIRTY_HEAP_RECIPE);
+            self.deferred().copies.push(Step::HeapRefresh(spans));
+        }
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -14202,6 +14316,7 @@ impl HostList {
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
+        self.mark_dirty(DIRTY_TITLE_WRITE);
         deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
@@ -14269,6 +14384,7 @@ impl HostList {
                     Step::Run(_) => at!("step: work that may write title memory"),
                     Step::Host(_) | Step::HostRead(..) => at!("step: host work"),
                     Step::GpuWrite(..) => at!("step: shader writes declared"),
+                    Step::HeapRefresh(_) => at!("step: indexed heap recipe"),
                 })
             } else {
                 larp_tracy::Zone::off()
@@ -14455,6 +14571,7 @@ impl HostList {
                     }
                     continue;
                 }
+                Step::HeapRefresh(_) => continue,
             };
             PREPARING[0].fetch_add(since(), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
@@ -18584,6 +18701,26 @@ mod target_views_and_card_before_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn computed_heap_refresh_recipes_follow_actual_order_and_writes() {
+        let a: HeapRefreshSnapshot = std::sync::Arc::from([]);
+        let b: HeapRefreshSnapshot = std::sync::Arc::from([]);
+        let mut seen = FastSet::default();
+        let later_recorded_first = [Step::HeapRefresh(a.clone()), Step::HeapRefresh(b.clone())];
+        let earlier_recorded_last = [
+            Step::HeapRefresh(a.clone()),
+            Step::HeapRefresh(a.clone()),
+            Step::Run(Box::new(|| {})),
+            Step::HeapRefresh(a.clone()),
+        ];
+        let chosen = |steps: &[Step], seen: &mut FastSet<usize>, repeated| {
+            select_heap_snapshots(steps, seen, repeated).into_iter().map(|(index, _)| index).collect::<Vec<_>>()
+        };
+        assert_eq!(chosen(&earlier_recorded_last, &mut seen, false), [0, 3]);
+        assert_eq!(chosen(&later_recorded_first, &mut seen, false), [1]);
+        assert_eq!(chosen(&later_recorded_first, &mut seen, true), [0, 1]);
+    }
 
     #[test]
     fn dirty_masks_keep_every_field_until_the_recording_is_cleared() {

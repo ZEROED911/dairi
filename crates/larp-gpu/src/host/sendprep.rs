@@ -235,6 +235,22 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
+impl Summary {
+    fn refresh(&mut self, copy: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize,
+        can_plan: bool, line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) {
+        let mine = std::sync::Arc::as_ptr(copy) as usize;
+        self.reads.push((mine, from, to, K_REFRESH));
+        if can_plan && let Some((w, by)) = line
+            && super::touches_other(w, by, mine, from, to)
+        {
+            self.title_writes.push((from, to));
+            for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                self.writes.push((o, a.max(from), b.min(to)));
+            }
+        }
+    }
+}
+
 /// The summary of `hosts` (one title list's host lists). With `line` (the
 /// flights' writes in the air, joined, and by copy), what planning may take
 /// to the card is counted among the writes: copies that meet the flights'
@@ -243,6 +259,7 @@ struct Summary {
 fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
     use super::Step;
     let mut s = Summary::default();
+    let mut snapshots = super::FastSet::default();
     for h in hosts {
         let d = h.deferred();
         s.weight += 1;
@@ -263,18 +280,13 @@ fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize
                 }
                 &Step::HostRead(src, len, _) => s.reads.push((0, src, src + len, K_HOST)),
                 Step::Refresh(copy, address, len, _) | Step::Exact(copy, address, len, _) => {
-                    let (from, to) = (*address, *address + *len);
-                    let mine = std::sync::Arc::as_ptr(copy) as usize;
-                    s.reads.push((mine, from, to, K_REFRESH));
-                    if matches!(step, Step::Refresh(..))
-                        && let Some((w, by)) = line
-                        && super::touches_other(w, by, mine, from, to)
-                    {
-                        // This may update a GPU-visible copy during
-                        // preparation, ahead of every list in the group.
-                        s.title_writes.push((from, to));
-                        for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
-                            s.writes.push((o, a.max(from), b.min(to)));
+                    s.refresh(copy, *address, *address + *len, matches!(step, Step::Refresh(..)), line);
+                }
+                Step::HeapRefresh(spans) => {
+                    if snapshots.insert(std::sync::Arc::as_ptr(spans).cast::<()>() as usize) {
+                        s.weight += spans.len() as u64;
+                        for (copy, from, to) in spans.iter() {
+                            s.refresh(copy, *from as usize, *to as usize, !copy.only_held(), line);
                         }
                     }
                 }

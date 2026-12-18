@@ -452,6 +452,7 @@ pub(crate) struct State {
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
     heap_tables: [(u64, u64); 2],
+    heap_buffer_stamp: (u64, u64, u64, u64, u64, u64),
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -2280,6 +2281,7 @@ struct Picks<T = crate::shadow::Shadow> {
     /// views (`descriptor::ended_count`) the last pass began at.
     seq: u64,
     ended: u64,
+    revision: u64,
     /// Where the sweep's next share begins.
     #[cfg(feature = "diagnostics")]
     cursor: u32,
@@ -2316,6 +2318,7 @@ impl<T> Default for Picks<T> {
             passes: 0,
             seq: 0,
             ended: 0,
+            revision: 0,
             #[cfg(feature = "diagnostics")]
             cursor: 0,
             slots: Default::default(),
@@ -3061,6 +3064,7 @@ impl State {
             sent: _,
             host_heaps,
             heap_tables,
+            heap_buffer_stamp,
             dynamic,
             held,
             live,
@@ -3139,6 +3143,7 @@ impl State {
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, 0); 2];
+        *heap_buffer_stamp = (0, 0, 0, 0, 0, 0);
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -4185,9 +4190,14 @@ impl State {
                 .heaps
                 .iter()
                 .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
+                .filter_map(|&h| crate::descriptor::heap(h as This).host_shared())
             {
                 list.keep(&heap.heap);
+                // Directly indexed slots and their resource holds belong to
+                // the host heap wrapper, not only to the D3D12 heap object.
+                if list.first_use(std::sync::Arc::as_ptr(heap) as usize) {
+                    list.hold(Box::new(heap.clone()));
+                }
                 heaps[count] = Some(heap.heap.clone());
                 count += 1;
             }
@@ -4789,53 +4799,20 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[0] == asked {
+        let (number, refresh) = list.refresh_key();
+        let (revision, dirty) = host.buffer_revision();
+        let seq = crate::descriptor::stage::seq();
+        let ended = crate::descriptor::ended_count();
+        let stamp = (number, gpu, refresh, revision, seq, ended);
+        if self.heap_buffer_stamp == stamp && !dirty {
             return Some(gpu);
         }
-        self.heap_tables[0] = asked;
-        // The sweep is once per list, but every bound table must live until
-        // execution, including a second heap bound after the first sweep.
-        if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
-        }
-        // One key per list, as textures have: no title resource is there.
-        const ONCE: usize = usize::MAX - 0x5e;
-        if !list.first_use(ONCE) {
-            return Some(gpu);
-        }
-        // The pass itself once per frame: per list it ran up to 51 times a
-        // frame over 81,000 views and 4,100 host copies, 18 s of every
-        // frame.
-        // shortcut: what the title writes into such buffers between lists
-        // of one frame is seen a frame late.
-        // Publish the frame stamp only after all descriptor updates and refresh
-        // requests are recorded so concurrent list recorders on the same frame
-        // never skip the pass before refreshes are queued (larp #5504).
-        struct HeapPass<'a> {
-            completed: &'a AtomicU64,
-            stamp: u64,
-            _lock: std::sync::MutexGuard<'a, ()>,
-        }
-        impl<'a> HeapPass<'a> {
-            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
-                let stamp = frame.saturating_add(1);
-                if completed.load(Ordering::Acquire) >= stamp {
-                    return None;
-                }
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
-            }
-            fn finish(self) {
-                self.completed.store(self.stamp, Ordering::Release);
+        if self.heap_tables[0] != (number, gpu) {
+            self.heap_tables[0] = (number, gpu);
+            if let Some(buffer) = host.strides_buffer() {
+                list.keep(buffer);
             }
         }
-        static FRAME: AtomicU64 = AtomicU64::new(0);
-        static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
-            return Some(gpu);
-        };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4857,6 +4834,14 @@ impl State {
         // its slots at the next pass.
         let seq = crate::descriptor::stage::seq();
         let ended = crate::descriptor::ended_count();
+        let (revision, dirty) = host.buffer_revision();
+        if picks.passes != 0 && !dirty && picks.revision == revision && picks.seq == seq && picks.ended == ended {
+            let spans = picks.published.clone();
+            drop(kept);
+            list.defer_heap_refresh(spans);
+            self.heap_buffer_stamp = (number, gpu, refresh, revision, seq, ended);
+            return Some(gpu);
+        }
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
@@ -4890,6 +4875,7 @@ impl State {
         }
         picks.seq = seq;
         picks.ended = ended;
+        picks.revision = revision;
         picks.passes += 1;
         // In a diagnostics build, the sweep: a share of the heap's buffer
         // slots at every pass, named or not, so that each is looked at once
@@ -5013,36 +4999,10 @@ impl State {
         let views = picks.views;
         let spans = picks.published_spans();
         drop(kept);
-        // The pass itself is gated to once per frame above, so every copy's
-        // span is already refreshed at most once a frame (including unwatched
-        // memory, which must be refreshed every frame so streamed geometry is
-        // never drawn from stale buffers).
-        let needs_owned_use = |shadow: &crate::shadow::Shadow| {
-            cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()
-        };
-        let mut held_fallback = false;
-        list.defer_refresh_batch(|batch| {
-            for (shadow, from, to) in spans.iter() {
-                if shadow.only_held() {
-                    if needs_owned_use(shadow) {
-                        held_fallback = true;
-                    } else {
-                        batch.hold_plain(shadow);
-                    }
-                } else {
-                    let len = to - from;
-                    batch.refresh(shadow, *from, len, Ask::sized(Who::HeapViews, len));
-                }
-            }
-        });
-        if held_fallback {
-            for (shadow, from, to) in spans.iter() {
-                if shadow.only_held() && needs_owned_use(shadow) {
-                    shadow.owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-                }
-            }
-        }
-        pass.finish();
+        // Attach the immutable snapshot to this consumer. The actual
+        // submission order decides which list supplies the refreshes.
+        list.defer_heap_refresh(spans.clone());
+        self.heap_buffer_stamp = (number, gpu, refresh, revision, seq, ended);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
