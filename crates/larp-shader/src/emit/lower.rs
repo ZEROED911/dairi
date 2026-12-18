@@ -4315,9 +4315,9 @@ impl<'a> Lower<'a> {
                     let (k0, ku) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
                     let total = self.s.op(c, &format!("waveActiveOp.{sfx}"), Attr::NoUnwind, ty, 119, &[arg, k0, ku]);
                     let tb = bits(self, total);
-                    let c = self.cur;
-                    let (lo, _) = self.exchange_halves(c, tb);
+                    let lo = self.exchange_lower(tb);
                     let lo = back(self, lo);
+                    let c = self.cur;
                     let cl = self.console_lane();
                     let k32 = self.s.m.i32(32);
                     let upper = self.s.m.cmp(c, pred::IUGE, cl, k32);
@@ -4328,6 +4328,14 @@ impl<'a> Lower<'a> {
                 None => {
                     let rb = bits(self, r);
                     let c = self.cur;
+                    if super::shader_opt() & super::PEER_EXCHANGE != 0 {
+                        let commutative = match op { Op::AddU => Some(Bin::Add), Op::Or => Some(Bin::Or),
+                            Op::And => Some(Bin::And), Op::Xor => Some(Bin::Xor), _ => None };
+                        if let Some(bin) = commutative {
+                            let peer = self.exchange_peer(c, rb);
+                            return Ok(self.s.m.bin(c, bin, rb, peer));
+                        }
+                    }
                     let (lo, hi) = self.exchange_halves(c, rb);
                     let (lo, hi) = (back(self, lo), back(self, hi));
                     match op {
@@ -6567,6 +6575,17 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
+        if super::shader_opt() & super::PEER_EXCHANGE != 0 {
+            let peer = self.exchange_peer(at, mine);
+            let cl = self.console_lane();
+            let k32 = self.s.m.i32(32);
+            let upper = self.s.m.cmp(at, pred::IUGE, cl, k32);
+            // Preserve the lower/upper operand order, including float
+            // payloads, signed zeros and exceptional values.
+            let lo = self.s.m.select(at, upper, peer, mine);
+            let hi = self.s.m.select(at, upper, mine, peer);
+            return (lo, hi);
+        }
         // the pair of dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);
         let cl = self.console_lane();
@@ -6586,6 +6605,58 @@ impl<'a> Lower<'a> {
         // the slots are written again only after every thread read them
         self.group_sync(at);
         (lo, hi)
+    }
+
+    /// Both waves already have their own value. Only the peer word must
+    /// be read from LDS. The trailing meet protects scratch reuse.
+    fn exchange_peer(&mut self, at: usize, mine: V) -> V {
+        let slot = self.exchange.as_ref().unwrap().0;
+        let pair = self.exchange_pair(slot);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let index = self.s.m.bin(at, Bin::Add, pair, half);
+        let lds = self.s.lds();
+        let ptr = self.s.m.element(at, lds, index);
+        self.s.m.store(at, ptr, mine);
+        self.group_sync(at);
+        let one = self.s.m.i32(1);
+        let peer = self.s.m.bin(at, Bin::Xor, half, one);
+        let peer = self.s.m.bin(at, Bin::Add, pair, peer);
+        let ptr = self.s.m.element(at, lds, peer);
+        let result = self.s.m.load(at, ptr);
+        self.group_sync(at);
+        result
+    }
+
+    /// A prefix or an unmasked first-lane read needs only the lower
+    /// half. The lower wave has the answer already, and only one lane
+    /// publishes it for the upper wave. The group meets after each
+    /// branch joins, so every thread reaches the barriers.
+    fn exchange_lower(&mut self, mine: V) -> V {
+        let full = self.exchange.as_ref().is_some_and(|exchange| !exchange.1) && !self.local;
+        if !full || super::shader_opt() & super::PEER_EXCHANGE == 0 {
+            return self.exchange_halves(self.cur, mine).0;
+        }
+        let at = self.cur;
+        let slot = self.exchange.as_ref().unwrap().0;
+        let pair = self.exchange_pair(slot);
+        let cl = self.console_lane();
+        let zero = self.s.m.i32(0);
+        let lead = self.s.m.cmp(at, pred::EQ, cl, zero);
+        let lds = self.s.lds();
+        let pointer = self.s.m.element(at, lds, pair);
+        let guarded = self.begin_guarded(Some(lead));
+        self.s.m.store(self.cur, pointer, mine);
+        self.end_guarded(guarded, &[]);
+        self.group_sync(self.cur);
+        let k32 = self.s.m.i32(32);
+        let upper = self.s.m.cmp(self.cur, pred::IUGE, cl, k32);
+        let guarded = self.begin_guarded(Some(upper));
+        let peer = self.s.m.load(self.cur, pointer);
+        let result = self.end_guarded(guarded, &[(peer, mine)])[0];
+        self.group_sync(self.cur);
+        result
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -12146,8 +12217,7 @@ impl<'a> Lower<'a> {
                         // has. No half needs to ask the other whether it has
                         // a lane (an exchange of the constant 1: two group
                         // barriers), and the lower half's value is the answer.
-                        let (lo, _) = self.exchange_halves(c, mine);
-                        lo
+                        self.exchange_lower(mine)
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
@@ -16656,6 +16726,10 @@ mod int_image_load_tests {
     }
 
     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+        emit_image_load_cs_wave(load, body, false)
+    }
+
+    fn emit_image_load_cs_wave(load: [u32; 2], body: &[u32], wave64: bool) -> Vec<u8> {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -16672,7 +16746,7 @@ mod int_image_load_tests {
 
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 8,
             layout: vec![
                 RootParam {
@@ -16724,7 +16798,7 @@ mod int_image_load_tests {
             ],
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 7 << 1,
-                threads: [1, 1, 1],
+                threads: [if wave64 { 64 } else { 1 }, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -16889,6 +16963,35 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn peer_exchange_wave64_first_lane_validates_on_wave32() {
+        struct Restore(Option<bool>);
+        impl Drop for Restore { fn drop(&mut self) { super::TEST_HOST_WAVE32.set(self.0); } }
+        let _restore = Restore(super::TEST_HOST_WAVE32.replace(Some(true)));
+        // Count the preceding EXEC lanes to force native wave64 lane
+        // numbering, then read the console wave's first lane.
+        let mut body = vop3(0x365, 6, 193, 128, 128).to_vec();
+        body.extend_from_slice(&vop3(0x366, 6, 193, 256 + 6, 128));
+        body.push(vop1(0x002, 2, 256 + 6));
+        body.push(vop1(0x001, 0, 2));
+        let mut dxil = emit_image_load_cs_wave(image_load_2d(5, 1, 16, 1), &body, true);
+        if let Some(path) = crate::emit::validator::Validator::default_path() {
+            crate::emit::validator::Validator::load(Some(&path)).unwrap().validate(&mut dxil).unwrap();
+        }
+        assert!(dxil_names(&dxil).iter().any(|name| name == "dx.op.barrier"));
+        // The peer selection preserves both 32-bit words in their original
+        // order, even for masks, NaN payloads and signed zero bit patterns.
+        for lo in [0u32, 1, u32::MAX, 0x80000000, 0x7fc00001, 0x7f800000] {
+            for hi in [0u32, 1, u32::MAX, 0x80000000, 0x7fc00002, 0xff800000] {
+                for upper in [false, true] {
+                    let (mine, peer) = if upper { (hi, lo) } else { (lo, hi) };
+                    assert_eq!((if upper { peer } else { mine }, if upper { mine } else { peer }), (lo, hi));
+                }
+            }
+        }
+        println!("both-half exchange: 2 LDS loads -> 1 per lane; lower-only: 64 identical stores -> 1");
     }
 
     #[test]

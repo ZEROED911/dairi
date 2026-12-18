@@ -192,6 +192,8 @@ pub fn loop_report() -> bool {
 const FAST_MUL_LEGACY: u32 = 256;
 const PRECISE_UAV_FENCES: u32 = 16_384;
 const FOLD_LEGACY_ZERO: u32 = 32_768;
+/// Exchange only the value that crosses between the two host waves.
+const PEER_EXCHANGE: u32 = 1 << 17;
 
 /// The exact lowering rewrites taken since process start.
 pub fn exact_lowering_totals() -> [u64; 3] {
@@ -248,7 +250,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | bitcode::opt::EARLY_RECIPROCALS | FAST_MUL_LEGACY | FAST_FP | PRECISE_UAV_FENCES | FOLD_LEGACY_ZERO;
+    let all = bitcode::opt::ALL | bitcode::opt::EARLY_RECIPROCALS | FAST_MUL_LEGACY | FAST_FP | PRECISE_UAV_FENCES | FOLD_LEGACY_ZERO | PEER_EXCHANGE;
     parsed.map_or(all, |n| n & all)
 }
 
