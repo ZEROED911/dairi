@@ -435,7 +435,11 @@ impl Pending {
     }
 
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        Self::new_keyed(shaders, graphics, None)
+    }
+
+    fn new_keyed(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>, key: Option<String>) -> Pending {
+        let key = key.unwrap_or_else(|| key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref()));
         let is_compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");
         let tier = if is_compute {
             TIER_NONE
@@ -1307,12 +1311,13 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
+    if let Some(graph) = &mut queue.dependencies { graph.claim(p); }
     true
 }
 
@@ -1324,17 +1329,21 @@ struct MakeGuard<'a> {
     worker: Option<usize>,
     counter: &'static AtomicU64,
     completed: bool,
+    stage_uses: Vec<usize>,
 }
 
 impl<'a> MakeGuard<'a> {
     fn enter(pending: &'a Pending, worker: Option<usize>, counter: &'static AtomicU64) -> Self {
         counter.fetch_add(1, Ordering::Relaxed);
-        Self { pending, worker, counter, completed: false }
+        let stage_uses = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).dependencies.as_mut()
+            .map_or_else(Vec::new, |graph| graph.take_active(pending));
+        Self { pending, worker, counter, completed: false, stage_uses }
     }
 
     fn finish(mut self) {
         self.completed = true;
         self.counter.fetch_sub(1, Ordering::Relaxed);
+        release_compile_uses(std::mem::take(&mut self.stage_uses), self.worker);
         finished();
     }
 }
@@ -1345,6 +1354,7 @@ impl Drop for MakeGuard<'_> {
             return;
         }
         self.counter.fetch_sub(1, Ordering::Relaxed);
+        release_compile_uses(std::mem::take(&mut self.stage_uses), self.worker);
         if let Some(w) = self.worker {
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(w);
         }
@@ -1497,12 +1507,14 @@ fn quad_key(key: &str) -> String {
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static SHARED: std::sync::LazyLock<[Mutex<HashMap<String, Arc<Pending>>>; 32]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| Mutex::new(HashMap::default())));
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
-    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(Default::default).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    let shard = (usize::from(p.key.as_bytes()[0]) * 31 + usize::from(p.key.as_bytes()[1])) % SHARED.len();
+    SHARED[shard].lock().unwrap_or_else(|e| e.into_inner())
+        .entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -1547,6 +1559,12 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static START: std::sync::Once = std::sync::Once::new();
     let lazy = lazy_pipelines();
     START.call_once(|| {
+        HOLD.store(true, Ordering::Release);
+        // The title can queue its creations immediately. Establish the warm
+        // manifest before those submissions acquire shader dependencies.
+        if std::panic::catch_unwind(super::manifest::load).is_err() {
+            tracing::warn!("pipeline warm manifest: loading failed, continuing with ordinary preparation");
+        }
         if lazy {
             HOLD.store(true, Ordering::Relaxed);
             LISTED_QUEUED.store(true, Ordering::Relaxed);
@@ -1605,32 +1623,51 @@ fn listed() {
         let _guard = ListedGuard;
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let began = Instant::now();
-            // Before any listed pipeline is queued: those it names with a blob on
-            // disk are passed over undescribed (`Pending::make`).
-            super::manifest::load();
             let list = super::created::list();
-            let containers = super::created::containers();
+            let listed_count = list.len();
+            let mut containers = super::created::containers();
+            let mut interned = HashMap::<String, Arc<Shader>>::default();
             let with_variant = super::created::quads();
             let drawn_keys = prior_draws();
-            let target_sets: HashSet<String> = list
-                .iter()
-                .filter(|listed| with_variant.contains(&listed.key()))
-                .filter_map(|listed| Some(listed.graphics()?.target_set()))
-                .collect();
+            // Variant groups need a prepass only when a previous session
+            // actually used them. Decode each graphics state once, consuming
+            // the raw record instead of keeping a second copy of the list.
+            let mut records = list.into_iter();
+            let mut decoded = Vec::new();
+            let mut target_sets = HashSet::new();
+            if !with_variant.is_empty() {
+                for listed in records.by_ref() {
+                    let graphics = listed.graphics();
+                    let key = key_of(listed.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), graphics.as_deref());
+                    if with_variant.contains(&key) && let Some(graphics) = &graphics {
+                        target_sets.insert(graphics.target_set());
+                    }
+                    decoded.push((listed.shaders, graphics, Some(key)));
+                }
+            }
+            let records = decoded.into_iter().chain(records.map(|listed| {
+                let graphics = listed.graphics();
+                (listed.shaders, graphics, None)
+            }));
             let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
-            for listed in &list {
-                let shaders: Option<Vec<Arc<Shader>>> = listed
-                    .shaders
-                    .iter()
-                    .map(|(stage, hash)| containers.get(hash).map(|container| super::shader(stage, container)))
-                    .collect();
+            for (stages, graphics, key) in records {
+                let shaders: Option<Vec<Arc<Shader>>> = stages.iter().map(|(stage, hash)| {
+                    if let Some(shader) = interned.get(hash) {
+                        return (shader.stage == *stage).then(|| shader.clone());
+                    }
+                    // Transfer each unique on-disk container once. Every PSO
+                    // permutation gets its existing pointer without rehashing.
+                    let shader = super::shader_owned(stage, containers.remove(hash)?);
+                    if shader.hash != *hash || shader.stage != *stage { return None; }
+                    interned.insert(hash.clone(), shader.clone());
+                    Some(shader)
+                }).collect();
                 let Some(shaders) = shaders else {
                     without_shader += 1;
                     continue;
                 };
-                let graphics = listed.graphics();
                 let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-                let p = shared(Pending::new(shaders, graphics));
+                let p = shared(Pending::new_keyed(shaders, graphics, key));
                 if drawn_keys.contains(p.key()) {
                     p.mark_preload_drawn();
                     drawn_marked += 1;
@@ -1648,7 +1685,7 @@ fn listed() {
                 }
             }
             tracing::info!(
-                listed = list.len(),
+                listed = listed_count,
                 queued,
                 quad_mask_variants = variants,
                 drawn_preloads = drawn_marked,
@@ -1792,7 +1829,13 @@ pub fn wait_until_all_made() {
     AT_PHASES.store(false, Ordering::Release);
     wake_all();
     sync_driver_compiler_priority(false);
-    super::shed_dxil();
+    if dependency_mode() {
+        // Dependency completions have already reclaimed the idle code over
+        // budget, so do not reload every cache entry serially at world entry.
+        shed_compile_idle(false);
+    } else {
+        super::shed_dxil();
+    }
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -2698,6 +2741,38 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
 /// compile commit ceiling (immune to System-Managed 120 GB pagefile growth).
 /// Under private-commit pressure, throttles down to 1 active compiler (`worker >= 1`)
 /// and trims the process working set so driver LLVM heaps drain safely.
+/// Idle DXIL is reproducible from the persistent translation cache. Drop it
+/// as the last admitted PSO releases it, before the compilation gate parks.
+fn release_compile_uses(keys: Vec<usize>, worker: Option<usize>) {
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = worker { queue.done(worker); }
+        if !keys.is_empty() && let Some(graph) = queue.dependencies.as_mut() { graph.release(keys, true); }
+    }
+    // A draw-thread claim must not perform cache I/O after completing its PSO.
+    if worker.is_some() { shed_compile_idle(crate::pressure::pressed()); }
+}
+
+fn shed_compile_idle(force: bool) {
+    static SHEDDING: AtomicBool = AtomicBool::new(false);
+    let budget = (compile_commit_ceiling() / 32).clamp(128 << 20, 768 << 20);
+    if !force && super::resident_dxil_bytes() <= budget { return; }
+    if SHEDDING.swap(true, Ordering::AcqRel) { return; }
+    struct Trim;
+    impl Drop for Trim { fn drop(&mut self) { SHEDDING.store(false, Ordering::Release); } }
+    let _trim = Trim;
+    let idle = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).dependencies.as_mut()
+        .map_or_else(Vec::new, |graph| graph.take_idle(if force { 32 } else { 8 }, force));
+    for (shader, quad) in idle {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shader.shed_dxil_if_safe(quad);
+            if !quad { shader.shed_unreplaced_if_safe(); }
+        })).is_err() {
+            tracing::warn!(hash = %shader.hash, "shader cache: pressure reclaim failed");
+        }
+    }
+}
+
 fn wait_for_commit_headroom(worker: usize) {
     const RESUME_BYTES: u64 = 3 << 30;
     const SAMPLE_STRIDE: u64 = 8;
@@ -2731,6 +2806,7 @@ fn wait_for_commit_headroom(worker: usize) {
     if !already && !over_private && !low_headroom {
         return;
     }
+    shed_compile_idle(true);
     THROTTLED.store(true, Ordering::Relaxed);
     if over_private {
         crate::host::trim_working_set();
@@ -2752,6 +2828,7 @@ fn wait_for_commit_headroom(worker: usize) {
         if !priv_hot && !head_low {
             break;
         }
+        shed_compile_idle(true);
         std::thread::sleep(Duration::from_millis(100));
         priv_commit = crate::host::private_commit();
         if let Some((c, p)) = avail_memory_headroom() {
@@ -3013,7 +3090,10 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
+        let cpu_sets = crate::governor::compiler_sets();
+        tracing::info!(eligible_cpu_sets = cpu_sets.len(), "pipeline workers: topology placement");
         for i in 0..while_held {
+            let cpu_set = cpu_sets.get(i).copied();
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipelines-{i}"))
                 .spawn(move || {
@@ -3025,11 +3105,17 @@ fn workers() -> bool {
                     super::blobs::waits_for_room();
                     let mut current_bulk = None;
                     sync_worker_priority(bulk_building(), &mut current_bulk);
+                    let mut placed_bulk = current_bulk == Some(true);
+                    if let Some(cpu) = cpu_set && placed_bulk { let _ = crate::governor::place_compiler(Some(cpu)); }
                     loop {
                         let asked = Instant::now();
                         let work = next(i, steady);
                         let bulk = bulk_building();
                         sync_worker_priority(bulk, &mut current_bulk);
+                        if bulk != placed_bulk && let Some(cpu) = cpu_set {
+                            let _ = crate::governor::place_compiler(bulk.then_some(cpu));
+                            placed_bulk = bulk;
+                        }
                         if !bulk { sync_driver_compiler_priority(false); }
                         let p = match work {
                             Work::Pipeline(p) => p,
@@ -3174,6 +3260,49 @@ mod tests {
         let Some(Work::Pipeline(p)) = queue.pop_dependency(2, true) else { panic!() };
         assert!(Arc::ptr_eq(&p, &first));
         assert!(queue.pop_dependency(0, true).is_none());
+    }
+
+    #[test]
+    fn dependency_queue_waits_for_normal_before_quad_translation() {
+        let shader = Arc::new(Shader { stage: "pixel", hash: "a".into(), cull: false,
+            container: Vec::new(), builder_spilled: OnceLock::new(), translated: OnceLock::new(),
+            unreplaced: OnceLock::new(), quad: OnceLock::new() });
+        let base = Arc::new(Pending::new(vec![shader.clone()], None));
+        let variant = Arc::new(Pending::quad_of(&base));
+        let mut queue = Queue::new();
+        queue.push(&variant, REQUESTED);
+        let Some(Work::Shader { key, quad: false, .. }) = queue.pop_dependency(0, false) else { panic!() };
+        assert!(queue.pop_dependency(1, false).is_none());
+        shader.translated.set(None).ok().unwrap();
+        queue.dependencies.as_mut().unwrap().complete(key, false);
+        let Some(Work::Shader { key, quad: true, .. }) = queue.pop_dependency(1, false) else { panic!() };
+        shader.quad.set(None).ok().unwrap();
+        queue.dependencies.as_mut().unwrap().complete(key, false);
+        assert!(matches!(queue.pop_dependency(0, false), Some(Work::Pipeline(p)) if Arc::ptr_eq(&p, &variant)));
+    }
+
+    #[test]
+    fn dependency_queue_retains_code_until_requeued_generation_finishes() {
+        let shader = Arc::new(Shader { stage: "compute", hash: "a".into(), cull: false,
+            container: Vec::new(), builder_spilled: OnceLock::new(), translated: OnceLock::new(),
+            unreplaced: OnceLock::new(), quad: OnceLock::new() });
+        shader.translated.set(None).ok().unwrap();
+        let pending = Arc::new(Pending::new(vec![shader.clone()], None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&pending, QUEUED), Some(true));
+        assert!(matches!(queue.pop_dependency(0, true), Some(Work::Pipeline(_))));
+        let first = queue.dependencies.as_mut().unwrap().take_active(&pending);
+        pending.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        assert_eq!(queue.push(&pending, REQUESTED), Some(true));
+        assert!(matches!(queue.pop_dependency(1, false), Some(Work::Pipeline(_))));
+        let graph = queue.dependencies.as_mut().unwrap();
+        let second = graph.take_active(&pending);
+        graph.release(first, true);
+        assert!(graph.take_idle(4, false).is_empty());
+        graph.release(second, true);
+        let idle = graph.take_idle(4, false);
+        assert_eq!(idle.len(), 1);
+        assert!(Arc::ptr_eq(&idle[0].0, &shader));
     }
 
     #[test]

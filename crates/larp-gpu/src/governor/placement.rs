@@ -178,6 +178,36 @@ fn set(thread: HANDLE, id: Option<u32>) -> bool {
     unsafe { SetThreadSelectedCpuSets(thread, ptr, u32::from(id.is_some())) != 0 }
 }
 
+/// Distinct eligible physical cores before siblings, interleaving the cache
+/// domains of each efficiency class. Compiler threads do not change process affinity.
+pub(super) fn compiler_sets() -> Vec<u32> {
+    let Some(processors) = processors() else { return Vec::new() };
+    let mut unique = HashSet::new();
+    let mut domains = std::collections::BTreeMap::<_, std::collections::VecDeque<u32>>::new();
+    let mut siblings = Vec::new();
+    for p in processors {
+        if unique.insert(p.core) {
+            domains.entry((std::cmp::Reverse(p.class), p.core.group, p.cache)).or_default().push_back(p.id);
+        } else {
+            siblings.push(p.id);
+        }
+    }
+    let mut sets = Vec::with_capacity(unique.len() + siblings.len());
+    while let Some(&(class, _, _)) = domains.first_key_value().map(|(key, _)| key) {
+        for (_, ids) in domains.iter_mut().take_while(|((c, _, _), _)| *c == class) {
+            if let Some(id) = ids.pop_front() { sets.push(id); }
+        }
+        domains.retain(|_, ids| !ids.is_empty());
+    }
+    sets.extend(siblings);
+    sets
+}
+
+pub(super) fn place_compiler(id: Option<u32>) -> bool {
+    // SAFETY: the calling compiler worker owns its thread selection.
+    set(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, id)
+}
+
 fn processors() -> Option<Vec<Processor>> {
     let mut bytes = 0;
     let mut system_mask = 0;

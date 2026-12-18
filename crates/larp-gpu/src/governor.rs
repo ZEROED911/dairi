@@ -32,6 +32,20 @@ use std::time::{Duration, Instant};
 
 mod placement;
 
+pub(crate) fn compiler_sets() -> Vec<u32> {
+    if crate::enabled_by_default("DAIRI_PIPELINE_CORE_PLACEMENT")
+        && !std::env::var("LARP_CORES").is_ok_and(|mode| mode.trim() == "free")
+    {
+        placement::compiler_sets()
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn place_compiler(id: Option<u32>) -> bool {
+    placement::place_compiler(id)
+}
+
 /// What a thread is to the frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
