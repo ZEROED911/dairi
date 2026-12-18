@@ -17112,6 +17112,24 @@ impl Host {
 
     /// The host adapter's PCI vendor id (`0x10de` NVIDIA, `0x1002` AMD,
     /// `0x8086` Intel), or 0 where it cannot be asked.
+    pub(crate) fn pipeline_adapter_identity(&self) -> [u8; 24] {
+        let mut identity = [0; 24];
+        if let Some(adapter) = &self.adapter {
+            // SAFETY: a live adapter selected when this device was created.
+            if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                for (bytes, value) in identity[..16].chunks_exact_mut(4).zip([desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision]) {
+                    bytes.copy_from_slice(&value.to_le_bytes());
+                }
+                // IDXGIAdapter reports the installed user-mode driver version for ID3D10Device.
+                let iid = windows::core::GUID::from_u128(0x9b7e4c0f_342c_4106_a19f_4f2704f689f0);
+                if let Ok(version) = unsafe { adapter.CheckInterfaceSupport(&iid) } {
+                    identity[16..].copy_from_slice(&version.to_le_bytes());
+                }
+            }
+        }
+        identity
+    }
+
     pub(crate) fn vendor_id(&self) -> u32 {
         self.adapter
             .as_ref()

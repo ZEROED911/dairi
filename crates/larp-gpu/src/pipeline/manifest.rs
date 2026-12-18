@@ -1,5 +1,5 @@
 //! The warm manifest: for each title pipeline made in an earlier run of the
-//! same build, the name of its blob on disk (`super::blobs::name`), so that a
+//! compatible pipeline-description revision, the name of its blob on disk (`super::blobs::name`), so that a
 //! start after the first passes over a pipeline made only for its blob
 //! (`super::make`, `Pending::make`) without translating its shaders or
 //! describing its host pipeline (`HostPipeline::new`) to learn that name.
@@ -10,7 +10,7 @@
 //!
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
-//! executable (translator, root signatures, the host's description of the
+//! pipeline ABI (translator, root signatures, the host's description of the
 //! state), the translation's settings ([`translation_settings`]), the
 //! screen effects left out (`crate::shader_cache::postfx_asked`), the
 //! shader replacements, the static samplers' places (`super::samplers`), the
@@ -21,7 +21,7 @@
 //! checked on disk (`super::blobs::on_disk`), so a missing or deleted blob is
 //! made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
+//! The file, `warm-manifest-v2.bin` beside the blobs: [`MAGIC`], the
 //! identity (32 bytes), then records of 32 bytes: the title pipeline's key
 //! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
 //! record is ignored; of two records of one key the later wins. It is written
@@ -43,11 +43,11 @@ use std::sync::{Mutex, OnceLock};
 
 use larp_shader::emit::Strips;
 
-const FILE: &str = "warm-manifest-v1.bin";
-const MAGIC: &[u8; 8] = b"VICMAN01";
+const FILE: &str = "warm-manifest-v2.bin";
+const MAGIC: &[u8; 8] = b"VICMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v1";
+const VERSION: &[u8] = b"warm-manifest-v2";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
@@ -76,6 +76,16 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_CORES",
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
+    "LARP_PIPELINE_DEPENDENCIES",
+    "LARP_PIPELINE_PRETRANSLATE",
+    "LARP_PIPELINE_COLD_INDEX",
+    "LARP_PIPELINE_CORE_PLACEMENT",
+    "LARP_PIPELINE_WORKERS",
+    "LARP_PRELOAD_THREADS",
+    "LARP_PRELOAD_CPU",
+    "LARP_PRELOAD_NO_DEPTH",
+    "LARP_LAZY_PIPELINES",
+    "LARP_DESCRIPTOR_PUBLICATION",
     "LARP_IN_WORLD_PIPELINE_WORKERS",
     "LARP_HITCH_MS",
     "LARP_RR_PREWARM_SR",
@@ -428,7 +438,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!("warm-manifest-v2.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -472,11 +482,11 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
-    exe: [u8; 32],
-    /// The translation's settings ([`translation_settings`]); its sources
-    /// are in [`Parts::exe`].
+    /// Production pipeline-description and shader compiler sources.
+    pipeline_abi: [u8; 32],
+    /// Device vendor, model, subsystem, revision and user-mode driver version.
+    adapter: [u8; 24],
+    /// The translation settings and the effective device capabilities.
     translation: [u8; 32],
     /// The screen effects left out (`crate::shader_cache::postfx_asked`):
     /// given by the settings file, not the environment, they change the
@@ -503,7 +513,8 @@ impl Parts {
         };
         part(VERSION);
         part(&self.dir);
-        part(&self.exe);
+        part(&self.pipeline_abi);
+        part(&self.adapter);
         part(&self.translation);
         let postfx = self.postfx;
         part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
@@ -524,17 +535,12 @@ impl Parts {
 
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
-    let _ = crate::host::host();
+    let host = crate::host::host()?;
     let parts = Parts {
-        dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
+        // The cache location itself cannot affect a compiled blob.
+        dir: dir.file_name().unwrap_or(dir.as_os_str()).as_encoded_bytes().to_vec(),
+        pipeline_abi: pipeline_abi(),
+        adapter: host.pipeline_adapter_identity(),
         translation: translation_settings(),
         // The settings file is read before the title runs (`larp_hle::settings::load`),
         // so before its first pipeline loads the manifest (`make::listed`).
@@ -584,11 +590,49 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
+/// Compatibility of the code that determines a pipeline blob name, independent
+/// of executable location, audio, presentation and runtime scheduling changes.
+fn pipeline_abi() -> [u8; 32] {
+    static ID: OnceLock<[u8; 32]> = OnceLock::new();
+    *ID.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        let make = include_str!("make.rs");
+        // The queue policy is independent of the PSO description. Fall back
+        // to the full source if these owning functions are reorganised.
+        let description = make.split_once("    fn make(&self) {")
+            .and_then(|(_, tail)| tail.split_once("    fn computes(&self) -> bool"))
+            .map_or(make, |(body, _)| body);
+        let key = make.split_once("pub(crate) fn key_of")
+            .and_then(|(_, tail)| tail.split_once("fn warm_or_make"))
+            .map_or(make, |(body, _)| body);
+        let sources = [
+            description, key,
+            include_str!("host.rs"), include_str!("samplers.rs"), include_str!("blobs.rs"),
+            include_str!("../pipeline.rs"), include_str!("../root.rs"), include_str!("../resource.rs"),
+            include_str!("../rt.rs"), include_str!("../shader_cache.rs"), include_str!("../shader_replace.rs"),
+            include_str!("../../Cargo.toml"), include_str!("../../../larp-shader/Cargo.toml"),
+            include_str!("../../../larp-shader/src/emit/by_hash/alike.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/batched_lane_reads.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/bounded_scalar_reads.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/chosen_samplers.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/code.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/counted_views.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/defrag_scan.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/exchanged_adds.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/half_wave_lds.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/idle_lds_reads.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/ordered_views.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/own_barriers.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/rules.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/stripped_gone.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/whole.rs"),
+        ];
+        for source in larp_shader::sources().iter().copied().chain(sources) {
+            hash.update(&(source.len() as u64).to_le_bytes());
+            hash.update(source.as_bytes());
+        }
+        *hash.finalize().as_bytes()
+    })
 }
 
 /// The loaded module `name`: its path and the bytes of its file, or that it
@@ -614,7 +658,6 @@ fn module(name: &str) -> Vec<u8> {
     };
     let path = PathBuf::from(OsString::from_wide(path));
     out.extend_from_slice(b": ");
-    out.extend_from_slice(path.as_os_str().as_encoded_bytes());
     match module_bytes(&path) {
         Ok(identity) => {
             out.push(1);
@@ -622,6 +665,7 @@ fn module(name: &str) -> Vec<u8> {
         }
         Err(e) => {
             out.push(0);
+            out.extend_from_slice(path.as_os_str().as_encoded_bytes());
             out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes());
         }
     }
@@ -640,6 +684,8 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 /// Whether the variable `key` may change what a pipeline is described as.
 fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
+    let canonical = key.strip_prefix("DAIRI_").map_or(key.clone(), |suffix| format!("LARP_{suffix}"));
+    let key = canonical;
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
@@ -662,7 +708,8 @@ mod tests {
     fn parts() -> Parts {
         Parts {
             dir: b"F:/cache/pipelines/blobs".to_vec(),
-            exe: [1; 32],
+            pipeline_abi: [1; 32],
+            adapter: [2; 24],
             translation: [2; 32],
             postfx: Strips::default(),
             diagnostics: false,
@@ -683,9 +730,9 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 16] = [
+        let flips: [(&str, Flip); 17] = [
             ("dir", |p| p.dir.push(b'2')),
-            ("exe", |p| p.exe[31] ^= 1),
+            ("exe", |p| p.pipeline_abi[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("depth of field left out", |p| p.postfx.dof = true),
             ("vignette left out", |p| p.postfx.vignette = true),
@@ -693,6 +740,7 @@ mod tests {
             ("heat haze left out", |p| p.postfx.heat_haze = true),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
+            ("adapter driver", |p| p.adapter[16] ^= 1),
             ("samplers refused", |p| p.samplers = b"this run's places"),
             ("samplers unordered", |p| p.samplers = b"unordered"),
             ("d3d12", |p| p.modules[0].push(b'!')),
@@ -714,6 +762,7 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
+            "DAIRI_PIPELINE_DEPENDENCIES", "DAIRI_PIPELINE_CORE_PLACEMENT", "LARP_PIPELINE_WORKERS",
             "LARP_UPLOAD_ARENA_SHARED",
             "LARP_DSTORAGE_ADAPTIVE_STAGING",
             "LARP_DSTORAGE_BACKGROUND_CORES",
