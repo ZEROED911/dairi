@@ -58,7 +58,7 @@ struct Page {
     version: u64,
 }
 
-fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         !crate::env_var("DAIRI_DESCRIPTOR_PUBLICATION").is_ok_and(|value| {

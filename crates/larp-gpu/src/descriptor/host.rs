@@ -12,6 +12,10 @@ use std::sync::Mutex;
 
 mod publication;
 
+pub(crate) fn publication_enabled() -> bool {
+    publication::enabled()
+}
+
 pub(crate) fn publication_counts() -> [u64; 4] {
     publication::counts()
 }

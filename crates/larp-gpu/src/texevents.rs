@@ -1019,7 +1019,7 @@ impl Hosted {
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
-        let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
+        let _ = self.sent.compare_exchange(0, number, std::sync::atomic::Ordering::Release, Relaxed);
         self.ready.store(true, Relaxed);
     }
 
@@ -1027,6 +1027,17 @@ impl Hosted {
     /// after its first copy: the copy is on the queue, and every submission
     /// sent before it has finished (the host's one queue runs them in
     /// order).
+    /// Mirror publication waits previous readers. A recorded graphics upload
+    /// precedes the next consumer, including native compute via sends_at.
+    /// Keep the stronger completion rule for eviction and the legacy heap path.
+    fn publishable(&self) -> bool {
+        if crate::descriptor::host::publication_enabled() {
+            self.sent.load(std::sync::atomic::Ordering::Acquire) != 0
+        } else {
+            self.copied_before_any_reader()
+        }
+    }
+
     fn copied_before_any_reader(&self) -> bool {
         let sent = self.sent.load(Relaxed);
         sent != 0 && crate::host::finished() + 1 >= sent
@@ -2745,7 +2756,7 @@ struct MakingSeen {
 /// whether nothing runs on the card (the copy not sent yet, every
 /// submission started has finished).
 fn exposure(new: &Hosted) -> Option<bool> {
-    (!new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
+    (!new.publishable()).then(|| crate::host::finished() >= crate::host::started())
 }
 
 /// Counts a write that came while a list could run before the copy (a
@@ -3106,7 +3117,7 @@ pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
         let mut held = held();
-        due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
+        due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.publishable()).map(
             |(&handle, h)| {
                 h.due = true;
                 handle
