@@ -6664,11 +6664,26 @@ impl<'a> Lower<'a> {
         let one = self.s.m.i32(1);
         let peer = self.s.m.bin(at, Bin::Xor, half, one);
         let lds = self.s.lds();
+        // Both inputs are host-wave uniform, and all group lanes reach this
+        // exchange. Only the first lane of each wave needs to write the
+        // pair of LDS words. The branch joins before the first barrier.
+        debug_assert_eq!(at, self.cur);
+        let guard = if super::shader_opt() & super::SINGLE_WAVE_PUBLISH != 0 {
+            let lane = self.lane_index();
+            let zero = self.s.m.i32(0);
+            Some(self.s.m.cmp(at, pred::EQ, lane, zero))
+        } else {
+            None
+        };
+        let guarded = self.begin_guarded(guard);
+        let at = self.cur;
         for (base, value) in [(pair, first), (other_pair, second)] {
             let index = self.s.m.bin(at, Bin::Add, base, half);
             let ptr = self.s.m.element(at, lds, index);
             self.s.m.store(at, ptr, value);
         }
+        self.end_guarded(guarded, &[]);
+        let at = self.cur;
         self.group_sync(at);
         let first_peer = self.s.m.bin(at, Bin::Add, pair, peer);
         let first_peer = self.s.m.element(at, lds, first_peer);
@@ -12280,6 +12295,7 @@ impl<'a> Lower<'a> {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
                         let ((lo_has, hi_has), (lo, hi)) = self.exchange_two(c, has, mine);
+                        let c = self.cur;
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);

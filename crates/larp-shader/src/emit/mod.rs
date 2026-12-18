@@ -196,6 +196,8 @@ const FOLD_LEGACY_ZERO: u32 = 32_768;
 const PEER_EXCHANGE: u32 = 1 << 17;
 /// Share one pair of group meetings across two dependent exchange words.
 const FUSED_EXCHANGE: u32 = 1 << 18;
+/// One publisher per host wave for a pair of uniform exchange words.
+const SINGLE_WAVE_PUBLISH: u32 = 1 << 19;
 
 /// The exact lowering rewrites taken since process start.
 pub fn exact_lowering_totals() -> [u64; 3] {
@@ -252,7 +254,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | bitcode::opt::EARLY_RECIPROCALS | FAST_MUL_LEGACY | FAST_FP | PRECISE_UAV_FENCES | FOLD_LEGACY_ZERO | PEER_EXCHANGE | FUSED_EXCHANGE;
+    let all = bitcode::opt::ALL | bitcode::opt::EARLY_RECIPROCALS | FAST_MUL_LEGACY | FAST_FP | PRECISE_UAV_FENCES | FOLD_LEGACY_ZERO | PEER_EXCHANGE | FUSED_EXCHANGE | SINGLE_WAVE_PUBLISH;
     parsed.map_or(all, |n| n & all)
 }
 
