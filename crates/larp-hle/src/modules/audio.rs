@@ -19,8 +19,8 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use super::xasync::E_INVALIDARG;
@@ -57,14 +57,25 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // The APU heap.
 
 struct Block {
+    host: usize,
     size: usize,
     apu: u32,
     layout: Layout,
 }
 
+impl Drop for Block {
+    fn drop(&mut self) {
+        // A freed allocation may still have one decoder reading its packet.
+        // Return its device range only once the last operation has released it.
+        lock(&HEAP).give_back(self.apu, self.apu + self.layout.size() as u32);
+        // SAFETY: this is the allocation made with this same layout.
+        unsafe { std::alloc::dealloc(self.host as *mut u8, self.layout) };
+    }
+}
+
 struct Heap {
     /// By host address.
-    blocks: BTreeMap<usize, Block>,
+    blocks: BTreeMap<usize, Arc<Block>>,
     /// Host address by device address.
     by_apu: BTreeMap<u32, usize>,
     /// Free device address ranges, start to end, merged with neighbours.
@@ -130,7 +141,7 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         return None;
     }
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Arc::new(Block { host: ptr as usize, size, apu, layout }));
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -146,10 +157,8 @@ fn heap_free(ptr: *mut u8) {
         return;
     };
     heap.by_apu.remove(&block.apu);
-    heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    drop(block);
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -200,16 +209,34 @@ fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
     offset.checked_add(len).is_some_and(|end| end <= size)
 }
 
-/// `len` bytes of title memory at a device address, if one heap block holds
-/// them all.
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+/// A checked range that pins the allocation while a worker owns it.
+struct HeapRange {
+    block: Arc<Block>,
+    offset: usize,
+    len: usize,
+}
+
+impl HeapRange {
+    /// The caller owns compressed input until the context releases its VALID bit.
+    fn read(&self) -> &[u8] {
+        // SAFETY: the range is checked and the Arc keeps it allocated.
+        unsafe { std::slice::from_raw_parts((self.block.host + self.offset) as *const u8, self.len) }
+    }
+
+    /// The caller owns the unpublished output block until its write credit moves.
+    fn write(&mut self) -> &mut [u8] {
+        // SAFETY: the range is checked and the Arc keeps it allocated.
+        unsafe { std::slice::from_raw_parts_mut((self.block.host + self.offset) as *mut u8, self.len) }
+    }
+}
+
+fn heap_range(apu: u32, len: usize) -> Option<HeapRange> {
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    heap_range_fits(heap.blocks[&host].size, offset, len)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+    let block = &heap.blocks[&host];
+    heap_range_fits(block.size, offset, len)
+        .then(|| HeapRange { block: Arc::clone(block), offset, len })
 }
 
 pub extern "system" fn ApuAlloc(
@@ -295,7 +322,11 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     *allocated = Some(arrays.map(|p| p as usize));
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
-    xma.slots = (0..counts[4]).map(|_| Slot { voice: Mutex::new(None), ring: Mutex::new(Taken::default()) }).collect();
+    xma.slots = (0..counts[4]).map(|_| Slot {
+        enabled: AtomicBool::new(false),
+        voice: Mutex::new(None),
+        ring: Mutex::new(Taken::default()),
+    }).collect();
     *lock(&BUFFERS) = (0..counts[4]).map(|_| new_buffers(tuning().lead_ms)).collect();
     S_OK
 }
@@ -344,8 +375,8 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //   and "writable" (set) by the read command, the write block and
 //   "writable" (cleared) by the decoder. The decoder takes it once a
 //   block, when the block's samples are in place, for those words alone.
-//   A read command can refill freed blocks from decoded PCM if it can take
-//   the voice with try_lock, so it never waits for decoding.
+//   Reading only consumes published blocks and wakes the decoder. The mixer
+//   never copies PCM, looks up a heap range, or enters the voice lock.
 // - `voice`, over the decoding state. The decoder holds it for one output
 //   block and then goes on to the next context (`Xma::pump`), so enabling
 //   or disabling a context waits for one block's decoding at most, and
@@ -378,13 +409,12 @@ struct Tuning {
 fn tuning() -> &'static Tuning {
     static TUNING: OnceLock<Tuning> = OnceLock::new();
     TUNING.get_or_init(|| {
-        let enabled =
-            |name| !std::env::var(name).is_ok_and(|value| matches!(value.trim(), "0" | "off"));
+        let enabled = larp_gpu::enabled_by_default;
         let millis = |name, default, max| {
-            let Ok(value) = std::env::var(name) else {
+            let Ok(value) = larp_gpu::env_var(name) else {
                 return default;
             };
-            match value.trim() {
+            match larp_gpu::env_value_unquoted(&value) {
                 "off" => 0,
                 "1" | "on" => default,
                 value => match value.parse::<u32>() {
@@ -421,6 +451,47 @@ const SHIELD_GIVE_BACK_MS: u32 = 5;
 const SHIELD_CALM_PASSES: u32 = 200;
 /// A pass at least this long is a spike.
 const SLOW_PASS_MS: u128 = 4;
+
+struct AudioStats {
+    produced: AtomicU64,
+    consumed: AtomicU64,
+    short_reads: AtomicU64,
+    underruns: AtomicU64,
+    bad_frames: AtomicU64,
+    pass_us: AtomicU64,
+}
+
+static STATS: AudioStats = AudioStats {
+    produced: AtomicU64::new(0),
+    consumed: AtomicU64::new(0),
+    short_reads: AtomicU64::new(0),
+    underruns: AtomicU64::new(0),
+    bad_frames: AtomicU64::new(0),
+    pass_us: AtomicU64::new(0),
+};
+
+pub(super) fn register_telemetry() {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| larp_gpu::on_every_report(report));
+}
+
+fn report() {
+    let produced = STATS.produced.load(Ordering::Relaxed);
+    if produced != 0 {
+        tracing::info!(
+            produced_blocks = produced,
+            consumed_blocks = STATS.consumed.load(Ordering::Relaxed),
+            short_read_blocks = STATS.short_reads.load(Ordering::Relaxed),
+            dry_rings = STATS.underruns.load(Ordering::Relaxed),
+            bad_frames = STATS.bad_frames.load(Ordering::Relaxed),
+            pass_most_us = STATS.pass_us.load(Ordering::Relaxed),
+            shield_ms = SHIELD_MS.load(Ordering::Relaxed),
+            "audio XMA"
+        );
+    }
+    super::apu::report();
+    super::dsp::report();
+}
 
 /// The shield after a pass: `(extra ms, quick passes in a row)`.
 fn shield_next(extra: u32, calm: u32, slow: bool, ran_dry: bool) -> (u32, u32) {
@@ -471,7 +542,8 @@ type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
 static BUFFERS: Mutex<Vec<VoiceBuffers>> = Mutex::new(Vec::new());
 
 fn new_buffers(lead_ms: u32) -> VoiceBuffers {
-    let lead = SAMPLE_RATES[3] as usize * lead_ms as usize / 1000;
+    let shield = if lead_ms == 0 { 0 } else { SHIELD_MOST_MS };
+    let lead = SAMPLE_RATES[3] as usize * (lead_ms + shield) as usize / 1000;
     let samples = 2 * (lead + 2 * (xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK));
     (
         VecDeque::with_capacity(samples),
@@ -567,6 +639,7 @@ struct Taken {
 
 /// A context's state on our side, under its two locks (the text above).
 struct Slot {
+    enabled: AtomicBool,
     /// `Some` while the context is enabled.
     voice: Mutex<Option<Voice>>,
     /// Held over every write of the ring's shared words.
@@ -650,9 +723,9 @@ struct Context(*mut u32);
 
 impl Context {
     fn get(self, word: usize) -> u32 {
-        // SAFETY: inside the context array; the title reads and writes it
-        // concurrently, like the hardware's.
-        unsafe { self.0.add(word).read_volatile() }
+        // SAFETY: aligned words of a live context. Acquire pairs with the
+        // producer's publication of VALID bits and the ring positions.
+        unsafe { AtomicU32::from_ptr(self.0.add(word)).load(Ordering::Acquire) }
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
@@ -708,6 +781,7 @@ impl Xma {
         let skip = context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES;
         *voice = Some(Voice::new(buffers, skip));
         *lock(&slot.ring) = Taken::default();
+        slot.enabled.store(true, Ordering::Release);
         drop(voice);
         #[cfg(feature = "diagnostics")]
         count::ENABLES.fetch_add(1, Ordering::Relaxed);
@@ -721,6 +795,7 @@ impl Xma {
         let slot = &self.slots[index as usize];
         let (voice, taken) = {
             let mut voice = lock_for_command(&slot.voice);
+            slot.enabled.store(false, Ordering::Release);
             (voice.take(), *lock(&slot.ring))
         };
         #[cfg(feature = "diagnostics")]
@@ -772,28 +847,30 @@ impl Xma {
         // this read block.
         let slot = &self.slots[index as usize];
         let mut taken = lock_for_command(&slot.ring);
-        let size = context.field(0, 22, 5).max(1);
-        let read = advance_block(context.field(9, 0, 5), blocks, size);
-        context.set_field(9, 0, 5, read);
-        if blocks > 0 {
-            context.set_field(1, 31, 1, 1);
-            if tuning().lead_ms != 0
-                && let Ok(mut voice) = slot.voice.try_lock()
-                && let Some(voice) = &mut *voice
-            {
-                while let Some(write) = fill_block(context, voice) {
-                    publish(context, write);
-                }
-            }
+        let size = context.field(0, 22, 5);
+        if size == 0 {
+            return;
         }
-        taken.blocks += blocks as usize;
+        let available = ring_available(context);
+        let consumed = blocks.min(available);
+        let read = advance_block(context.field(9, 0, 5), consumed, size);
+        context.set_field(9, 0, 5, read);
+        if consumed > 0 {
+            context.set_field(1, 31, 1, 1);
+        }
+        taken.blocks += consumed as usize;
         taken.takes += 1;
-        taken.partial_takes += u32::from(blocks < size);
+        taken.partial_takes += u32::from(consumed < size);
+        STATS.consumed.fetch_add(u64::from(consumed), Ordering::Relaxed);
+        STATS.short_reads.fetch_add(u64::from(blocks - consumed), Ordering::Relaxed);
         // Empty (writable, and the write block at the read block) before the input ran out.
         let ran_dry =
             context.field(1, 31, 1) == 1 && context.field(0, 27, 5) % size == read && context.field(2, 31, 1) == 0;
         if ran_dry && tuning().lead_ms != 0 {
             RING_RAN_DRY.store(true, Ordering::Relaxed);
+        }
+        if ran_dry {
+            STATS.underruns.fetch_add(1, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -810,19 +887,28 @@ impl Xma {
     /// belongs to exactly one decoder worker.
     /// `busy` is the caller's list, kept between calls for its memory.
     /// Returns how many contexts are enabled.
-    fn pump_partition(&self, busy: &mut Vec<u32>, worker: usize, workers: usize) -> u32 {
+    fn pump_partition(&self, busy: &mut Vec<(u32, u32)>, worker: usize, workers: usize) -> u32 {
         let start = Instant::now();
         busy.clear();
-        busy.extend((worker..self.slots.len()).step_by(workers).map(|index| index as u32));
+        busy.extend((worker..self.slots.len())
+            .step_by(workers)
+            .filter(|&index| self.slots[index].enabled.load(Ordering::Acquire))
+            .filter_map(|index| {
+                let context = self.context(index as u32)?;
+                let frames = ring_available(context) * SAMPLES_PER_BLOCK as u32 / context.channels() as u32;
+                let remaining_us = frames * 1_000_000 / context.sample_rate();
+                Some((remaining_us, index as u32))
+            }));
+        busy.sort_unstable();
         let mut active = 0;
         let mut first = true;
         let tuning = tuning();
         // Keep a voice in the next round if it wrote a block or decoded ahead.
         // Bound the pass when decoding ahead so one voice cannot monopolize it.
         let mut rounds = 0;
-        while !busy.is_empty() && (tuning.lead_ms == 0 || rounds < 64) {
+        while !busy.is_empty() && rounds < 64 {
             rounds += 1;
-            busy.retain(|&index| {
+            busy.retain(|&(_, index)| {
                 let Some(context) = self.context(index) else {
                     return false;
                 };
@@ -837,6 +923,7 @@ impl Xma {
             first = false;
         }
         let took = start.elapsed();
+        STATS.pass_us.fetch_max(took.as_micros() as u64, Ordering::Relaxed);
         if took.as_millis() >= SLOW_PASS_MS {
             tracing::debug!(active, ms = took.as_millis(), "XMA decoding: a slow pass");
         }
@@ -887,21 +974,12 @@ fn step_tuned(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Take
             "XMA voice: input used up and still enabled 1 s later (expected 0)"
         );
     }
-    let mut busy = false;
-    if tuning.lead_ms != 0 {
-        let shield = SHIELD_MS.load(Ordering::Relaxed);
-        let want = lead_samples(context.sample_rate() as usize, context.channels(), tuning.lead_ms, shield);
-        // Under the shield a voice may catch up two more frames a round.
-        for _ in 0..if shield > 0 { 4 } else { 2 } {
-            if voice.pcm.len() >= want || !decode(context, voice, tuning) {
-                break;
-            }
-            busy = true;
-        }
-    }
-    // Writers only clear "writable" while holding the voice lock.
+    // Service the guest ring before spare decode-ahead. Full rings can decode
+    // ahead by one frame per round; empty rings get playable PCM first.
     if context.field(1, 31, 1) == 0 {
-        return busy;
+        let want = lead_samples(context.sample_rate() as usize, context.channels(),
+            tuning.lead_ms, SHIELD_MS.load(Ordering::Relaxed));
+        return voice.pcm.len() < want && decode(context, voice, tuning);
     }
     // One decode step can leave less than a block (a switch of input buffer, a start skip
     // of whole subframes), so it is repeated until a block is there or the stream ends; a
@@ -915,18 +993,35 @@ fn step_tuned(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Take
         if voice.pcm.len() == before {
             empty_steps += 1;
             if empty_steps > 16 {
-                return busy;
+                return false;
             }
         } else {
             empty_steps = 0;
         }
     }
     let Some(write) = fill_block(context, voice) else {
-        return busy;
+        return false;
     };
     let _ring = lock(ring);
     publish(context, write);
+    STATS.produced.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// The write and read positions coincide at both empty and full; writable
+/// distinguishes them. Never grant a consumer credit for an unpublished block.
+fn ring_available(context: Context) -> u32 {
+    let size = context.field(0, 22, 5);
+    if size == 0 {
+        return 0;
+    }
+    let write = context.field(0, 27, 5) % size;
+    let read = context.field(9, 0, 5) % size;
+    if write == read && context.field(1, 31, 1) == 0 {
+        size
+    } else {
+        (write + size - read) % size
+    }
 }
 
 /// Wraps the block index without overflowing on a large read count.
@@ -947,8 +1042,8 @@ fn fill_block(context: Context, voice: &mut Voice) -> Option<u32> {
     }
     let write = context.field(0, 27, 5) % size;
     let address = context.get(7).checked_add(write * BLOCK_BYTES as u32)?;
-    let out = heap_bytes(address, BLOCK_BYTES)?;
-    for pair in out.as_chunks_mut::<2>().0 {
+    let mut out = heap_range(address, BLOCK_BYTES)?;
+    for pair in out.write().as_chunks_mut::<2>().0 {
         let sample = voice.pcm.pop_front().unwrap_or(0);
         voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
         pair.copy_from_slice(&sample.to_le_bytes());
@@ -1029,12 +1124,13 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let Some(data) = heap_range(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         context.set_field(2, 0, 26, 0);
         return true;
     };
+    let data = data.read();
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
@@ -1053,6 +1149,7 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&voice.encoded, frame.bits, pcm) {
         voice.trace.bad_frames += 1;
+        STATS.bad_frames.fetch_add(1, Ordering::Relaxed);
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
@@ -1101,6 +1198,7 @@ static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
 /// context. An unpark token also covers notifications that arrive before park.
 fn wake_decoder_slot(index: u32) {
     let threads = DECODERS.get_or_init(|| {
+        register_telemetry();
         let mut threads = Vec::with_capacity(XMA_WORKERS);
         for attempt in 0..XMA_WORKERS {
             // Number successful starts consecutively so a single worker owns
@@ -1481,6 +1579,54 @@ mod tests {
         publish(context, 1);
         assert_eq!(context.field(0, 27, 5), 1);
         assert_eq!(context.field(1, 31, 1), 0);
+    }
+
+    #[test]
+    fn pcm_blocks_are_published_once_and_wrap_without_overwrite() {
+        let (host, apu) = heap_alloc(2 * BLOCK_BYTES, 256).unwrap();
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set_field(0, 22, 5, 2);
+        context.set_field(1, 31, 1, 1);
+        context.set_field(7, 0, 32, apu);
+        let mut voice = Voice::new(new_buffers(60), 0);
+        voice.pcm.extend((0..3 * SAMPLES_PER_BLOCK).map(|sample| sample as i16));
+
+        assert_eq!(ring_available(context), 0);
+        publish(context, fill_block(context, &mut voice).unwrap());
+        assert_eq!(ring_available(context), 1);
+        publish(context, fill_block(context, &mut voice).unwrap());
+        assert_eq!(ring_available(context), 2);
+        assert_eq!(fill_block(context, &mut voice), None);
+
+        let range = heap_range(apu, 2 * BLOCK_BYTES).unwrap();
+        let before: Vec<_> = range.read().as_chunks::<2>().0.iter().map(|&p| i16::from_le_bytes(p)).collect();
+        assert_eq!(before, (0..2 * SAMPLES_PER_BLOCK).map(|sample| sample as i16).collect::<Vec<_>>());
+        context.set_field(9, 0, 5, 1);
+        context.set_field(1, 31, 1, 1);
+        assert_eq!(ring_available(context), 1);
+        publish(context, fill_block(context, &mut voice).unwrap());
+        assert_eq!(ring_available(context), 2);
+        let after: Vec<_> = range.read().as_chunks::<2>().0.iter().map(|&p| i16::from_le_bytes(p)).collect();
+        assert_eq!(&after[..SAMPLES_PER_BLOCK], &(2 * SAMPLES_PER_BLOCK..3 * SAMPLES_PER_BLOCK)
+            .map(|sample| sample as i16).collect::<Vec<_>>());
+        assert_eq!(&after[SAMPLES_PER_BLOCK..], &before[SAMPLES_PER_BLOCK..]);
+        drop(range);
+        heap_free(host);
+    }
+
+    #[test]
+    fn freeing_a_packet_does_not_reclaim_its_live_decoder_range() {
+        let (host, apu) = heap_alloc(256, 256).unwrap();
+        let mut lease = heap_range(apu, 256).unwrap();
+        lease.write()[0] = 73;
+        heap_free(host);
+        assert!(heap_range(apu, 256).is_none());
+        let (next, next_apu) = heap_alloc(256, 256).unwrap();
+        assert_ne!(next_apu, apu);
+        assert_eq!(lease.read()[0], 73);
+        drop(lease);
+        heap_free(next);
     }
 
     #[test]
