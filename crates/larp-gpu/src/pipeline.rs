@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -80,7 +80,10 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+type ShaderEntry = Arc<OnceLock<Arc<Shader>>>;
+const SHADER_SHARDS: usize = 32;
+static SHADERS: LazyLock<[Mutex<HashMap<[u8; 32], ShaderEntry>>; SHADER_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(HashMap::new())));
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -133,10 +136,11 @@ pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
         return;
     }
-    let snapshot: Vec<Arc<Shader>> = {
-        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
-    };
+    let mut snapshot = Vec::new();
+    for shard in SHADERS.iter() {
+        let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        snapshot.extend(shard.values().filter_map(|entry| entry.get().cloned()));
+    }
     let mut count = 0u64;
     let mut freed = 0u64;
     for s in &snapshot {
@@ -158,11 +162,12 @@ pub(crate) fn shed_dxil() {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
+    let shard = &SHADERS[usize::from(full.as_bytes()[0]) % SHADER_SHARDS];
+    let entry = shard.lock().unwrap_or_else(|e| e.into_inner())
+        .entry(*full.as_bytes()).or_insert_with(|| Arc::new(OnceLock::new())).clone();
+    // Expensive container analysis and allocation occur outside the shard.
+    // Competing permutations of this shader join its single initializer.
+    entry.get_or_init(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {

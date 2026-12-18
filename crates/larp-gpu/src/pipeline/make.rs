@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod dependencies;
+
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -397,6 +399,7 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    warm_candidate: AtomicBool,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
     preload_tier: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
@@ -458,6 +461,7 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            warm_candidate: AtomicBool::new(false),
             preload_tier: AtomicU8::new(tier),
             made: OnceLock::new(),
             key,
@@ -477,6 +481,7 @@ impl Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            warm_candidate: AtomicBool::new(false),
             preload_tier: AtomicU8::new(TIER_NONE),
             made: OnceLock::new(),
             key: quad_key(&base.key),
@@ -1274,7 +1279,11 @@ fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
         // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
+        if let Some(graph) = &mut queue.dependencies {
+            graph.bump(p);
+        } else {
+            queue.requested.push_front(p.clone());
+        }
     }
 }
 
@@ -2025,7 +2034,7 @@ const GRAPHICS_SCAN: usize = 256;
 
 enum Work {
     Pipeline(Arc<Pending>),
-    Shader { shader: Arc<Shader>, key: usize, quad: bool },
+    Shader { shader: Arc<Shader>, key: usize, quad: bool, urgent: bool },
 }
 
 /// Tail translations discovered once when the ordinary cold window runs
@@ -2073,6 +2082,7 @@ struct Queue {
     preparing: BTreeSet<usize>,
     failed_preparation: BTreeSet<usize>,
     cold_stages: Option<ColdStages>,
+    dependencies: Option<dependencies::Graph>,
 }
 
 impl Queue {
@@ -2089,6 +2099,7 @@ impl Queue {
             preparing: BTreeSet::new(),
             failed_preparation: BTreeSet::new(),
             cold_stages: None,
+            dependencies: None,
         }
     }
 
@@ -2105,6 +2116,10 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
+        if let Some(graph) = &mut self.dependencies {
+            graph.add(p.clone());
+            return Some(prev == NOT_QUEUED);
+        }
         if let Some(stages) = &mut self.cold_stages {
             stages.add(p);
         }
@@ -2121,6 +2136,26 @@ impl Queue {
             }
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    fn pop_dependency(&mut self, worker: usize, bulk: bool) -> Option<Work> {
+        self.done(worker);
+        let graph = self.dependencies.get_or_insert_with(|| {
+            let mut graph = dependencies::Graph::default();
+            for lane in [&mut self.requested, &mut self.compute_queued, &mut self.preload_drawn,
+                &mut self.preload_shadows, &mut self.preload_other, &mut self.queued]
+            {
+                for pending in lane.drain(..) { graph.add(pending); }
+            }
+            graph
+        });
+        let work = graph.pop(bulk, &self.compiling)?;
+        if let Work::Pipeline(pending) = &work {
+            for key in pending.stage_keys() {
+                if self.started.insert(key) { self.compiling.push((worker, key)); }
+            }
+        }
+        Some(work)
     }
 
     fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
@@ -2188,7 +2223,7 @@ impl Queue {
             while let Some((shader, key, quad)) = stages.pending.pop_front() {
                 let translated = if quad { shader.quad.get().is_some() } else { shader.translated.get().is_some() };
                 if !translated && !self.failed_preparation.contains(&key) && self.preparing.insert(key) {
-                    return Some(Work::Shader { shader, key, quad });
+                    return Some(Work::Shader { shader, key, quad, urgent: false });
                 }
             }
         }
@@ -2241,7 +2276,7 @@ impl Queue {
             }
             if let Some((shader, key, quad)) = prepare {
                 self.preparing.insert(key);
-                return Some(Work::Shader { shader, key, quad });
+                return Some(Work::Shader { shader, key, quad, urgent: false });
             }
         }
         None
@@ -2310,6 +2345,12 @@ fn wake_all() {
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
+fn dependency_mode() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::enabled_by_default("DAIRI_PIPELINE_PRETRANSLATE")
+        && crate::enabled_by_default("DAIRI_PIPELINE_DEPENDENCIES"))
+}
+
 fn start(p: &Arc<Pending>, priority: u8) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
@@ -2321,6 +2362,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
             p.make();
         }
         return;
+    }
+    if dependency_mode() && priority == QUEUED && !p.computes() && !p.should_preload_keep()
+        && p.asked.load(Ordering::Relaxed) == u64::MAX && super::manifest::mode() == super::manifest::Mode::On
+    {
+        let skip = super::manifest::expected(&p.key).as_deref().is_some_and(super::blobs::on_disk);
+        p.warm_candidate.store(skip, Ordering::Relaxed);
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
@@ -2394,7 +2441,9 @@ fn next(worker: usize, steady: usize) -> Work {
         if !cold && queue.cold_stages.is_some() {
             queue.cold_stages = None;
         }
-        let work = if cold {
+        let work = if dependency_mode() && (bulk || lane != WorkerLane::BulkOnly) {
+            queue.pop_dependency(worker, bulk || lane == WorkerLane::All)
+        } else if cold {
             queue.pop_cold(worker)
         } else if bulk || lane == WorkerLane::All {
             queue.pop(worker).map(Work::Pipeline)
@@ -2970,6 +3019,7 @@ fn workers() -> bool {
                 .spawn(move || {
                     crate::host::disable_thread_power_throttling();
                     crate::governor::register(crate::governor::Class::Background);
+                    if crate::deadline::enabled() { let _ = crate::deadline::Producer::register(); }
                     // Its blobs wait for room in the writers' queue; a
                     // title thread's do not (`super::blobs::queue`).
                     super::blobs::waits_for_room();
@@ -2983,15 +3033,30 @@ fn workers() -> bool {
                         if !bulk { sync_driver_compiler_priority(false); }
                         let p = match work {
                             Work::Pipeline(p) => p,
-                            Work::Shader { shader, key, quad } => {
+                            Work::Shader { shader, key, quad, urgent } => {
+                                if urgent { sync_worker_priority(true, &mut current_bulk); }
+                                let began = Instant::now();
+                                BUSY.fetch_add(1, Ordering::Relaxed);
                                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     if quad { shader.quad_translated(); } else { shader.translated(); }
                                 }));
+                                BUSY.fetch_sub(1, Ordering::Relaxed);
+                                WORKER_NS[0].fetch_add((began - asked).as_nanos() as u64, Ordering::Relaxed);
+                                WORKER_NS[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                if result.is_err() {
+                                    tracing::error!(hash = %shader.hash, quad, "shader stage producer panicked");
+                                    if quad { let _ = shader.quad.set(None); } else { let _ = shader.translated.set(None); }
+                                }
                                 {
                                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                                    queue.preparing.remove(&key);
-                                    if result.is_err() { queue.failed_preparation.insert(key); }
+                                    if let Some(graph) = &mut queue.dependencies {
+                                        graph.complete(key, result.is_err());
+                                    } else {
+                                        queue.preparing.remove(&key);
+                                        if result.is_err() { queue.failed_preparation.insert(key); }
+                                    }
                                 }
+                                sync_worker_priority(bulk_building(), &mut current_bulk);
                                 wake_all();
                                 continue;
                             }
@@ -3081,6 +3146,37 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
+    fn dependency_queue_unblocks_shared_stages_and_promotes_foreground() {
+        let shader = |hash: &str| Arc::new(Shader { stage: "compute", hash: hash.into(), cull: false,
+            container: Vec::new(), builder_spilled: OnceLock::new(), translated: OnceLock::new(),
+            unreplaced: OnceLock::new(), quad: OnceLock::new() });
+        let a = shader("a"); let b = shader("b");
+        let first = Arc::new(Pending::new(vec![a.clone()], None));
+        let shared = Arc::new(Pending::new(vec![a.clone()], None));
+        let independent = Arc::new(Pending::new(vec![b.clone()], None));
+        let mut queue = Queue::new();
+        for p in [&first, &shared, &independent] { assert_eq!(queue.push(p, QUEUED), Some(true)); }
+        let Some(Work::Shader { key, shader: picked, .. }) = queue.pop_dependency(0, true) else { panic!() };
+        assert!(Arc::ptr_eq(&a, &picked));
+        assert_eq!(queue.push(&shared, REQUESTED), Some(false));
+        assert!(queue.pop_dependency(1, false).is_none(), "one stage producer per dependency");
+        let Some(Work::Shader { key: b_key, shader: picked, .. }) = queue.pop_dependency(1, true) else { panic!() };
+        assert!(Arc::ptr_eq(&b, &picked));
+        assert!(queue.pop_dependency(2, true).is_none());
+        a.translated.set(None).ok().unwrap();
+        queue.dependencies.as_mut().unwrap().complete(key, false);
+        let Some(Work::Pipeline(p)) = queue.pop_dependency(2, false) else { panic!() };
+        assert!(Arc::ptr_eq(&p, &shared));
+        b.translated.set(None).ok().unwrap();
+        queue.dependencies.as_mut().unwrap().complete(b_key, false);
+        let Some(Work::Pipeline(p)) = queue.pop_dependency(1, true) else { panic!() };
+        assert!(Arc::ptr_eq(&p, &independent));
+        let Some(Work::Pipeline(p)) = queue.pop_dependency(2, true) else { panic!() };
+        assert!(Arc::ptr_eq(&p, &first));
+        assert!(queue.pop_dependency(0, true).is_none());
+    }
+
+    #[test]
     fn cold_worker_queue_claims_distinct_translations_before_driver_work() {
         let shader = |hash: &str| Arc::new(Shader { stage: "compute", hash: hash.into(), cull: false,
             container: Vec::new(), builder_spilled: OnceLock::new(), translated: OnceLock::new(),
@@ -3091,9 +3187,9 @@ mod tests {
         let independent = Arc::new(Pending::new(vec![b.clone()], None));
         let mut queue = Queue::new();
         for p in [&first, &shared, &independent] { assert_eq!(queue.push(p, QUEUED), Some(true)); }
-        let Some(Work::Shader { key: a_key, shader, quad: false }) = queue.pop_cold(0) else { panic!() };
+        let Some(Work::Shader { key: a_key, shader, quad: false, .. }) = queue.pop_cold(0) else { panic!() };
         assert!(Arc::ptr_eq(&shader, &a));
-        let Some(Work::Shader { key: b_key, shader, quad: false }) = queue.pop_cold(1) else { panic!() };
+        let Some(Work::Shader { key: b_key, shader, quad: false, .. }) = queue.pop_cold(1) else { panic!() };
         assert!(Arc::ptr_eq(&shader, &b));
         assert!(queue.pop_cold(2).is_none());
         assert!(a.translated.set(None).is_ok()); queue.preparing.remove(&a_key);
