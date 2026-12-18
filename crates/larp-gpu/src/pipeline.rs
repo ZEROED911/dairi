@@ -240,6 +240,34 @@ pub(crate) fn replay_stage(compute: bool) -> host::Stage {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn replay_image_stage() -> host::Stage {
+    use larp_shader::{HwStage, ResourceType, RootType, UsedResource};
+    let translated = Translated {
+        host: larp_shader::emit::HostShader {
+            stage: HwStage::Ps, dxil: Vec::new(),
+            user_data: vec![larp_shader::emit::UserData { index: 0, slot: 0, root: RootType::Table, dword: 0 }],
+            samplers: Vec::new(), static_samplers: Vec::new(),
+            root_cbvs: Vec::new(), root_srvs: vec![larp_shader::emit::SLOT_TABLES], root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0,
+            lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new(),
+        },
+        used: vec![UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0,
+            lower_bound: 0, stride: 8, dwords: 8, user_data: 0, slot: 0 }],
+        stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false,
+        dxil: Mutex::new(None), plan: OnceLock::new(),
+    };
+    let plan = translated.plan();
+    let shader = Arc::new(Shader { stage: "ps", hash: "bench".into(), cull: false, container: Vec::new(),
+        builder_spilled: OnceLock::new(), translated: OnceLock::from(Some(translated)),
+        unreplaced: OnceLock::new(), quad: OnceLock::new(),
+    });
+    host::Stage {
+        shader, plan, root_cbvs: Vec::new(), root_srvs: vec![(larp_shader::emit::SLOT_TABLES, 1)], root_uavs: Vec::new(),
+        user_data: Some((0, 1)), walks_listed: false, heap_structures: false, quad: false, fallback: false,
+    }
+}
+
 impl Translated {
     /// Moves `host.dxil` into the sheddable slot and records its bytes in `KEPT`.
     fn store_dxil(&mut self) {

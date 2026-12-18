@@ -10,7 +10,9 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignat
 use windows::core::Interface;
 
 use crate::descriptor::{self, host::HostHeap};
-use crate::draw::ReplayRoot;
+use crate::draw::{ProgramImageKey, ProgramImageTable, ReplayRoot};
+use crate::pipeline::host::TablePlan;
+use crate::tablefill::{self, Described};
 use crate::shadow::Shadow;
 use larp_shader::{ResourceType, RootType};
 use larp_shader::emit::{SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, USER_VIEW_BIAS, sites};
@@ -19,13 +21,14 @@ const MAX_BINDINGS: usize = 16;
 
 #[derive(Clone, Copy)]
 enum Root {
-    Table(u64),
+    Table(u64, Described),
     View(u64, u64),
 }
 
 #[derive(Clone, Copy)]
-enum Input {
+enum Input<'a> {
     Sampler(Option<u32>),
+    Table(&'a TablePlan),
     View(ReplayRoot),
 }
 
@@ -43,35 +46,46 @@ struct Bindings {
     view_heap: usize,
     samplers: Vec<(u32, u64)>,
     views: Vec<View>,
+    images: Vec<ProgramImageTable>,
     seq: u64,
 }
 
 impl Bindings {
-    fn inputs(pipeline: &HostPipeline) -> Option<Vec<(u8, Input)>> {
+    fn inputs(pipeline: &HostPipeline) -> Option<Vec<(u8, Input<'_>)>> {
         if pipeline.slots != 0 || pipeline.mesh || pipeline.rects != RectMode::None {
             return None;
         }
         let mut inputs = Vec::new();
+        let image_tables = pipeline.stages.iter().any(|stage| stage.plan.lists);
         for s in &pipeline.stages {
             let t = s.translated();
             let plan = &s.plan;
-            if plan.lists || plan.memory || plan.structures || s.walks_listed || s.heap_structures
-                || plan.table_used.iter().any(|u| u.kind != ResourceType::Sampler)
+            if plan.memory || plan.structures || s.walks_listed || s.heap_structures
+                || plan.table_used.iter().any(|u| u.kind != ResourceType::Sampler && (!plan.lists || u.kind != ResourceType::Srv))
+                || image_tables && !s.root_uavs.is_empty()
             {
                 return None;
             }
             for u in &t.host.user_data {
                 match u.root {
                     RootType::Constants => {}
+                    RootType::Table if plan.lists && plan.tables.iter().any(|table| table.slot == u.slot) => {}
                     RootType::Table => inputs.push((u.slot, Input::Sampler(None))),
                     RootType::Other(USER_VIEW_BIAS) if s.root_srvs.iter().chain(&s.root_uavs)
                         .any(|&(slot, _)| slot == u.slot) => {}
                     _ => return None,
                 }
             }
-            inputs.extend(plan.table_used.iter().map(|u| (u.slot, Input::Sampler(Some(u.table_offset_dwords)))));
+            if plan.lists {
+                inputs.extend(plan.tables.iter().map(|table| (table.slot, Input::Table(table))));
+            } else {
+                inputs.extend(plan.table_used.iter().map(|u| (u.slot, Input::Sampler(Some(u.table_offset_dwords)))));
+            }
             inputs.extend(s.root_cbvs.iter().map(|&(slot, _)| (slot, Input::View(ReplayRoot::Cbv))));
             for &(slot, _) in &s.root_srvs {
+                if slot == SLOT_TABLES && plan.lists {
+                    continue;
+                }
                 if matches!(slot, SLOT_MEMORY | SLOT_TABLES | SLOT_STRIDES | SLOT_SHIFTS)
                     || sites::is_rtas_slot(slot)
                 {
@@ -134,7 +148,19 @@ impl Bindings {
                 TABLE | ROOT_VIEW => {
                     if (args[0] & 1 != 0) == pipeline.compute {
                         let slot = roots.get_mut((args[0] >> 32) as usize)?;
-                        *slot = Some(if op == TABLE { Root::Table(args[1]) } else { Root::View(args[1], args[2]) });
+                        *slot = Some(if op == TABLE {
+                            let handle = args[1];
+                            let described = if args[0] & 2 != 0 {
+                                Described::Transient(args[2])
+                            } else if let Some(Root::Table(old, described)) = *slot && old == handle {
+                                described
+                            } else {
+                                tablefill::unfilled(handle)
+                            };
+                            Root::Table(handle, described)
+                        } else {
+                            Root::View(args[1], args[2])
+                        });
                         dirty = true;
                     }
                 }
@@ -163,12 +189,31 @@ impl Bindings {
                 _ => {}
             }
         }
-        (bindings.views.is_empty() || seq == descriptor::stage::seq()).then_some(bindings)
+        if bindings.images.is_empty() && pipeline.stages.iter().any(|stage| stage.plan.lists) {
+            return None;
+        }
+        (bindings.views.is_empty() && bindings.images.is_empty() || seq == descriptor::stage::seq()).then_some(bindings)
     }
 
-    fn add(&mut self, input: Input, root: Root, titles: [Option<&descriptor::Heap>; 2]) -> Option<()> {
+    fn add(&mut self, input: Input<'_>, root: Root, titles: [Option<&descriptor::Heap>; 2]) -> Option<()> {
         match (input, root) {
-            (Input::Sampler(offset), Root::Table(table)) => {
+            (Input::Table(plan), Root::Table(table, described)) => {
+                if let Some(heap) = titles[0].filter(|heap| heap.index(table).is_some()) {
+                    let image = ProgramImageTable::capture(heap, plan, table, described)?;
+                    if !self.images.iter().any(|old| old.same(&image)) {
+                        self.images.push(image);
+                    }
+                } else {
+                    self.add(Input::Sampler(None), root, titles)?;
+                    for u in &plan.used {
+                        if u.kind != ResourceType::Sampler {
+                            return None;
+                        }
+                        self.add(Input::Sampler(Some(u.table_offset_dwords)), root, titles)?;
+                    }
+                }
+            }
+            (Input::Sampler(offset), Root::Table(table, _)) => {
                 let heap = titles[1]?;
                 if heap.index(table).is_none() || titles[0].is_some_and(|heap| heap.index(table).is_some()) {
                     return None;
@@ -195,7 +240,7 @@ impl Bindings {
             }
             _ => return None,
         }
-        (self.samplers.len() + self.views.len() <= MAX_BINDINGS).then_some(())
+        (self.samplers.len() + self.views.len() + self.images.len() <= MAX_BINDINGS).then_some(())
     }
 
     fn apply(&self, list: &HostList) {
@@ -208,13 +253,16 @@ impl Bindings {
                 heap.mirror_sampler_fast(index, handle);
             }
         }
+        for table in &self.images {
+            table.use_textures(list);
+        }
         for view in &self.views {
             view.root.refresh(list, &view.shadow, view.address, view.size);
         }
     }
 
     fn current(&self) -> bool {
-        self.views.is_empty() || self.seq == descriptor::stage::seq()
+        self.views.is_empty() && self.images.is_empty() || self.seq == descriptor::stage::seq()
     }
 }
 
@@ -231,6 +279,9 @@ struct BindingKey {
     views: Box<[ViewKey]>,
     uavs: Vec<(u64, Weak<Shadow>)>,
     slots: Vec<u32>,
+    images: Vec<ProgramImageKey>,
+    image_slots: Vec<(u32, u32)>,
+    image_scratch: Option<crate::host::Scratch>,
     view_heap: usize,
     seq: u64,
 }
@@ -251,6 +302,9 @@ impl BindingKey {
             }).collect(),
             uavs,
             slots: Vec::new(),
+            images: bindings.images.iter().map(ProgramImageTable::key).collect(),
+            image_slots: Vec::new(),
+            image_scratch: None,
             view_heap: bindings.view_heap,
             seq: bindings.seq,
         }
@@ -261,7 +315,9 @@ impl BindingKey {
             (Some(saved), Some(current)) => saved.as_ptr() == Arc::as_ptr(current),
             (None, None) => true,
             _ => false,
-        }) && self.views.len() == bindings.views.len()
+        }) && self.images.len() == bindings.images.len()
+            && self.images.iter().zip(&bindings.images).all(|(key, table)| key.matches(table))
+            && self.views.len() == bindings.views.len()
             && self.views.iter().zip(&bindings.views).all(|(saved, view)| {
                 (saved.root, saved.address, saved.size, saved.gpu) == (view.root, view.address, view.size, view.gpu)
                     && saved.shadow.as_ptr() == Arc::as_ptr(&view.shadow)
@@ -299,7 +355,10 @@ impl BindingKey {
 
 impl Drop for BindingKey {
     fn drop(&mut self) {
-        if !self.slots.is_empty() && let Some(heap) = self.heaps[0].as_ref().and_then(Weak::upgrade) {
+        if let Some(heap) = self.heaps[0].as_ref().and_then(Weak::upgrade) {
+            for &(first, count) in &self.image_slots {
+                heap.release(first, count);
+            }
             for &slot in &self.slots {
                 heap.release(slot, 1);
             }
@@ -502,12 +561,33 @@ impl<'a> Probe<'a> {
     }
 }
 
+pub(super) fn prepare(recording: &Recording, key: &Key) {
+    if key.bindings.images.is_empty() {
+        return;
+    }
+    let back = recording.replay_back();
+    // SAFETY: the front has kept the whole stream and has not queued it yet.
+    let list = unsafe { &*back.cast::<List>() };
+    held(&list.state).record_program_images();
+}
+
 pub(super) fn seal(back: This, mut key: Box<Key>) {
     // SAFETY: the drain completed this recording. The submitter owns its back.
     let list = unsafe { &mut *back.cast_mut().cast::<List>() };
     if let Some(host) = &mut list.host && host.has_gpu_work()
-        && key.bindings.seal(&mut held(&list.state))
     {
+        let mut state = held(&list.state);
+        if !key.bindings.seal(&mut state) {
+            return;
+        }
+        if !key.bindings.images.is_empty() {
+            if host.scratch_kept() > 4 << 20 {
+                return;
+            }
+            let Some(slots) = state.take_program_images(key.bindings.view_heap, &key.bindings.images) else { return };
+            key.bindings.image_slots = slots;
+            key.bindings.image_scratch = Some(host.take_program_scratch());
+        }
         // Keep native commands separate from maintenance appended by submit.
         host.finish_pending_close();
         host.program_replay = Some(key);

@@ -3710,7 +3710,7 @@ unsafe impl Send for Chunk {}
 /// Upload chunks handed out front to back: the chunks (each with its
 /// bytes), the one in use and the bytes used in it.
 #[derive(Default)]
-struct Scratch {
+pub(crate) struct Scratch {
     chunks: Vec<(Chunk, u64)>,
     current: usize,
     used: u64,
@@ -13662,6 +13662,11 @@ impl HostList {
         s.used = at + len;
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
+    }
+
+    /// Give a closed program exclusive ownership of its immutable table words.
+    pub(crate) fn take_program_scratch(&self) -> Scratch {
+        std::mem::take(&mut *self.scratch.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:

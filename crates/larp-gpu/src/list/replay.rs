@@ -243,6 +243,10 @@ mod tests {
         }
 
         fn with_flags(state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURCE_FLAGS) -> Self {
+            Self::with_clear(state, flags, None)
+        }
+
+        fn with_clear(state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURCE_FLAGS, clear: Option<f32>) -> Self {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 CreationNodeMask: 1,
@@ -263,6 +267,7 @@ mod tests {
                 },
                 ..Default::default()
             };
+            let clear = clear.map(|value| [DXGI_FORMAT_R8_UNORM.0 as u32, value.to_bits(), 0, 0, 1.0f32.to_bits()]);
             let mut texture = std::ptr::null();
             assert_eq!(
                 crate::resource::create_committed(
@@ -271,7 +276,7 @@ mod tests {
                     0,
                     (&raw const desc).cast(),
                     state.0 as u32,
-                    std::ptr::null(),
+                    clear.as_ref().map_or(std::ptr::null(), |value| std::ptr::from_ref(value).cast()),
                     &PAGEABLE_IIDS[0],
                     &mut texture,
                 ),
@@ -658,31 +663,179 @@ mod tests {
                 sums[0].as_secs_f64() * 1e6 / 12.0, sums[1].as_secs_f64() * 1e6 / 12.0);
         }
         assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
-        if let Some(info) = &info {
-            let mut unexpected = 0;
-            for i in 0..unsafe { info.GetNumStoredMessages() } {
-                let mut size = 0;
-                unsafe { info.GetMessage(i, None, &mut size) }.unwrap();
-                let mut buffer = vec![0u64; size.div_ceil(8)];
-                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
-                unsafe { info.GetMessage(i, Some(message), &mut size) }.unwrap();
-                let message = unsafe { &*message };
-                let bytes = unsafe { std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength) };
-                let text = String::from_utf8_lossy(bytes);
-                // The readback allocator makes a capability query. The newer
-                // SDK's advisory for that query does not concern recorded work.
-                if message.ID.0 == 989
-                    && message.Severity == D3D12_MESSAGE_SEVERITY_WARNING
-                    && text.starts_with("ID3D12Device::CheckFeatureSupport is superseded")
-                {
-                    continue;
-                }
-                unexpected += 1;
-                eprintln!("D3D12 id={} severity={} {}", message.ID.0, message.Severity.0,
-                    text.trim_end_matches(char::from(0)));
+        if let Some(info) = &info { verify_program_messages(info); }
+    }
+
+    fn verify_program_messages(info: &ID3D12InfoQueue) {
+        let mut unexpected = 0;
+        for i in 0..unsafe { info.GetNumStoredMessages() } {
+            let mut size = 0;
+            unsafe { info.GetMessage(i, None, &mut size) }.unwrap();
+            let mut buffer = vec![0u64; size.div_ceil(8)];
+            let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+            unsafe { info.GetMessage(i, Some(message), &mut size) }.unwrap();
+            let message = unsafe { &*message };
+            let bytes = unsafe { std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength) };
+            let text = String::from_utf8_lossy(bytes);
+            // The readback allocator makes a capability query. The newer
+            // SDK's advisory for that query does not concern recorded work.
+            if message.ID.0 == 989
+                && message.Severity == D3D12_MESSAGE_SEVERITY_WARNING
+                && text.starts_with("ID3D12Device::CheckFeatureSupport is superseded")
+            {
+                continue;
             }
-            assert_eq!(unexpected, 0);
+            unexpected += 1;
+            eprintln!("D3D12 id={} severity={} {}", message.ID.0, message.Severity.0,
+                text.trim_end_matches(char::from(0)));
         }
+        assert_eq!(unexpected, 0);
+    }
+
+    #[test]
+    #[ignore = "D3D12 image table replay benchmark (requires DXC)"]
+    fn bench_translated_image_replay() {
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        crate::host::wait_test_support::DEVICE.set(choose_device()).unwrap();
+        crate::host::set_offline_probe(true);
+        let host = crate::host::host().unwrap();
+        let device = &host.device;
+        let compiler = std::env::var_os("DAIRI_TEST_DXC").unwrap_or_else(|| "dxc.exe".into());
+        let dir = std::env::temp_dir().join(format!("dairi-image-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("image.hlsl");
+        let binary = dir.join("image.dxil");
+        std::fs::write(&source, "cbuffer Input: register(b0) { uint offset; };\nByteAddressBuffer words:register(t0);\nfloat main():SV_Target { Texture2D<float> image = ResourceDescriptorHeap[words.Load(offset / 8)]; return image.Load(int3(0,0,0)); }").unwrap();
+        assert!(std::process::Command::new(&compiler).arg("-T").arg("ps_6_6").arg("-E").arg("main")
+            .arg("-Fo").arg(&binary).arg(&source).status().unwrap().success());
+        let ps = std::fs::read(&binary).unwrap();
+        std::fs::write(&source, "float4 main(uint n:SV_VertexID):SV_Position { return float4(n==2?3:-1,n==1?3:-1,0,1); }").unwrap();
+        assert!(std::process::Command::new(&compiler).arg("-T").arg("vs_6_6").arg("-E").arg("main")
+            .arg("-Fo").arg(&binary).arg(&source).status().unwrap().success());
+        let vs = std::fs::read(&binary).unwrap();
+        std::fs::remove_file(binary).unwrap();
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        let range = D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, ..Default::default() };
+        let params = [
+            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 1, ..Default::default() } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &range } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+        ];
+        let root_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32, pParameters: params.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, ..Default::default() } } };
+        let root: ID3D12RootSignature = unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeVersionedRootSignature(&root_desc, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize())).unwrap()
+        };
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())), VS: code(&vs), PS: code(&ps),
+            SampleMask: u32::MAX, RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default()
+        };
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 15;
+        desc.RTVFormats[0] = DXGI_FORMAT_R8_UNORM;
+        let pso: ID3D12PipelineState = unsafe {
+            let result = device.CreateGraphicsPipelineState(&desc);
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            if result.is_err() && let Ok(info) = device.cast::<ID3D12InfoQueue>() { verify_program_messages(&info); }
+            result.unwrap()
+        };
+        let pipeline = Texture(crate::pipeline::fixture(crate::pipeline::host::HostPipeline {
+            compute: false, mesh: false, pso_unk: pso.cast().ok(), pso, root: root.clone(), root_unk: root.cast().ok(),
+            stages: vec![crate::pipeline::replay_image_stage()], slots: 0, inputs: [].into(), input_ranges: [(0, 0); 32],
+            rects: crate::pipeline::host::RectMode::None, name: "bench-image".into(), state: String::new(), samples: 1,
+            sample_mask: u32::MAX, quad_stage: false, card_name: OnceLock::new(), group_base: None,
+        }));
+        let texture = || Texture::with_flags(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let sources = [31u8, 197].map(|value| Texture::with_clear(D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, Some(f32::from(value) / 255.)));
+        let info = device.cast::<ID3D12InfoQueue>().ok();
+        if let Some(info) = &info { unsafe { info.ClearStoredMessages() }; }
+        let init = host.new_list().unwrap();
+        for (source, value) in sources.iter().zip([31u8, 197]) {
+            let copy = crate::resource::host_copy(source.0).unwrap();
+            let rtv = host.rtv(0, Some(&copy.texture), None);
+            unsafe {
+                init.list.ClearRenderTargetView(rtv, &[f32::from(value) / 255., 0., 0., 1.], None);
+            }
+            crate::barriers::title_transition(&init, source.0 as usize, u32::MAX, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+                (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).0 as u32);
+            init.keep(&copy.texture);
+        }
+        init.note_gpu_work(); init.close(); host.execute(&[&init]);
+        let targets = [texture(), texture()];
+        let mut descriptors = [[0u64; 16]; 2];
+        let handles = descriptors.each_mut().map(|r| r.as_mut_ptr() as u64);
+        for (&handle, target) in handles.iter().zip(&targets) {
+            assert!(crate::resource::host_copy(target.0).is_some());
+            crate::descriptor::create_rtv(std::ptr::null(), target.0, std::ptr::null(), handle);
+        }
+        let heap = Texture(crate::descriptor::replay_view_heap());
+        let table = crate::descriptor::heap(heap.0).handle(0).unwrap();
+        let mut layout = [0u32; 8];
+        layout[2] = 1 | 1 << 24;
+        let prepare = |eligible, target| {
+            let mut front = super::super::boxed(0, std::ptr::null(), Made::Front);
+            let this: This = (&mut *front as *mut List).cast_const().cast();
+            thin::Front::fixture_image_program(this, pipeline.0, handles[target], heap.0, table, layout.as_ptr() as u64);
+            super::super::detach(&thin::submitted(&[this], eligible))
+        };
+        let execute = |(lists, order): (Vec<super::super::Detached>, Vec<usize>)| {
+            let runs: Vec<_> = order.iter().map(|&i| lists[i].host()).collect();
+            host.execute(&runs); super::super::recycle(lists, &order);
+        };
+        let sample = |eligible, target| {
+            let start = std::time::Instant::now();
+            let parts = prepare(eligible, target);
+            let elapsed = start.elapsed();
+            let list = parts.0[0].host();
+            let result = (list.list.as_raw(), list.program_replay.is_some(), elapsed);
+            execute(parts); result
+        };
+        let write = |source: usize| crate::descriptor::create_srv(std::ptr::null(), sources[source].0, std::ptr::null(), table);
+        write(0);
+        let stage = crate::pipeline::replay_image_stage();
+        assert!(crate::draw::ProgramImageTable::capture(crate::descriptor::heap(heap.0), &stage.plan.tables[0], table,
+            crate::tablefill::Described::Transient(layout.as_ptr() as u64)).is_some());
+        sample(true, 0);
+        let (sealed, cached, _) = sample(true, 0); assert!(cached);
+        assert_eq!(sample(true, 0).0, sealed);
+        let mut sums = [std::time::Duration::ZERO; 2];
+        for _ in 0..6 {
+            for eligible in [false, true, true, false] {
+                let (id, cached, elapsed) = sample(eligible, 0);
+                assert_eq!(cached, eligible); if eligible { assert_eq!(id, sealed); }
+                sums[usize::from(eligible)] += elapsed;
+            }
+        }
+        // Same title table address, different image: the native recording must be replaced.
+        write(1);
+        let (changed, cached, _) = sample(true, 0); assert!(cached); assert_ne!(changed, sealed);
+        assert_eq!(sample(true, 0).0, changed);
+        write(0);
+        sample(true, 1);
+        sample(true, 1);
+        let a = prepare(true, 1); let b = prepare(true, 1);
+        assert_ne!(a.0[0].host().list.as_raw(), b.0[0].host().list.as_raw());
+        execute(a); execute(b);
+        let a = crate::resource::host_copy_made(targets[0].0).unwrap();
+        let b = crate::resource::host_copy_made(targets[1].0).unwrap();
+        crate::barriers::verify_ordered_targets(host, [(&a.texture, 197), (&b.texture, 31)]);
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
+        if let Some(info) = &info { verify_program_messages(info); }
+        println!("image table replay ops=32 prep_us {:.2} -> {:.2}", sums[0].as_secs_f64() * 1e6 / 12., sums[1].as_secs_f64() * 1e6 / 12.);
     }
 
     #[test]

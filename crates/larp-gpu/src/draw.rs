@@ -8,6 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
@@ -23,7 +24,8 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
-use crate::tablefill::Described;
+use crate::resource::HostTexture;
+use crate::tablefill::{self, Described};
 
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
@@ -471,6 +473,7 @@ pub(crate) struct State {
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_uav_slots: crate::host::FastMap<(usize, u64, u64), RootSlot>,
+    program_images: Option<ProgramImages>,
     /// Graphics, compute: by root parameter, the view table the title bound
     /// there last, what describes it, and the list of a transient one
     /// ([`SlotTable`]).
@@ -993,6 +996,130 @@ impl TableSnapshot {
 }
 
 /// Resolve the captured generation, including constants encoded in the record.
+struct ProgramImages {
+    valid: bool,
+    tables: Vec<(ProgramImageTable, Vec<u32>)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProgramImageTable {
+    table: u64,
+    described: Described,
+    count: u32,
+    entries: Vec<ProgramImage>,
+}
+
+#[derive(Clone)]
+struct ProgramImage {
+    index: u32,
+    record: [u64; 4],
+    read: bool,
+    view: View,
+    title: usize,
+    copy: Arc<HostTexture>,
+}
+
+pub(crate) struct ProgramImageKey {
+    table: u64,
+    described: Described,
+    count: u32,
+    entries: Vec<(u32, [u64; 4], bool, std::sync::Weak<HostTexture>)>,
+}
+
+impl ProgramImageTable {
+    pub(crate) fn capture(
+        heap: &crate::descriptor::Heap,
+        plan: &crate::pipeline::host::TablePlan,
+        table: u64,
+        described: Described,
+    ) -> Option<Self> {
+        if !plan.indexed.is_empty() || !plan.halves.is_empty()
+            || plan.every_slot || plan.used.iter().any(|used| used.kind != ResourceType::Srv)
+            || plan.named.iter().flatten().any(|kind| *kind != ResourceType::Srv)
+        {
+            return None;
+        }
+        let first = heap.index(table)?;
+        if heap.handle(first)? != table {
+            return None;
+        }
+        let guard = match described {
+            Described::Persistent(i) => crate::list::table_reading(i),
+            _ => None,
+        };
+        let mut layout = Vec::new();
+        let count = tablefill::entries(described, &mut layout)?;
+        if count == 0 || count > 64 || layout.is_empty() || layout.len() > 64
+            || plan.named.len() > count as usize || heap.handle(first.checked_add(count - 1)?).is_none()
+        {
+            return None;
+        }
+        let mut records = Vec::with_capacity(layout.len());
+        for index in layout {
+            // The layout class is encoded in the high bits; SRV is zero.
+            if index >= count {
+                return None;
+            }
+            records.push((index, crate::descriptor::record_words(table + u64::from(index) * 32)));
+        }
+        drop(guard);
+        let mut entries = Vec::with_capacity(records.len());
+        for (index, record) in records {
+            let view = decoded_view(crate::descriptor::record_from_words(record))?;
+            let View::Shader(title, _) = &view else { return None };
+            let title = *title;
+            let this = title as This;
+            if !crate::resource::committed_texture(this) || crate::resource::alias_of(this).is_some() {
+                return None;
+            }
+            let copy = crate::resource::host_copy_made(this)?;
+            if copy.rest().is_some() || copy.flags() & 0x2 != 0 {
+                return None;
+            }
+            let read = plan.named.get(index as usize).is_some_and(Option::is_some);
+            entries.push(ProgramImage { index, record, read, view, title, copy });
+        }
+        Some(Self { table, described, count, entries })
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        (self.table, self.described, self.count) == (other.table, other.described, other.count)
+            && self.entries.len() == other.entries.len()
+            && self.entries.iter().zip(&other.entries).all(|(a, b)| {
+                (a.index, a.record, a.read) == (b.index, b.record, b.read) && Arc::ptr_eq(&a.copy, &b.copy)
+            })
+    }
+
+    pub(crate) fn key(&self) -> ProgramImageKey {
+        ProgramImageKey {
+            table: self.table,
+            described: self.described,
+            count: self.count,
+            entries: self.entries.iter().map(|image| (image.index, image.record, image.read, Arc::downgrade(&image.copy))).collect(),
+        }
+    }
+
+    pub(crate) fn use_textures(&self, list: &HostList) {
+        for entry in &self.entries {
+            if entry.read {
+                list.uses(entry.title as This, &entry.copy, 0x40 | 0x80);
+            } else {
+                list.keep(&entry.copy.texture);
+            }
+        }
+    }
+}
+
+impl ProgramImageKey {
+    pub(crate) fn matches(&self, table: &ProgramImageTable) -> bool {
+        (self.table, self.described, self.count) == (table.table, table.described, table.count)
+            && self.entries.len() == table.entries.len()
+            && self.entries.iter().zip(&table.entries).all(|(&(index, record, read, ref copy), image)| {
+                (index, record, read) == (image.index, image.record, image.read) && copy.as_ptr() == Arc::as_ptr(&image.copy)
+            })
+    }
+}
+
 fn decoded_view(record: Option<DecodedRecord>) -> Option<View> {
     match record? {
         DecodedRecord::Constant(address, size) => Some(View::Constant(address, size)),
@@ -1082,6 +1209,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.program_images = None;
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -2880,7 +3008,9 @@ fn constants_at<'a>(roots: &'a mut Vec<Root>, slot: u32, spares: &mut Vec<Vec<u3
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
+        let program_images = self.program_images.take();
         self.clear();
+        self.program_images = program_images;
         self.pipeline = pipeline as usize;
     }
 
@@ -2936,6 +3066,7 @@ impl State {
             live,
             seen,
             root_uav_slots,
+            program_images,
             table_slots,
             persistent_fast,
             persistent,
@@ -3013,6 +3144,7 @@ impl State {
         live.end();
         seen.clear();
         root_uav_slots.reuse();
+        *program_images = None;
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
         for slot in persistent_fast.iter_mut() {
             if let Some(built) = slot.take() {
@@ -4394,6 +4526,63 @@ impl State {
             crate::formatviews::both_ways(&p.name);
         }
         true
+    }
+
+    pub(crate) fn record_program_images(&mut self) {
+        self.program_images = Some(ProgramImages { valid: true, tables: Vec::new() });
+    }
+
+    pub(crate) fn take_program_images(
+        &mut self,
+        heap: usize,
+        expected: &[ProgramImageKey],
+    ) -> Option<Vec<(u32, u32)>> {
+        let images = self.program_images.take()?;
+        if !images.valid || images.tables.len() != expected.len()
+            || !expected.iter().all(|table| images.tables.iter().any(|(made, _)| table.matches(made)))
+            || !self.dynamic.iter().all(|&(owner, _, _)| owner == heap)
+        {
+            return None;
+        }
+        Some(self.dynamic.drain(..).map(|(_, first, count)| (first, count)).collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_program_images(
+        &mut self,
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        plan: &crate::pipeline::host::TablePlan,
+        table: u64,
+        described: Described,
+        words: &mut Vec<u32>,
+    ) -> Option<Placed> {
+        let image = ProgramImageTable::capture(heap, plan, table, described)?;
+        let images = self.program_images.as_ref()?;
+        let start = words.len();
+        if let Some((_, slots)) = images.tables.iter().find(|(made, _)| made.same(&image)) {
+            words.extend_from_slice(slots);
+        } else {
+            if images.tables.len() == 16 {
+                return None;
+            }
+            let mut slots = vec![host.title_null(); image.count as usize];
+            for entry in &image.entries {
+                let slot = self.single(heap_key, host)?;
+                let kept = host.make_held(slot, &entry.view)?;
+                if kept != entry.copy.texture {
+                    return None;
+                }
+                self.held.push(HeldResource(kept));
+                slots[entry.index as usize] = slot;
+            }
+            words.extend_from_slice(&slots);
+            self.program_images.as_mut()?.tables.push((image.clone(), slots));
+        }
+        image.use_textures(list);
+        Some(Placed { slot: plan.slot, source: Source::Own(start), len: image.count as usize, chunk: 0, offset: 0 })
     }
 
     /// Transfers only the UAV slots actually named in the closed native list.
@@ -6291,6 +6480,13 @@ impl State {
                 .get(usize::from(slot))
                 .filter(|s| s.table == table)
                 .map_or(Described::None, |s| s.described);
+            if self.program_images.as_ref().is_some_and(|images| images.valid) {
+                if let Some(start) = self.stage_program_images(list, heap, host, heap_key, table_plan, table, described, words) {
+                    starts.push(start);
+                    continue;
+                }
+                self.program_images.as_mut().unwrap().valid = false;
+            }
             let at = match described {
                 Described::None => {
                     once!(

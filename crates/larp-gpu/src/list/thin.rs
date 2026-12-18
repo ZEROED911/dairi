@@ -331,6 +331,19 @@ impl Front {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn fixture_image_program(this: This, pipeline: This, target: u64, heap: This, table: u64, layout: u64) {
+        front(this).begin(0, pipeline);
+        topology(this, 4);
+        viewports(this, 1, &D3D12_VIEWPORT { Width: 64., Height: 4., MaxDepth: 1., ..Default::default() });
+        scissors(this, 1, &RECT { left: 0, top: 0, right: 64, bottom: 4 });
+        targets(this, 1, &target, 0, std::ptr::null());
+        heaps(this, 1, &heap);
+        crate::tablefill::filled(table, layout);
+        graphics_table(this, 0, table);
+        for _ in 0..32 { draw(this, 3, 1, 0, 0); }
+    }
+
     /// Pins a COM object pointer (`Pipeline`, `Resource`, `Heap`, `Signature`, ...)
     /// until this recording finishes translating or drops, preventing UAF on
     /// `larp-list-*` translator threads if the title frees the object early.
@@ -513,6 +526,9 @@ impl Front {
                     return None;
                 }
                 let key = probe.admit().map(Box::new);
+                if let Some(key) = &key {
+                    program::prepare(recording, key);
+                }
                 self.hand_over();
                 return key;
             }
