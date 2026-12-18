@@ -1,5 +1,40 @@
 # Changelog
 
+## 2.9.0
+
+### Found
+
+- The 2.8 field sessions showed significant shader card time, CPU submission and recording pressure, and long paging and I/O waits. Residency alone recorded thousands of CPU-side waits, with the longest exceeding 100 ms.
+- Cold pipeline permutations can share the same untranslated shader, leaving otherwise available workers blocked. On hybrid systems the Windows default graphics adapter can also lack required D3D12 features, producing a gameplay cache with incompatible wave and heap limits.
+
+### Graphics and card time
+
+- Reuse closed whole-texture copy, draw and dispatch lists with stable, validated bindings. Root CBVs, SRVs, UAVs, sampler tables and eligible read-only image tables retain their exact resources. Rebinding and work still in flight are checked before replay. The caches are bounded and release idle recordings under memory pressure. Fallbacks are DAIRI_CLOSED_COPY_LISTS and DAIRI_CLOSED_PROGRAM_LISTS.
+- Merge consecutive compatible submissions and barrier groups while preserving execution order, resource identity and fence dependencies (DAIRI_SUBMIT_MERGE).
+- Preserve native compute command-list types and allocator types. Split direct-only texture transitions out of the compute queue and fence both sides. Preserved contexts are enabled on capable devices (DAIRI_PRESERVE_ASYNC).
+- In Wave64 programs lowered to Wave32, each wave reads only its peer's exchange word. Related words share group barriers, and one lane per host wave publishes the pair. Lower and upper halves, partial EXEC, operand order and empty masks are preserved. The passes use LARP_SHADER_OPT bits 131072, 262144 and 524288.
+- Disjoint, idle fed-heap stripes can write directly to mapped GPU memory even after an earlier staged upload. Overlapping writes keep the ordered staging path, and final overlapping snapshots are copied from the latest authoritative source.
+- Private per-recording descriptor slots can publish while residency is pending. Layer-owned buffer work, explicit texture transfers and proven closed recordings use only their referenced paging fence values. Unknown title heap readers retain the full fence gate. Queue-wait failure restores the prior watermark before falling back to a CPU wait (DAIRI_PRECISE_RESIDENCY).
+- If the default Windows adapter fails the required D3D12 feature probes, try compatible hardware in high-performance preference order. A compatible default is retained (DAIRI_ADAPTER_FALLBACK).
+
+### CPU, streaming and first launch
+
+- The submitter parks on progress from its own recording batch and on heap-writer completion, with existing ordered execution (DAIRI_THIN_BATCH_PARK, DAIRI_HEAP_WRITER_PARK).
+- Short title-fence polling and CPU Sets place sustained heavy title threads on distinct eligible physical cores while respecting affinity restrictions (DAIRI_FENCE_SHORT_POLL, DAIRI_TITLE_PHYSICAL_CORES).
+- Concurrent immutable compressed file requests share one decode with separate destination completion and cancellation. Urgent consumers lend priority through known producer edges (DAIRI_DSTORAGE_JOIN, DAIRI_DEADLINE_LOANS).
+- Startup prepares unique shader stages ahead of eligible cold PSOs, retains burst workers across startup phases, and holds entry into gameplay through outstanding compilation. The tail queue indexes unique stages across shared permutations (DAIRI_PIPELINE_PRETRANSLATE, DAIRI_PIPELINE_COLD_INDEX).
+- Cold driver PSO baking can use bounded, rotating helper processes on the selected adapter. Returned blobs must be accepted by the live device, with normal compilation available on failure (DAIRI_DRIVER_BAKE).
+- Shader CFG analyses propagate changes through predecessor and reverse-use edges. Long trivial-phi chains use path compression, and successful cache misses return the translated object directly after cache publication. Gameplay-cache preparation requires a compatible host so its wave mode and descriptor limits match the device.
+
+### Verification and remaining field work
+
+- WARP and native Agility 620 GPU validation covered closed lists, changed bindings, exact texture and buffer outputs, ordered barriers, true compute handoffs and delayed residency. The new residency replay copied 4 KiB exactly while unrelated paging was blocked and verified distinct direct and compute fence requirements with zero validation messages.
+- The paired Wave32 publisher reduced the representative eight-exchange native dispatch from 32.69 to 31.23 microseconds. WARP and native validation matched 262,144 words exactly. These are isolated shader measurements.
+- The cold forwarding-phi and queue tests passed. A captured corpus of 2,589 containers was available, but a preliminary isolated debug run had no compatible host selected. A complete cold title launch and the ten-minute target remain to be verified on the game PC.
+- Title heap updates reachable by computed indices still use the synchronous residency guard when earlier GPU readers may be live. Gameplay FPS, card time, actual residency wait reduction and the field device-removal sequence require a new title run.
+- The next gameplay log should be compared for the card profile, preparation time, native queue settings, residency wait counts and duration, the startup translation and PSO totals, late reads, device removal and hitch tails. Player graphics settings and the exactness requirements remain in force.
+- Build and packaging are handled separately.
+
 ## 2.8.0
 
 ### Original improvements
