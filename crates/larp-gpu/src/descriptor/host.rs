@@ -10,6 +10,10 @@
 
 use std::sync::Mutex;
 
+mod publication;
+#[cfg(test)]
+pub(crate) use publication::prove_publication;
+
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -31,6 +35,7 @@ pub(crate) struct HostHeap {
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
     sampler: bool,
+    publication: Option<publication::Publication>,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
@@ -39,9 +44,9 @@ pub(crate) struct HostHeap {
     /// ([`HostHeap::make_from`]). Its lock is held by every making from the
     /// read of the record to the end of its judgement.
     made: crate::renderopt::Made,
-    /// Lock-free mirror of fully-published slot keys (`generation << 32 | index`).
+    /// Lock-free mirror of the complete CPU descriptor keys (`generation << 32 | index`).
     /// Cleared to 0 under `made` lock before mutating a slot and stored with
-    /// `Release` only after the D3D12 descriptor and `kept` state are committed.
+    /// `Release` only after the CPU descriptor and `kept` state are committed.
     made_ready: Box<[std::sync::atomic::AtomicU64]>,
     /// RAM copy of the write-combined strides and membership of the buffer set.
     mirror: Option<Box<crate::renderopt::Mirror>>,
@@ -759,6 +764,7 @@ impl HostHeap {
         let kept_len = if sampler { count } else { dynamic_base + SINGLES };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let publication = publication::Publication::new(&host.device, kind, count);
         let h = HostHeap {
             heap,
             cpu,
@@ -768,6 +774,7 @@ impl HostHeap {
             dynamic,
             dynamic_base,
             sampler,
+            publication,
             heap_view: Default::default(),
             made: crate::renderopt::Made::new(count as usize),
             made_ready: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
@@ -808,6 +815,9 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
+        }
+        if let Some(publication) = &h.publication {
+            publication.fill_null(&host.device, kind, count, h.step);
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
@@ -862,7 +872,7 @@ impl HostHeap {
     /// A plain point sampler at slot `index`, for sampler slots without a
     /// view.
     fn null_sampler(&self, index: u32) {
-        null_sampler(self.cpu(index));
+        null_sampler(self.write_cpu(index));
     }
 }
 
@@ -1576,7 +1586,11 @@ impl HostHeap {
     /// view made so; see the field). Written with the slot's descriptor,
     /// before any list that reads it is submitted.
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
-        write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
+        if let Some(publication) = self.publication.as_ref().filter(|_| index < self.count) {
+            publication.set_shift(index, shift);
+        } else {
+            write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
+        }
     }
 
     /// The table's buffer, for a list to hold.
@@ -1658,6 +1672,7 @@ impl HostHeap {
         self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
         self.make_null(index);
         self.note_buffer(index, None);
+        self.mark_publication(index);
     }
 
     /// Whether title slot `index` shows a buffer view (one of those the
@@ -1702,15 +1717,22 @@ impl HostHeap {
         if let Some(slot) = self.sampler_made.get(index as usize) {
             slot.store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        let stand_in = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, self.cpu(index)),
-            None => {
-                null_view(self.cpu(index));
-                None
+        let stand_in = if self.sampler {
+            self.null_sampler(index);
+            None
+        } else {
+            match view_at(key as u32, (key >> 32) as u32) {
+                Some(view) => neutral_for(&view, self.write_cpu(index)),
+                None => {
+                    null_view(self.write_cpu(index));
+                    None
+                }
             }
         };
         self.set_shift(index, 0);
         self.keep(index, stand_in);
+        self.note_buffer(index, None);
+        self.mark_publication(index);
     }
 
     /// The title slots that hold buffer views.
@@ -1789,9 +1811,12 @@ impl HostHeap {
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
             if self.mirror.as_ref().is_none_or(|m| m.stride_changes(index, stride_val)) {
-                // SAFETY: inside the mapping; shaders read it while we write (a
-                // dword, either value is one the slot had).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
+                if let Some(publication) = self.publication.as_ref().filter(|_| index < self.count) {
+                    publication.set_stride(index, stride_val);
+                } else {
+                    // SAFETY: inside the live metadata mapping.
+                    unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
+                }
             }
         }
         if stride.is_none() && self.mirror.as_ref().is_some_and(|m| !m.is_buffer(index)) {
@@ -1855,14 +1880,14 @@ impl HostHeap {
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
-    pub(crate) fn make_null(&self, index: u32) {
+    fn make_null(&self, index: u32) {
         if self.sampler {
             if let Some(slot) = self.sampler_made.get(index as usize) {
                 slot.store(0, std::sync::atomic::Ordering::Relaxed);
             }
             self.null_sampler(index);
         } else {
-            null_view(self.cpu(index));
+            null_view(self.write_cpu(index));
         }
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
@@ -2106,6 +2131,29 @@ impl HostHeap {
         }
     }
 
+    pub(crate) fn write_cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.publication.as_ref().filter(|_| index < self.count)
+            .map_or_else(|| self.cpu(index), |p| p.cpu(index, self.step))
+    }
+
+    fn mark_publication(&self, index: u32) {
+        if let Some(publication) = self.publication.as_ref().filter(|_| index < self.count) {
+            publication.mark(index);
+        }
+    }
+
+    pub(crate) fn prepare_publication(self: &std::sync::Arc<Self>, device: &ID3D12Device, queues: &[ID3D12CommandQueue; 2], fences: &[ID3D12Fence; 2], queue: usize) {
+        if let Some(publication) = &self.publication {
+            publication.prepare(self, device, &queues[queue], fences, queue);
+        }
+    }
+
+    pub(crate) fn publication_read(&self, queue: usize, value: u64) {
+        if let Some(publication) = &self.publication {
+            publication.read(queue, value);
+        }
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// again, changed or not (`super::remake`), as `by` makes it: as
     /// [`HostHeap::mirror_by`], with the record taken for changed
@@ -2309,6 +2357,7 @@ impl HostHeap {
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 self.note_buffer(index, None);
+                self.mark_publication(index);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -2428,7 +2477,7 @@ impl HostHeap {
                 // A structure view: the host top level at its address
                 // (`crate::rt`, programs that pick it from the heap), its
                 // shift the mark those programs trace only a slot with.
-                crate::rt::show(handle, title, self.cpu(index))
+                crate::rt::show(handle, title, self.write_cpu(index))
                     .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
                 // A placed texture of the registry (every such record was
@@ -2437,7 +2486,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let event = make_event_found(self.write_cpu(index), found.take());
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -2452,10 +2501,11 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
-                make(&view, self.cpu(index))
+                let slot = if self.publication.is_some() { crate::residency::Slot::Staged } else { crate::residency::Slot::InPlace };
+                make(&view, self.write_cpu(index), slot)
             };
             let stand_in = if kept.is_none() && !self.sampler {
-                neutral_for(&view, self.cpu(index))
+                neutral_for(&view, self.write_cpu(index))
             } else {
                 None
             };
@@ -2476,6 +2526,7 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             let displaced = self.replace_kept(index, kept.flatten().or(stand_in));
+            self.mark_publication(index);
             let published_key = made.get();
             if published_key != 0 && published_key != REMADE_AWAY {
                 self.made_ready[index as usize].store(published_key, std::sync::atomic::Ordering::Release);
@@ -3918,12 +3969,12 @@ fn constant_bytes(size: u32) -> u32 {
 /// the title's view (`raw_window`; 0 for any other view), which the slot's
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
-pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
-    let (kept, shift, _) = make_inner(view, at, crate::residency::Slot::InPlace)?;
+fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, slot: crate::residency::Slot) -> Option<(Kept, u32)> {
+    let (kept, shift, _) = make_inner(view, at, slot)?;
     Some((kept, shift))
 }
 
-/// [`make`], also returning the buffer view's resolved host copy within
+/// Makes the descriptor, also returning the buffer view's resolved host copy within
 /// `range` (matching `buffer_copy_by`, without repeating the `shadow::found`
 /// table lookup when the view's read range starts inside its buffer extent).
 pub(super) fn make_resolved(

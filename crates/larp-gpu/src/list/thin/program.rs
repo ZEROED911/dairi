@@ -246,6 +246,7 @@ impl Bindings {
     fn apply(&self, list: &HostList) {
         for heap in self.heaps.iter().flatten() {
             list.keep(&heap.heap);
+            list.hold_title_heap(heap.clone());
         }
         #[cfg(not(feature = "diagnostics"))]
         if let Some(heap) = &self.heaps[1] {

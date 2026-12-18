@@ -4804,6 +4804,7 @@ struct Deferred {
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
+    title_heaps: Vec<std::sync::Arc<crate::descriptor::host::HostHeap>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
@@ -5012,6 +5013,7 @@ impl Deferred {
             kept_ids,
             copies_held,
             held,
+            title_heaps,
             refreshed,
             textures,
             writes,
@@ -5039,6 +5041,7 @@ impl Deferred {
         kept_ids.reuse();
         copies_held.reuse();
         held.reuse();
+        title_heaps.reuse();
         refreshed.reuse();
         textures.reuse();
         writes.reuse();
@@ -12106,6 +12109,20 @@ impl Host {
         } else {
             None
         };
+        // Seal descriptors after all submission-time texture drains, before any consumer runs.
+        // The submission lock orders both the publication cut and the reader signals.
+        let mut title_heaps = Vec::new();
+        let mut seen_heaps = FastSet::default();
+        for run in runs {
+            for heap in &run.deferred().title_heaps {
+                if seen_heaps.insert(std::sync::Arc::as_ptr(heap) as usize) {
+                    title_heaps.push(heap.clone());
+                }
+            }
+        }
+        for heap in &title_heaps {
+            heap.prepare_publication(&self.device, &self.queues, &self.fences, queue);
+        }
         let residency_value = Self::closed_residency(runs, &lists).map(|value| {
             value.max(prelude_sends.as_ref().map_or(0, |prelude| prelude.residency_value))
         });
@@ -12151,6 +12168,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            for heap in &title_heaps {
+                heap.publication_read(queue, fence);
+            }
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(self);
             }
@@ -14302,6 +14322,10 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+    }
+
+    pub(crate) fn hold_title_heap(&self, heap: std::sync::Arc<crate::descriptor::host::HostHeap>) {
+        self.deferred().title_heaps.push(heap);
     }
 
     /// Keeps `object` alive until the list is reset.

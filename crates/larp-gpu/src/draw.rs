@@ -4196,7 +4196,7 @@ impl State {
                 // Directly indexed slots and their resource holds belong to
                 // the host heap wrapper, not only to the D3D12 heap object.
                 if list.first_use(std::sync::Arc::as_ptr(heap) as usize) {
-                    list.hold(Box::new(heap.clone()));
+                    list.hold_title_heap(heap.clone());
                 }
                 heaps[count] = Some(heap.heap.clone());
                 count += 1;
@@ -6793,7 +6793,7 @@ impl State {
                     Source::Table(table) => &self.built_ref(compute, table).words,
                     Source::Own(start) => &words[start..start + p.len],
                 };
-                crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
+                crate::shows::listed(list_words, |slot| host.write_cpu(slot).ptr, || program_of(self.pipeline, t));
             }
         }
         let view = if all_in_target && target != 0 && self.last_list_view.0 == heap_key && self.last_list_view.1 == target {

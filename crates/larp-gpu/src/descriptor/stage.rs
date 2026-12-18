@@ -11,7 +11,7 @@
 //! resource kept, until every list that could have named it has ended (the
 //! order of lists, below).
 //!
-//! A staged view is the view [`super::host::make`] makes for its record
+//! A staged view is the view [`super::host::make_resolved`] makes for its record
 //! until one of these, which are all there is:
 //! - the title releases the resource a table entry's view names
 //!   ([`forgot`]): the entry's generation moves;

@@ -361,6 +361,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "isolated fence-ordered descriptor publication with GPU validation"]
+    fn prove_descriptor_publication() {
+        crate::descriptor::host::prove_publication(&choose_device());
+    }
+
+    #[test]
     #[ignore = "native D3D12 fed-heap benchmark"]
     fn bench_native_mapped_feed() {
         crate::host::wait_test_support::DEVICE.set(choose_device()).unwrap();
