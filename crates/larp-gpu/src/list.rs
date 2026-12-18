@@ -312,7 +312,7 @@ unsafe impl Send for Idle {}
 /// command allocators and two lists, and for four in ten a budget and an
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
 /// graphics kernel's time to free them).
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> = std::sync::Mutex::new(([Vec::new(), Vec::new()], 0));
 // Skip releasing a list for the pool when its list count is already full.
 // Insertion still checks both limits with IDLE locked.
 static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -346,10 +346,11 @@ fn spare_state() -> crate::draw::State {
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+fn idle_list(compute: bool) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
-    if idle.0.len() == IDLE_MOST.0 - 1 {
+    let compute = crate::queues::allocator_kind(compute) == crate::allocators::COMPUTE;
+    let Idle(list, bytes) = idle.0[usize::from(compute)].pop()?;
+    if idle.0.iter().map(Vec::len).sum::<usize>() == IDLE_MOST.0 - 1 {
         IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
     }
     idle.1 -= bytes;
@@ -358,13 +359,13 @@ fn idle_list() -> Option<crate::host::HostList> {
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
+    match idle_list(compute) {
         Some(list) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| h.new_list_for(compute).ok()),
     }
 }
 
@@ -372,8 +373,8 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
+fn spare_list(compute: bool) -> Option<crate::host::HostList> {
+    idle_list(compute).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(compute).ok()))
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -422,10 +423,11 @@ fn keep_idle(host: crate::host::HostList) {
     host.release();
     let bytes = host.scratch_kept();
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-        idle.0.push(Idle(host, bytes));
+    let count: usize = idle.0.iter().map(Vec::len).sum();
+    if count < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        idle.0[usize::from(host.compute)].push(Idle(host, bytes));
         idle.1 += bytes;
-        if idle.0.len() == IDLE_MOST.0 {
+        if count + 1 == IDLE_MOST.0 {
             IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
         }
     } else {
@@ -475,7 +477,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -505,6 +507,25 @@ fn cut(this: This, wait: ValueWait) {
         }
         crate::query::take_over(host, open);
     }
+}
+
+/// A graphics-only operation in a title compute context is recorded on a
+/// direct list. Its surrounding compute lists keep their original type.
+fn switch_native_type(this: This, compute: bool) {
+    // SAFETY: the title records this list on only one thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else { return };
+    if current.compute == compute { return; }
+    let fresh = fresh_list(compute).unwrap_or_else(|| crate::host::fail(format_args!("could not allocate a list for a queue transition")));
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(current);
+    let open = crate::query::hand_over(current);
+    current.close();
+    let done = list.host.replace(fresh).unwrap();
+    list.earlier.push(Part { waits: std::mem::take(&mut list.gate), host: done });
+    let host = list.host.as_ref().unwrap();
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
+    if !open.is_empty() { host.note_gpu_work(); }
+    crate::query::take_over(host, open);
 }
 
 /// The memory value waits have named, as the 8-byte words they read: a
@@ -577,7 +598,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -674,12 +695,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = spare_list(list.kind == 2) else { continue };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -769,12 +788,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend(places.clone());
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = spare_list(list.kind == 2) else { continue };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -919,7 +936,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
                 }
             }),
             Made::Front => None,
-            Made::Back => spare_list(),
+            Made::Back => spare_list(kind == 2),
         },
         state: {
             let mut state = crate::draw::State::default();
@@ -1088,12 +1105,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     thread_local! {
         static LEGACY: std::cell::RefCell<Vec<Barrier>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    if let Some(list) = host_list(this)
-        && !barriers.is_null()
-        && count != 0
-    {
-        // SAFETY: the title passes `count` barriers.
+    if !barriers.is_null() && count != 0 {
+        // SAFETY: the title passes count barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        let direct = host_list(this).is_some_and(|list| list.compute) && barriers.iter().any(|b| {
+            b.kind == 0 && crate::barriers::graphics_transition(b.first as usize,
+                crate::barriers::state_layout((b.second >> 32) as u32), crate::barriers::state_layout(b.last as u32))
+        });
+        if direct { switch_native_type(this, false); }
+        let Some(list) = host_list(this) else { return 0 };
         LEGACY.with_borrow_mut(|host| {
             host.clear();
             host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
@@ -1125,6 +1145,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 unsafe { list.list.ResourceBarrier(host) };
             }
         });
+        if direct { switch_native_type(this, true); }
     }
     0
 }
@@ -2921,14 +2942,16 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
-    if count > 0
-        && let Some(list) = host_list(this)
-    {
+    if count > 0 {
+        let direct = host_list(this).is_some_and(|list| list.compute) && crate::barriers::graphics_group(count, groups);
+        if direct { switch_native_type(this, false); }
+        let Some(list) = host_list(this) else { return };
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {
             crate::barriers::title_ordered_indirect(list);
         }
+        if direct { switch_native_type(this, true); }
     }
 }
 

@@ -228,7 +228,7 @@ pub fn thread_budget_for(topo: CpuTopology) -> ThreadBudget {
 /// Extra CPU capacity belongs to host translators with their own TLS shards.
 pub fn preserve_async() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| enabled_opt_in("DAIRI_PRESERVE_ASYNC") && queues::async_compute())
+    *KEEP.get_or_init(|| enabled_by_default("DAIRI_PRESERVE_ASYNC") && queues::async_compute())
 }
 
 fn assign_host_slots(mut budget: ThreadBudget, preserve: bool) -> ThreadBudget {

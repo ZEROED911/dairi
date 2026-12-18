@@ -344,6 +344,21 @@ impl Front {
         for _ in 0..32 { draw(this, 3, 1, 0, 0); }
     }
 
+    #[cfg(test)]
+    pub(super) fn fixture_async_program(this: This, pipeline: This, kind: u32, dst: This, src: This, handoff: bool) {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET};
+        front(this).begin(kind, pipeline);
+        dispatch(this, 1, 1, 1);
+        copy_resource(this, dst, src);
+        if handoff {
+            let transition = Barrier { kind: 0, flags: 0, first: dst,
+                second: (D3D12_RESOURCE_STATE_COPY_DEST.0 as u64) << 32 | u64::from(u32::MAX),
+                last: D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u64 };
+            barrier(this, 1, &transition);
+            dispatch(this, 1, 1, 1);
+        }
+    }
+
     /// Pins a COM object pointer (`Pipeline`, `Resource`, `Heap`, `Signature`, ...)
     /// until this recording finishes translating or drops, preventing UAF on
     /// `larp-list-*` translator threads if the title frees the object early.
@@ -1455,8 +1470,8 @@ impl Drop for Recording {
             // Replay recordings go to the cache only when a detached flight lands.
             // Discard a recording that could not be detached before pooling its wrapper.
             let back = unsafe { &mut *(inner.back as *mut List) };
-            if back.host.as_ref().is_some_and(|host| host.replay.is_some()) {
-                back.host = super::spare_list();
+            if back.host.as_ref().is_some_and(|host| host.replay.is_some() || host.program_replay.is_some()) {
+                back.host = super::spare_list(back.kind == 2);
             }
             const BACKS_MOST: usize = 256;
             let keep = {
@@ -1479,7 +1494,13 @@ impl Drop for Recording {
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
-        unsafe { (*(back as *mut List)).kind = kind };
+        let list = unsafe { &mut *(back as *mut List) };
+        let compute = crate::queues::allocator_kind(kind == 2) == crate::allocators::COMPUTE;
+        if list.host.as_ref().is_none_or(|host| host.compute != compute) {
+            if let Some(old) = list.host.take() { super::keep_idle(old); }
+            list.host = super::spare_list(kind == 2);
+        }
+        list.kind = kind;
         return back as This;
     }
     Box::into_raw(super::back_list_boxed(kind)).cast_const().cast()

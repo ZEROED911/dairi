@@ -1655,6 +1655,31 @@ fn compute_global_side(sync: u32, access: u32) -> (u32, u32) {
     }
 }
 
+/// Whether a title transition needs the graphics queue, including the
+/// copy of a shader-writable depth plane back through a pixel shader.
+pub(crate) fn graphics_transition(resource: usize, before: u32, after: u32) -> bool {
+    if resource == 0 { return false; }
+    let this = resource as crate::object::This;
+    let depth_unordered = crate::resource::depth_and_unordered(this);
+    if depth_unordered && (written_layout(before) || written_layout(after)) { return true; }
+    [before, after].into_iter().any(|layout| {
+        let host = side(title_texture_layout(layout), ACCESS_COMMON, SYNC_ALL, depth_unordered).0;
+        compute_layout(host) != host
+    })
+}
+
+/// Inspect a title barrier group before recording it on a compute list.
+pub(crate) fn graphics_group(count: u32, groups: *const u8) -> bool {
+    if groups.is_null() || count > MOST_GROUPS { return false; }
+    // SAFETY: the title supplies these groups, as in read().
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    groups.iter().filter(|group| group.kind == GROUP_TEXTURE && !group.records.is_null()
+        && group.count > 0 && group.count <= MOST_RECORDS).any(|group| {
+        let records = unsafe { std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize) };
+        records.iter().any(|record| graphics_transition(record.resource, record.layout[0], record.layout[1]))
+    })
+}
+
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_LAYOUT` value for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
 fn compute_layout(layout: u32) -> u32 {

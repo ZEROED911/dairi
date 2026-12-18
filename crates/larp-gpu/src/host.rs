@@ -5336,6 +5336,25 @@ struct Sent {
 /// A submission on the card that has not been waited for ([`late`]): its
 /// host lists, taken from the title's (which it may reset meanwhile), and
 /// what is to be done once it has run.
+/// A mixed-queue submission may refer to a native list again after an
+/// intervening group on the other queue. All its recordings and title
+/// draw states stay owned until the final referencing flight lands.
+struct SharedFlightLists {
+    lists: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+}
+
+// SAFETY: shared users only borrow HostList, whose mutable submission
+// fields are synchronized. Draw states and allocators are recycled only
+// by the last owner, after all referencing flights have landed.
+unsafe impl Sync for SharedFlightLists {}
+
+impl Drop for SharedFlightLists {
+    fn drop(&mut self) {
+        crate::list::recycle(std::mem::take(&mut self.lists), &self.order);
+    }
+}
+
 struct Flight {
     number: u64,
     /// The host queue its lists run on (`crate::queues`), and the value
@@ -5343,6 +5362,7 @@ struct Flight {
     queue: usize,
     fence: u64,
     lists: Vec<crate::list::Detached>,
+    shared: Option<std::sync::Arc<SharedFlightLists>>,
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
@@ -5357,10 +5377,15 @@ struct Flight {
 }
 
 impl Flight {
+    fn host_at(&self, at: usize) -> &HostList {
+        let lists = self.shared.as_ref().map_or(&self.lists, |shared| &shared.lists);
+        lists[at].host()
+    }
+
     /// What this flight touches, materialized once on first cross-queue query.
     fn touch_ref(&self) -> Option<&Touch> {
         Some(self.touch.as_ref()?.get_or_build(|noted, from| {
-            let runs: Vec<&HostList> = self.order.iter().map(|&i| self.lists[i].host()).collect();
+            let runs: Vec<&HostList> = self.order.iter().map(|&i| self.host_at(i)).collect();
             Touch::of(&runs, self.card.as_ref(), noted, from)
         }))
     }
@@ -7887,7 +7912,11 @@ impl Host {
     /// ([`HostList::release`]): [`HostList::reset`] opens it.
     #[track_caller]
     pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(false, false)
+        self.new_closed_list_for(false)
+    }
+
+    pub(crate) fn new_closed_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
+        self.counted_list(false, compute)
     }
 
     #[track_caller]
@@ -10401,14 +10430,20 @@ impl Host {
                     last = flight.number;
                     for (run, &i) in flight.order.iter().enumerate() {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
-                        read_backs(flight.lists[i].host());
-                        crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
+                        read_backs(flight.host_at(i));
+                        crate::cardzones::landed(flight.queue, flight.host_at(i), flight.sent_at);
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
-                    landed.push((flight.lists, flight.order));
+                    if let Some(shared) = flight.shared {
+                        if let Ok(mut shared) = std::sync::Arc::try_unwrap(shared) {
+                            landed.push((std::mem::take(&mut shared.lists), std::mem::take(&mut shared.order)));
+                        }
+                    } else {
+                        landed.push((flight.lists, flight.order));
+                    }
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
@@ -10673,6 +10708,8 @@ impl Host {
             // SAFETY: closed lists and our queue.
             unsafe { crate::residency::execute(&self.queues[queue], lists) };
         }
+        #[cfg(not(feature = "diagnostics"))]
+        if !lists.is_empty() { crate::queues::sent(queue, false); }
         #[cfg(feature = "diagnostics")]
         {
             let other = crate::queues::other(queue);
@@ -11019,6 +11056,11 @@ impl Host {
             crate::list::recycle(lists, &order);
             return submitted;
         }
+        if crate::queues::async_compute() && queue == crate::queues::COMPUTE
+            && order.iter().any(|&i| !lists[i].host().compute)
+        {
+            return Some(self.execute_mixed_compute(lists, order, after, submitted));
+        }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
@@ -11033,6 +11075,59 @@ impl Host {
             crate::list::recycle(lists, &order);
             return None;
         };
+        self.queue_sent(sent, lists, order, None);
+        Some(submitted)
+    }
+
+    /// Preserve one logical compute queue across native direct-only cuts.
+    /// Each physical group fences the preceding group, and a final direct
+    /// group is followed by a compute-queue wait and signal so subsequent
+    /// title compute work retains the queue's ordered boundary.
+    fn execute_mixed_compute<'a>(
+        &'a self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        after: [u64; 2],
+        submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+    ) -> std::sync::MutexGuard<'a, [u64; 2]> {
+        use crate::queues::{COMPUTE, GRAPHICS, WHY_TITLE};
+        late_threads();
+        let shared = std::sync::Arc::new(SharedFlightLists { lists, order });
+        let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut preceding = COMPUTE;
+        let mut after = after;
+        let mut at = 0;
+        while at < shared.order.len() {
+            let kind = |i: usize| if shared.lists[i].host().compute { COMPUTE } else { GRAPHICS };
+            let queue = kind(shared.order[at]);
+            let end = at + shared.order[at..].iter().take_while(|&&i| kind(i) == queue).count();
+            if queue != preceding { after[preceding] = after[preceding].max(submitted[preceding]); }
+            let order = shared.order[at..end].to_vec();
+            let runs: Vec<&HostList> = order.iter().map(|&i| shared.lists[i].host()).collect();
+            let Some((guard, sent)) = self.submit(&runs, true, false, queue, after, false, Some(submitted)) else {
+                fail(format_args!("a mixed-queue submission was not sent"));
+            };
+            submitted = guard;
+            self.queue_sent(sent, Vec::new(), order, Some(shared.clone()));
+            preceding = queue;
+            at = end;
+        }
+        if preceding == GRAPHICS {
+            self.order(COMPUTE, submitted[GRAPHICS], WHY_TITLE);
+            if let Err(e) = self.signal(&mut submitted, COMPUTE) {
+                fail(format_args!("a graphics-to-compute handoff could not be signalled ({e})"));
+            }
+        }
+        submitted
+    }
+
+    fn queue_sent(
+        &self,
+        sent: Sent,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        shared: Option<std::sync::Arc<SharedFlightLists>>,
+    ) {
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -11062,6 +11157,7 @@ impl Host {
                 queue: sent.queue,
                 fence: sent.fence,
                 lists,
+                shared,
                 order,
                 card: sent.card,
                 back: sent.back,
@@ -11086,7 +11182,6 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        Some(submitted)
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -11145,6 +11240,7 @@ impl Host {
                 queue: sent.queue,
                 fence: sent.fence,
                 lists: Vec::new(),
+                shared: None,
                 order: Vec::new(),
                 card: sent.card,
                 back: sent.back,
@@ -11196,6 +11292,10 @@ impl Host {
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         sendprep::begin();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
+        let compute = queue == crate::queues::COMPUTE && crate::queues::async_compute();
+        if runs.iter().any(|list| list.compute != compute) {
+            fail(format_args!("a native command list does not match its submission queue"));
+        }
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
         #[cfg(feature = "diagnostics")]

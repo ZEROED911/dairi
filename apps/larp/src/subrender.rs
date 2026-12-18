@@ -1,5 +1,5 @@
-//! With DAIRI_PRESERVE_ASYNC=1 (opt-in since 2.7.1), keep the title's paired contexts and use host-only translators.
-//! By default (as in 2.6), expand recording threads to eight, or what
+//! Keep the title's paired contexts and use host-only translators by default.
+//! With DAIRI_PRESERVE_ASYNC=0, expand recording threads to eight, or what
 //! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
 //!
 //! The title records its parallel render phases on five threads, a count

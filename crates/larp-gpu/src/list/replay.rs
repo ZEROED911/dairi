@@ -693,6 +693,77 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native title compute queue replay with graphics handoff"]
+    fn bench_translated_async_queue() {
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::core::s;
+        crate::host::wait_test_support::DEVICE.set(choose_device()).unwrap();
+        crate::host::set_offline_probe(true);
+        assert!(crate::queues::async_compute());
+        assert!(crate::preserve_async());
+        let host = crate::host::host().unwrap();
+        let device = &host.device;
+        let root: ID3D12RootSignature = unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&D3D12_ROOT_SIGNATURE_DESC::default(), D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize())).unwrap()
+        };
+        let cs = crate::host::compile("[numthreads(1,1,1)] void main() {}", s!("main"), s!("cs_5_0")).unwrap();
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr().cast(), BytecodeLength: cs.len() }, ..Default::default() };
+        let pso: ID3D12PipelineState = unsafe { let result = device.CreateComputePipelineState(&desc);
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature); result.unwrap() };
+        let pipeline = Texture(crate::pipeline::fixture(crate::pipeline::host::HostPipeline {
+            compute: true, mesh: false, pso_unk: pso.cast().ok(), pso, root: root.clone(), root_unk: root.cast().ok(),
+            stages: Vec::new(), slots: 0, inputs: [].into(), input_ranges: [(0, 0); 32], rects: crate::pipeline::host::RectMode::None,
+            name: "bench-async".into(), state: String::new(), samples: 1, sample_mask: u32::MAX, quad_stage: false,
+            card_name: OnceLock::new(), group_base: None,
+        }));
+        let sources = [47u8, 213].map(|value| Texture::with_clear(D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, Some(f32::from(value) / 255.)));
+        let targets = [Texture::with_flags(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            Texture::with_flags(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)];
+        let info = device.cast::<ID3D12InfoQueue>().ok();
+        if let Some(info) = &info { unsafe { info.ClearStoredMessages() }; }
+        let init = host.new_list().unwrap();
+        for (source, value) in sources.iter().zip([47u8, 213]) {
+            let copy = crate::resource::host_copy(source.0).unwrap();
+            let rtv = host.rtv(0, Some(&copy.texture), None);
+            unsafe { init.list.ClearRenderTargetView(rtv, &[f32::from(value) / 255., 0., 0., 1.], None); }
+            crate::barriers::title_transition(&init, source.0 as usize, u32::MAX, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+                D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+        }
+        init.note_gpu_work(); init.close(); host.execute(&[&init]);
+        let prepare = |kind, target: usize, handoff| {
+            let mut front = super::super::boxed(kind, std::ptr::null(), Made::Front);
+            let this: This = (&mut *front as *mut List).cast_const().cast();
+            thin::Front::fixture_async_program(this, pipeline.0, kind, targets[target].0, sources[target].0, handoff);
+            super::super::detach(&thin::submitted(&[this], true))
+        };
+        let started = std::time::Instant::now();
+        // Same pooled wrapper moves from direct to a native compute list.
+        let direct = prepare(0, 0, false);
+        assert!(direct.0.iter().all(|list| !list.host().compute));
+        host.execute_late(direct.0, direct.1, crate::queues::GRAPHICS, [0; 2]);
+        // The following compute queue has real work on both sides of a
+        // direct-only texture transition. This uses the production relay.
+        for target in 0..2 {
+            let (lists, order) = prepare(2, target, true);
+            let kinds: Vec<_> = order.iter().map(|&i| lists[i].host().compute).collect();
+            assert_eq!(kinds, [true, false, true]);
+            host.execute_late(lists, order, crate::queues::COMPUTE, [0; 2]);
+        }
+        crate::host::settle_for_fence();
+        let a = crate::resource::host_copy_made(targets[0].0).unwrap();
+        let b = crate::resource::host_copy_made(targets[1].0).unwrap();
+        crate::barriers::verify_ordered_targets(host, [(&a.texture, 47), (&b.texture, 213)]);
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
+        if let Some(info) = &info { verify_program_messages(info); }
+        println!("title compute queue: two compute/direct/compute groups, exact output; wall_ms={:.2}", started.elapsed().as_secs_f64() * 1000.);
+    }
+
+    #[test]
     #[ignore = "D3D12 image table replay benchmark (requires DXC)"]
     fn bench_translated_image_replay() {
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -829,6 +900,7 @@ mod tests {
         sample(true, 1);
         let a = prepare(true, 1); let b = prepare(true, 1);
         assert_ne!(a.0[0].host().list.as_raw(), b.0[0].host().list.as_raw());
+        write(1); // The pending lists must continue to reference their private old image.
         execute(a); execute(b);
         let a = crate::resource::host_copy_made(targets[0].0).unwrap();
         let b = crate::resource::host_copy_made(targets[1].0).unwrap();
