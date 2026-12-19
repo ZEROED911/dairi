@@ -5391,6 +5391,7 @@ impl Module {
             inst: u32,
             handle: V,
             terms: Vec<V>,
+            shift_term: Option<V>,
             clamped_2gb: bool,
             off: u32,
             width: u32,
@@ -5402,7 +5403,7 @@ impl Module {
         for b in 0..num_blocks {
             let body_len = self.blocks[b].body.len();
             let mut region_id = 0usize;
-            let mut by_key: BTreeMap<(usize, V, Vec<V>, bool, u32), Vec<Candidate>> =
+            let mut by_key: BTreeMap<(usize, V, Vec<V>, Option<V>, bool, u32), Vec<Candidate>> =
                 BTreeMap::new();
             for pos in 0..body_len {
                 let id = self.blocks[b].body[pos];
@@ -5437,20 +5438,21 @@ impl Module {
                     7 => 3,
                     _ => continue,
                 };
-                let Some((terms, off, clamped_2gb)) = self.raw_load_terms_offset(*index) else {
+                let Some((terms, shift_term, off, clamped_2gb)) = self.raw_load_terms_offset(*index) else {
                     continue;
                 };
                 if !terms.is_empty() && off >= 0x1000_0000 {
                     continue;
                 }
                 by_key
-                    .entry((region_id, *handle, terms.clone(), clamped_2gb, f))
+                    .entry((region_id, *handle, terms.clone(), shift_term, clamped_2gb, f))
                     .or_default()
                     .push(Candidate {
                         pos,
                         inst: id,
                         handle: *handle,
                         terms,
+                        shift_term,
                         clamped_2gb,
                         off,
                         width,
@@ -5502,6 +5504,9 @@ impl Module {
                         .terms
                         .iter()
                         .all(|&t| is_before(t, b, first_pos))
+                        || min_cand
+                            .shift_term
+                            .is_some_and(|s| !is_before(s, b, first_pos))
                     {
                         continue;
                     }
@@ -5529,7 +5534,7 @@ impl Module {
                             insertions.push((first_pos, add_id));
                             acc = V::Inst(add_id);
                         }
-                        if min_cand.clamped_2gb {
+                        if min_cand.shift_term.is_some() || min_cand.clamped_2gb {
                             let sig = self.func_ty(i32_ty, vec![i32_ty; 3]);
                             let V::Func(bin_f) = self.function(
                                 "dx.op.binary.i32",
@@ -5539,15 +5544,33 @@ impl Module {
                             ) else {
                                 unreachable!()
                             };
-                            let k40 = self.i32(40);
-                            let k_limit = self.i32(0x7fff_ffc0);
-                            let umin_id = self.insts.len() as u32;
-                            self.insts.push(Inst {
-                                ty: i32_ty,
-                                op: Op::Call(bin_f, vec![k40, acc, k_limit]),
-                            });
-                            insertions.push((first_pos, umin_id));
-                            acc = V::Inst(umin_id);
+                            if let Some(shift) = min_cand.shift_term {
+                                let biased_id = self.insts.len() as u32;
+                                self.insts.push(Inst {
+                                    ty: i32_ty,
+                                    op: Op::Bin(Bin::Add, acc, shift),
+                                });
+                                insertions.push((first_pos, biased_id));
+                                let k39 = self.i32(39);
+                                let umax_id = self.insts.len() as u32;
+                                self.insts.push(Inst {
+                                    ty: i32_ty,
+                                    op: Op::Call(bin_f, vec![k39, acc, V::Inst(biased_id)]),
+                                });
+                                insertions.push((first_pos, umax_id));
+                                acc = V::Inst(umax_id);
+                            }
+                            if min_cand.clamped_2gb {
+                                let k40 = self.i32(40);
+                                let k_limit = self.i32(0x7fff_ffc0);
+                                let umin_id = self.insts.len() as u32;
+                                self.insts.push(Inst {
+                                    ty: i32_ty,
+                                    op: Op::Call(bin_f, vec![k40, acc, k_limit]),
+                                });
+                                insertions.push((first_pos, umin_id));
+                                acc = V::Inst(umin_id);
+                            }
                         }
                         acc
                     } else {
@@ -5613,29 +5636,50 @@ impl Module {
         any_changed
     }
 
-    fn raw_load_terms_offset(&self, v: V) -> Option<(Vec<V>, u32, bool)> {
+    /// Match `lower.rs::shifted`: `UMax(unshifted, Add(unshifted, shift))`
+    /// in any operand order.
+    fn shifted_raw_address(&self, v: V) -> Option<(V, V)> {
+        let op = self.op_of(v)?;
+        let (a, b) = self.binary_i32_operands(op, 39)?;
+        for (sum, unshifted) in [(a, b), (b, a)] {
+            if let Some(&Op::Bin(Bin::Add, x, y)) = self.op_of(sum) {
+                if x == unshifted {
+                    return Some((unshifted, y));
+                }
+                if y == unshifted {
+                    return Some((unshifted, x));
+                }
+            }
+        }
+        None
+    }
+
+    fn raw_load_terms_offset(&self, v: V) -> Option<(Vec<V>, Option<V>, u32, bool)> {
         // Peel the top-level 2 GiB Blackwell raw-buffer OOB clamp (`0x7fff_ffc0`,
-        // 64 KiB past `CONSTANTS_REACH = 0x7fff_0000`) when the inner address is
-        // split solely via provably non-wrapping additions/ORs.
-        if let Some(op) = self.op_of(v)
+        // 64 KiB past `CONSTANTS_REACH = 0x7fff_0000`) and any outer `lower.rs::shifted`
+        // wrap `UMax(unshifted, Add(unshifted, shift))`.
+        let (inner, clamped_2gb) = if let Some(op) = self.op_of(v)
             && let Some((inner, 0x7fff_ffc0)) = self.umin_limit(op)
         {
-            let mut terms = Vec::new();
-            let mut offset = 0u32;
-            self.split_byte_address(inner, 6, &mut terms, &mut offset);
-            terms.sort_unstable();
-            return Some((terms, offset, true));
-        }
+            (inner, true)
+        } else {
+            (v, false)
+        };
+        let (unshifted, shift_term) = match self.shifted_raw_address(inner) {
+            Some((u, s)) => (u, Some(s)),
+            None => (inner, None),
+        };
         let mut terms = Vec::new();
         let mut offset = 0u32;
-        self.split_byte_address(v, 6, &mut terms, &mut offset);
-        if terms.len() == 1 && terms[0] == v && offset == 0 {
-            let (base, off) = self.raw_addr_base_offset(v)?;
-            let t = base.into_iter().collect();
-            return Some((t, off, false));
+        self.split_byte_address(unshifted, 6, &mut terms, &mut offset);
+        if terms.len() == 1 && offset == 0 {
+            if let Some((base, off)) = self.raw_addr_base_offset(terms[0]) {
+                let t = base.into_iter().collect();
+                return Some((t, shift_term, off, clamped_2gb));
+            }
         }
         terms.sort_unstable();
-        Some((terms, offset, false))
+        Some((terms, shift_term, offset, clamped_2gb))
     }
 
     fn raw_addr_base_offset(&self, v: V) -> Option<(Option<V>, u32)> {
@@ -13286,5 +13330,106 @@ mod pr3145_tests {
             .any(|&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.unary.f32" && s.m.int_value(args[0]) == Some(7)));
         assert!(!has_binary_f32, "med3(x, 0.0, 1.0) should collapse all FMin/FMax calls");
         assert!(has_sat, "med3(x, 0.0, 1.0) should fold to Saturate(x)");
+    }
+
+    #[test]
+    fn coalesces_shifted_clamped_raw_loads_and_rebuilds_guard() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let h = s.root_srv_handle(3);
+        let undef = s.m.undef(s.t.i32);
+        let ptr_i = s.m.global("in_i", s.t.i32, 3);
+        let ptr_s = s.m.global("in_s", s.t.i32, 3);
+        let base = s.m.load(b, ptr_i);
+        let shift = s.m.load(b, ptr_s);
+        let k4 = s.m.i32(4);
+        let m1 = s.m.i8(1);
+
+        // Emit the higher-offset load (+4) first so coalescing must rebuild the
+        // offset-0 shifted+clamped address before `first_pos`. `Shader::op` adds
+        // the outer `UMin(..., 0x7fff_ffc0)` clamp automatically for opcode 139.
+        let u1 = s.m.bin(b, Bin::Add, base, k4);
+        let sh1 = s.m.bin(b, Bin::Add, u1, shift);
+        let mx1 = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[sh1, u1]);
+        let l1 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, mx1, undef, m1, k4]);
+        let e1 = s.m.extract(b, l1, 0);
+
+        let sh0 = s.m.bin(b, Bin::Add, shift, base);
+        let mx0 = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[base, sh0]);
+        let l0 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, mx0, undef, m1, k4]);
+        let e0 = s.m.extract(b, l0, 0);
+
+        let out = s.m.global("out", s.t.f32, 3);
+        s.m.store(b, out, e0);
+        s.m.store(b, out, e1);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(DEAD | FOLD | WIDE);
+
+        let raw_loads: Vec<_> = s.m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| {
+                let args = s.m.call_args(V::Inst(id), "dx.op.rawBufferLoad.f32")?;
+                Some((id, args[2], s.m.int_k(args[4])))
+            })
+            .collect();
+        assert_eq!(raw_loads.len(), 1, "shifted clamped loads should coalesce into one wide load");
+        assert_eq!(raw_loads[0].2, Some((8, 3)), "coalesced load should cover 2 dwords (mask 3)");
+        let addr = raw_loads[0].1;
+        let (umax_v, limit) = s.m.umin_limit(s.m.op_of(addr).unwrap()).expect("outer 2 GiB clamp preserved");
+        assert_eq!(limit, 0x7fff_ffc0);
+        let (unshifted, rebuilt_shift) = s.m.shifted_raw_address(umax_v).expect("outer UMax shift guard preserved");
+        assert_eq!(unshifted, base);
+        assert_eq!(rebuilt_shift, shift);
+        assert!(matches!(s.m.op_of(e0), Some(Op::Extract(src, 0)) if *src == V::Inst(raw_loads[0].0)));
+        assert!(matches!(s.m.op_of(e1), Some(Op::Extract(src, 1)) if *src == V::Inst(raw_loads[0].0)));
+    }
+
+    #[test]
+    fn binary_movrel_mux_matches_linear_selection() {
+        fn eval_i32(m: &Module, v: V, m0_val: u32) -> u32 {
+            match v {
+                V::Const(c) => match m.consts[c as usize].1 {
+                    Const::Int(x) => x as u32,
+                    ref other => panic!("unexpected const {other:?}"),
+                },
+                V::Inst(id) => match &m.insts[id as usize].op {
+                    Op::Bin(Bin::And, a, b) => eval_i32(m, *a, m0_val) & eval_i32(m, *b, m0_val),
+                    Op::Cmp(p, a, b) => {
+                        let (x, y) = (eval_i32(m, *a, m0_val), eval_i32(m, *b, m0_val));
+                        u32::from(match *p {
+                            pred::NE => x != y,
+                            pred::ULT => x < y,
+                            other => panic!("unexpected pred {other}"),
+                        })
+                    }
+                    Op::Select(cond, t, f) => {
+                        if eval_i32(m, *cond, m0_val) != 0 {
+                            eval_i32(m, *t, m0_val)
+                        } else {
+                            eval_i32(m, *f, m0_val)
+                        }
+                    }
+                    Op::Load(_) => m0_val,
+                    other => panic!("unexpected op {other:?}"),
+                },
+                other => panic!("unexpected value {other:?}"),
+            }
+        }
+
+        for count in [4usize, 5, 7, 8, 9] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let ptr = s.m.global("m0", s.t.i32, 3);
+            let m0 = s.m.load(b, ptr);
+            let inputs: Vec<u32> = (0..count).map(|k| 1000 + k as u32 * 37).collect();
+            let vals: Vec<V> = inputs.iter().map(|&x| s.m.i32(x)).collect();
+            let out = crate::emit::lower::emit_movrel_binary_mux(&mut s.m, b, m0, vals);
+            for k in (0..count as u32 + 3).chain([u32::MAX]) {
+                let expected = inputs.get(k as usize).copied().unwrap_or(0);
+                assert_eq!(eval_i32(&s.m, out, k), expected, "count={count} m0={k}");
+            }
+        }
     }
 }

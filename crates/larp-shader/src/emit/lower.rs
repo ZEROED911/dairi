@@ -3461,6 +3461,31 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+pub(super) fn emit_movrel_binary_mux(m: &mut Module, c: usize, m0: V, mut vals: Vec<V>) -> V {
+    let count = vals.len();
+    let bits = (usize::BITS - (count - 1).leading_zeros()) as usize;
+    let zero = m.i32(0);
+    vals.resize(1usize << bits, zero);
+    for bit in 0..bits {
+        let mask = m.i32(1u32 << bit);
+        let masked = m.bin(c, Bin::And, m0, mask);
+        let cond = m.cmp(c, pred::NE, masked, zero);
+        let mut next = Vec::with_capacity(vals.len() / 2);
+        let mut it = vals.into_iter();
+        while let (Some(lo), Some(hi)) = (it.next(), it.next()) {
+            next.push(if lo == hi {
+                lo
+            } else {
+                m.select(c, cond, hi, lo)
+            });
+        }
+        vals = next;
+    }
+    let limit = m.i32(count as u32);
+    let in_range = m.cmp(c, pred::ULT, m0, limit);
+    m.select(c, in_range, vals[0], zero)
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -11510,17 +11535,24 @@ impl<'a> Lower<'a> {
                 };
                 let indexed_src = name != "v_movreld_b32";
                 let value = if indexed_src {
-                    let mut r = self.s.m.i32(0);
+                    let mut vals = Vec::new();
                     for k in 0..=255u8.saturating_sub(sreg) {
                         let Some(x) = inst.read(Reg::V(sreg + k)) else {
                             break;
                         };
-                        let x = self.i32_of(x)?;
-                        let kk = self.s.m.i32(u32::from(k));
-                        let is = self.s.m.cmp(c, pred::EQ, m0, kk);
-                        r = self.s.m.select(c, is, x, r);
+                        vals.push(self.i32_of(x)?);
                     }
-                    r
+                    if vals.len() >= 4 && super::shader_opt() & super::BINARY_MOVREL != 0 {
+                        emit_movrel_binary_mux(&mut self.s.m, c, m0, vals)
+                    } else {
+                        let mut r = self.s.m.i32(0);
+                        for (k, x) in vals.into_iter().enumerate() {
+                            let kk = self.s.m.i32(k as u32);
+                            let is = self.s.m.cmp(c, pred::EQ, m0, kk);
+                            r = self.s.m.select(c, is, x, r);
+                        }
+                        r
+                    }
                 } else {
                     s(self, 0)?
                 };
