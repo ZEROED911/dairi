@@ -88,6 +88,7 @@ pub(crate) fn prove(device: ID3D12Device) {
             let mut keys = Vec::new();
             let mut reads = Vec::new();
             let mut marks = Vec::new();
+            let compute = mip.then(|| host.new_list_for(true).unwrap());
             for index in 0..2 {
                 // A collision intentionally serializes both uploads. Keep rejected
                 // allocations alive so this independence test gets distinct slots.
@@ -162,6 +163,12 @@ pub(crate) fn prove(device: ID3D12Device) {
                         )]);
                     } else {
                         list.CopyTextureRegion(&row, 0, 0, 0, &tex, None);
+                        if index == 0 {
+                            if let Some(run) = &compute {
+                                run.note_gpu_work();
+                                run.list.CopyTextureRegion(&row, 0, 0, 0, &tex, None);
+                            }
+                        }
                     }
                     list.Close().unwrap();
                     (alloc, Some(list.cast::<ID3D12CommandList>().unwrap()))
@@ -274,43 +281,37 @@ pub(crate) fn prove(device: ID3D12Device) {
                 verify(out, expected);
             }
             if mip {
-                let mut views = Vec::new();
+                let run = compute.unwrap();
+                let mut current = None;
                 let images = crate::descriptor::stage::replay_rotation(
                     &device,
                     [&keep[0].0, &keep[1].0],
                     |old, new| {
-                        for view in [old, new] {
-                            views.push(staged(crate::draw::registry_resource(Some(view))));
+                        current = Some(staged(crate::draw::registry_resource(Some(new))));
+                        run.note_texture_scope(broad && deferred);
+                        if !broad || !deferred {
+                            run.registry_texture_read(crate::draw::registry_resource((!broad).then_some(old)));
                         }
                     },
                 );
-                let current = views.pop().unwrap();
-                let previous = views.pop().unwrap();
+                let current = current.unwrap();
                 assert!(current.names_mip(std::iter::once(&keep[1].0)));
                 assert!(!current.names_mip(std::iter::once(&keep[0].0)));
                 // Exercise both source and destination hazards.
                 let (src, dst) = if deferred { (0, 1) } else { (1, 0) };
                 // Delay a real read of A. Only a precise binding can exclude B.
-                let touch = if !broad { previous } else if deferred { indexed } else { unknown };
+                run.close_title();
                 host.queues[COMPUTE].Wait(&gate, 2).unwrap();
-                let pending = host
-                    .send_lists(&mut submitted, COMPUTE, &reads[..1], None)
-                    .unwrap();
-                line().line.push(Late::Run(Flight {
-                    number: 0,
-                    queue: COMPUTE,
-                    fence: pending,
-                    lists: vec![],
-                    shared: None,
-                    order: vec![],
-                    card: None,
-                    back: vec![],
-                    closed: vec![],
-                    backs: vec![],
-                    touch: Some(FlightTouch::Ready(Box::new(touch))),
-                    layers: vec![],
-                    sent_at: Default::default(),
-                }));
+                let after = *submitted;
+                submitted = host.execute_late_group(
+                    vec![crate::list::Detached::replay_part(run)],
+                    vec![0],
+                    COMPUTE,
+                    after,
+                    Some(submitted),
+                ).unwrap();
+                let pending = submitted[COMPUTE];
+                assert!(pending > after[COMPUTE]);
                 let before = host.waited.lock().unwrap()[GRAPHICS];
                 host.mip_dependencies(std::iter::once(&keep[1].0));
                 let free = host
@@ -326,6 +327,14 @@ pub(crate) fn prove(device: ID3D12Device) {
                 crate::mips::replay_copy(images[src].clone(), images[dst].clone());
                 host.mips_send(submitted[GRAPHICS] + 1, None);
                 let dependency = host.waited.lock().unwrap()[GRAPHICS];
+                // Inspect only after the real dependency queries so the test
+                // cannot prime lazy collection for the path under test.
+                let observed = host.flights(COMPUTE, 0, |flights, _| {
+                    let [(fence, Some(t))] = flights else { return None };
+                    Some((*fence, t.indexed_textures, t.registry_unknown,
+                        t.names_mip(std::iter::once(&keep[0].0)),
+                        t.names_mip(std::iter::once(&keep[1].0))))
+                }).flatten();
                 host.sends_signal(&mut submitted, true);
                 let copied = submitted[GRAPHICS];
                 assert!(copied > free);
@@ -333,7 +342,9 @@ pub(crate) fn prove(device: ID3D12Device) {
                 gate.Signal(2).unwrap();
                 assert!(reached(&host.fences[GRAPHICS], submitted[GRAPHICS]));
                 assert!(reached(&host.fences[COMPUTE], pending));
-                assert!(matches!(line().line.pop(), Some(Late::Run(f)) if f.fence == pending));
+                host.settle(&mut submitted, WHY_READ);
+                assert_eq!(line().lists, 0);
+                assert_eq!(observed, Some((pending, broad && deferred, broad && !deferred, !broad, false)));
                 assert_eq!(progressed, !broad);
                 assert!(blocked);
                 assert!(before < pending);
