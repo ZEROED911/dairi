@@ -298,8 +298,13 @@ impl Wake {
     }
 
     pub fn ended(&self) {
-        self.generation.fetch_add(1, SeqCst);
-        if self.waiters.load(SeqCst) != 0 {
+        // Pair with `wait_for_end`'s `waiters.fetch_add(1, SeqCst)` so any
+        // prior state store (including `Relaxed` load snapshots) is visible
+        // before observing `waiters == 0`, without dirtying `generation` when
+        // no worker is parked.
+        std::sync::atomic::fence(SeqCst);
+        if self.waiters.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            self.generation.fetch_add(1, SeqCst);
             crate::fence::wake_address(self.generation.as_ptr().cast());
         }
     }
@@ -856,5 +861,32 @@ mod tests {
         assert_eq!(demand_of(1, 1_000_000), 1);
         assert_eq!(demand_of(5_500_000, 1_000_000), 6);
         assert_eq!(demand_of(5, 0), 0);
+    }
+
+    #[test]
+    fn wake_ended_skips_generation_write_without_waiters_and_never_misses_a_waiter() {
+        static W: Wake = Wake::new();
+        assert_eq!(W.generation.load(SeqCst), 0);
+        W.ended();
+        assert_eq!(W.generation.load(SeqCst), 0, "idle ended() must not dirty generation");
+
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        for _ in 0..64 {
+            BUSY.store(true, SeqCst);
+            let before = W.generation.load(SeqCst);
+            let ender = std::thread::spawn(|| {
+                while W.waiters.load(SeqCst) == 0 {
+                    std::thread::yield_now();
+                }
+                BUSY.store(false, Relaxed);
+                W.ended();
+            });
+            let began = Instant::now();
+            let woken = wait_for_end(&W, Duration::from_secs(2), || BUSY.load(Relaxed));
+            ender.join().unwrap();
+            assert!(woken);
+            assert!(W.generation.load(SeqCst) != before);
+            assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        }
     }
 }

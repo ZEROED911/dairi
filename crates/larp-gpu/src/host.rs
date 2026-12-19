@@ -5126,7 +5126,7 @@ pub(crate) trait Reuse {
 
 impl<T> Reuse for Vec<T> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > KEEP_BYTES {
+        if crate::pressure::pressed() || self.capacity().saturating_mul(std::mem::size_of::<T>()) > KEEP_BYTES {
             *self = Vec::new();
         } else {
             self.clear();
@@ -5136,7 +5136,7 @@ impl<T> Reuse for Vec<T> {
 
 impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > KEEP_BYTES {
+        if crate::pressure::pressed() || self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > KEEP_BYTES {
             *self = Self::default();
         } else {
             self.clear();
@@ -5146,7 +5146,7 @@ impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
 
 impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
+        if crate::pressure::pressed() || self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
             *self = Self::default();
         } else {
             self.clear();
@@ -6451,8 +6451,8 @@ thread_local! {
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -6496,9 +6496,11 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
 fn plan_card_order(runs: &[&HostList]) {
     let _zone = larp_tracy::zone!("plan_card_order");
     use std::sync::Arc;
-    PLANNED.with(|p| p.borrow_mut().clear());
-    CARD_COPIES.with(|c| c.borrow_mut().clear());
+    let mut plan = PLANNED.take();
+    plan.reuse();
+    CARD_COPIES.with(|c| c.borrow_mut().reuse());
     if !(copy_late() || refresh_late() || fill_late()) {
+        PLANNED.set(plan);
         return;
     }
     // The card copies go in a list of the card's own work.
@@ -6506,6 +6508,7 @@ fn plan_card_order(runs: &[&HostList]) {
     let (written, by_copy, owners) = {
         let line = line();
         if line.written.is_empty() {
+            PLANNED.set(plan);
             return;
         }
         let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
@@ -6577,6 +6580,7 @@ fn plan_card_order(runs: &[&HostList]) {
     // A step that may write title memory anywhere settles the submission
     // whatever is planned.
     if items.iter().any(|t| t.kind == 5) {
+        PLANNED.set(plan);
         return;
     }
     if fill_late() {
@@ -6593,7 +6597,6 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
     let mut reads: Vec<usize> = Vec::new();
@@ -6777,7 +6780,7 @@ fn plan_card_order(runs: &[&HostList]) {
             _ => {}
         }
     }
-    PLANNED.with(|p| *p.borrow_mut() = plan);
+    PLANNED.set(plan);
 }
 
 /// After the submission's write-watch asking: takes off the plan
@@ -11683,7 +11686,7 @@ impl Host {
         if late {
             plan_card_order(runs);
         } else {
-            PLANNED.with(|p| p.borrow_mut().clear());
+            PLANNED.with(|p| p.borrow_mut().reuse());
         }
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
@@ -11914,7 +11917,10 @@ impl Host {
                 settled += settling.elapsed();
                 crate::watch::ask_once(&ranges);
             }
-            SUBMIT_RANGES.set(ranges);
+            SUBMIT_RANGES.set({
+                ranges.reuse();
+                ranges
+            });
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
@@ -12283,11 +12289,11 @@ impl Host {
             });
             cut_executed.fire();
             self.card_sent(queue);
-            lists.clear();
+            lists.reuse();
             SUBMIT_LISTS.set(lists);
-            prelude.clear();
+            prelude.reuse();
             SUBMIT_PRELUDE.set(prelude);
-            ends.clear();
+            ends.reuse();
             SUBMIT_ENDS.set(ends);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
@@ -12554,11 +12560,11 @@ impl Host {
             }
         }
         self.log_messages();
-        lists.clear();
+        lists.reuse();
         SUBMIT_LISTS.set(lists);
-        prelude.clear();
+        prelude.reuse();
         SUBMIT_PRELUDE.set(prelude);
-        ends.clear();
+        ends.reuse();
         SUBMIT_ENDS.set(ends);
         submitting(0, 0);
         #[cfg(feature = "diagnostics")]
@@ -14930,9 +14936,9 @@ struct Gathered {
 
 impl Batch {
     fn reset(&mut self) {
-        self.refreshes.clear();
+        self.refreshes.reuse();
         self.index.reuse();
-        self.ask_ranges.clear();
+        self.ask_ranges.reuse();
         self.last = LastHit::NONE;
         BATCH_LOOKUPS[0].fetch_add(std::mem::take(&mut self.lookups), Ordering::Relaxed);
         BATCH_LOOKUPS[1].fetch_add(std::mem::take(&mut self.hits), Ordering::Relaxed);

@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use super::Reuse;
 use crate::object::This;
 
 const OFF: u8 = 0;
@@ -235,6 +236,16 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
+/// Maximum retained element capacity per TLS scratch buffer in `sendprep`.
+const SCRATCH_CAP: usize = 2048;
+
+fn trim_vec<T>(v: &mut Vec<T>, pressed: bool) {
+    v.clear();
+    if pressed || v.capacity() > SCRATCH_CAP {
+        *v = Vec::new();
+    }
+}
+
 impl Summary {
     fn refresh(&mut self, copy: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize,
         can_plan: bool, line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) {
@@ -249,63 +260,88 @@ impl Summary {
             }
         }
     }
-}
 
-/// The summary of `hosts` (one title list's host lists). With `line` (the
-/// flights' writes in the air, joined, and by copy), what planning may take
-/// to the card is counted among the writes: copies that meet the flights'
-/// writes, and the bytes other copies' flights write under a refresh (a
-/// refresh followed by card copies closes them as that copy's writes).
-fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
-    use super::Step;
-    let mut s = Summary::default();
-    let mut snapshots = super::FastSet::default();
-    for h in hosts {
+    fn accumulate_host(
+        &mut self,
+        h: &super::HostList,
+        snapshots: &mut super::FastSet<usize>,
+        line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+    ) {
+        use super::Step;
         let d = h.deferred();
-        s.weight += 1;
+        self.weight += 1;
         for step in &d.copies {
-            s.weight += 1;
+            self.weight += 1;
             match step {
                 &Step::Copy(dst, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
-                    s.reads.push((0, src, src + len, K_COPY));
-                    s.reads.push((0, dst, dst + len, K_COPY));
-                    s.title_writes.push((dst, dst + len));
+                    self.weight += (len >> 16) as u64;
+                    self.reads.push((0, src, src + len, K_COPY));
+                    self.reads.push((0, dst, dst + len, K_COPY));
+                    self.title_writes.push((dst, dst + len));
                     // A copy may move to the card when it meets a flight.
-                    s.writes.push((0, dst, dst + len));
+                    self.writes.push((0, dst, dst + len));
                 }
                 &Step::Fill(_, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
-                    s.reads.push((0, src, src + len, K_FILL));
+                    self.weight += (len >> 16) as u64;
+                    self.reads.push((0, src, src + len, K_FILL));
                 }
-                &Step::HostRead(src, len, _) => s.reads.push((0, src, src + len, K_HOST)),
+                &Step::HostRead(src, len, _) => self.reads.push((0, src, src + len, K_HOST)),
                 Step::Refresh(copy, address, len, _) | Step::Exact(copy, address, len, _) => {
-                    s.refresh(copy, *address, *address + *len, matches!(step, Step::Refresh(..)), line);
+                    self.refresh(copy, *address, *address + *len, matches!(step, Step::Refresh(..)), line);
                 }
                 Step::HeapRefresh(spans) => {
                     if snapshots.insert(std::sync::Arc::as_ptr(spans).cast::<()>() as usize) {
-                        s.weight += spans.len() as u64;
+                        self.weight += spans.len() as u64;
                         for (copy, from, to) in spans.iter() {
-                            s.refresh(copy, *from as usize, *to as usize, !copy.only_held(), line);
+                            self.refresh(copy, *from as usize, *to as usize, !copy.only_held(), line);
                         }
                     }
                 }
                 Step::GpuWrite(copy, address, len) => {
-                    s.writes.push((std::sync::Arc::as_ptr(copy) as usize, *address, *address + *len));
+                    self.writes.push((std::sync::Arc::as_ptr(copy) as usize, *address, *address + *len));
                 }
-                Step::Run(_) => s.run = true,
+                Step::Run(_) => self.run = true,
                 Step::Host(_) => {}
             }
         }
-        s.writes.extend(d.writes.iter().map(|&(at, _, len)| (0, at, at.saturating_add(len))));
+        self.writes.extend(d.writes.iter().map(|&(at, _, len)| (0, at, at.saturating_add(len))));
         for &(_, at, [row, rows, pitch]) in d.backs.iter() {
             if row > 0 && rows > 0 {
                 let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                s.writes.push((0, at, at.saturating_add(span)));
+                self.writes.push((0, at, at.saturating_add(span)));
             }
         }
     }
-    s
+}
+
+/// Reusable, capacity-bounded TLS scratch for `plan_with`, `cut_bounds_with`,
+/// and `sent` so split submissions avoid per-call heap churn while yielding
+/// memory back under pressure or after oversized spike batches.
+#[derive(Default)]
+struct PlanScratch {
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+    snapshots: super::FastSet<usize>,
+    prefix: Prefix,
+    more: Vec<(usize, usize, usize)>,
+}
+
+impl PlanScratch {
+    fn finish(&mut self, pressed: bool) {
+        trim_vec(&mut self.written, pressed);
+        trim_vec(&mut self.by_copy, pressed);
+        if pressed || self.snapshots.capacity() > SCRATCH_CAP {
+            self.snapshots = super::FastSet::default();
+        } else {
+            self.snapshots.reuse();
+        }
+        self.prefix.trim(pressed);
+        trim_vec(&mut self.more, pressed);
+    }
+}
+
+thread_local! {
+    static PLAN_SCRATCH: RefCell<PlanScratch> = RefCell::new(PlanScratch::default());
 }
 
 /// The prefix's writes and reads, joined, for the checks of what follows.
@@ -317,6 +353,18 @@ struct Prefix {
 }
 
 impl Prefix {
+    fn clear(&mut self) {
+        self.written.clear();
+        self.by_copy.clear();
+        self.read.clear();
+    }
+
+    fn trim(&mut self, pressed: bool) {
+        trim_vec(&mut self.written, pressed);
+        trim_vec(&mut self.by_copy, pressed);
+        trim_vec(&mut self.read, pressed);
+    }
+
     fn take(&mut self, summaries: &[Summary]) {
         let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
         super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
@@ -426,8 +474,14 @@ fn quick_probe(lists: &[This], threshold: u64) -> QuickProbe {
             let d = h.deferred();
             let mut w = 1 + d.copies.len() as u64;
             for step in &d.copies {
-                if let &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) = step {
-                    w += (len >> 16) as u64;
+                match step {
+                    &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
+                        w += (len >> 16) as u64;
+                    }
+                    Step::HeapRefresh(spans) => {
+                        w += spans.len() as u64;
+                    }
+                    _ => {}
                 }
             }
             total_weight += w;
@@ -464,29 +518,46 @@ fn has_duplicate_list(lists: &[This]) -> bool {
 /// Plans the cuts of `lists` (the call's lists that run at once).
 #[cfg(test)]
 fn plan(lists: &[This]) -> Plan {
-    plan_with(lists, min_weight())
+    plan_with(lists, min_weight(), true)
 }
 
-fn plan_with(lists: &[This], threshold: u64) -> Plan {
+fn plan_with(lists: &[This], threshold: u64, need_counts: bool) -> Plan {
     let n = lists.len();
     if has_duplicate_list(lists) {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
-    let (written, by_copy) = {
+    let mut scratch = PLAN_SCRATCH.take();
+    scratch.written.clear();
+    scratch.by_copy.clear();
+    {
         let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
-    };
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((&written, &by_copy)));
+        scratch.written.extend_from_slice(&line.written);
+        scratch.by_copy.extend_from_slice(&line.by_copy);
+    }
+    let mut counts = if need_counts { Vec::with_capacity(n) } else { Vec::new() };
+    let mut sums = Vec::with_capacity(n);
+    for &list in lists {
+        let mut s = Summary::default();
+        scratch.snapshots.reuse();
+        let mut count = 0usize;
+        crate::list::visit_host_lists_of(list, |h| {
+            count += 1;
+            s.accumulate_host(h, &mut scratch.snapshots, Some((&scratch.written, &scratch.by_copy)));
+            true
+        });
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
-        summary.run |= crate::list::has_setup_sync(list);
-        summary
-    }).collect();
-    let bounds = cut_bounds_with(&sums, parts(), threshold);
+        s.run |= crate::list::has_setup_sync(list);
+        if need_counts {
+            counts.push(count);
+        }
+        sums.push(s);
+    }
+    scratch.prefix.clear();
+    let bounds = cut_bounds_with_prefix(&sums, parts(), threshold, &mut scratch.prefix);
+    scratch.finish(crate::pressure::pressed());
+    PLAN_SCRATCH.set(scratch);
     Plan { bounds, hosts: counts, summaries: sums }
 }
 
@@ -495,18 +566,36 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
     cut_bounds_with(sums, groups, 256)
 }
 
+#[cfg(test)]
 fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize> {
+    let mut prefix = Prefix::default();
+    cut_bounds_with_prefix(sums, groups, threshold, &mut prefix)
+}
+
+fn cut_bounds_with_prefix(sums: &[Summary], groups: usize, threshold: u64, prefix: &mut Prefix) -> Vec<usize> {
     let n = sums.len();
     let total: u64 = sums.iter().map(|s| s.weight).sum();
     if total < threshold {
         add(SMALL, 1);
         return vec![0, n];
     }
-    let targets: Vec<u64> = (1..groups).map(|k| total >> (groups - k)).collect();
-    let mut bounds = vec![0];
+    let target_count = groups.saturating_sub(1);
+    let mut stack_targets = [0u64; 3];
+    let mut heap_targets = Vec::new();
+    let targets: &[u64] = if target_count <= stack_targets.len() {
+        for k in 1..groups {
+            stack_targets[k - 1] = total >> (groups - k);
+        }
+        &stack_targets[..target_count]
+    } else {
+        heap_targets.extend((1..groups).map(|k| total >> (groups - k)));
+        &heap_targets
+    };
+    let mut bounds = Vec::with_capacity(groups + 1);
+    bounds.push(0);
     let mut t = 0;
     let mut weight = 0u64;
-    let mut prefix = Prefix::default();
+    prefix.clear();
     let mut covered = 0;
     let mut tries = 0;
     for j in 1..n {
@@ -519,7 +608,7 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
         }
         prefix.take(&sums[covered..j]);
         covered = j;
-        match rest_reason(&prefix, &sums[j..]) {
+        match rest_reason(prefix, &sums[j..]) {
             None => {
                 bounds.push(j);
                 while t < targets.len() && weight >= targets[t] {
@@ -601,7 +690,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     }
     let planning = Instant::now();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
-    let plan = plan_with(lists, threshold);
+    let plan = plan_with(lists, threshold, m == REPORT);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = plan.bounds.len() - 1;
     if groups == 1 {
@@ -770,24 +859,28 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             return;
         }
         // Check against this group's actual write ranges, including
-        // the card copies that preparation added.
-        let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end]);
-        let more: Vec<(usize, usize, usize)> = back
-            .iter()
-            .flat_map(|(s, r)| {
-                let o = std::sync::Arc::as_ptr(s) as usize;
-                r.iter().map(move |&(a, b)| (o, a, b))
-            })
-            .chain(backs.iter().map(|&(a, b)| (0, a, b)))
-            .chain(super::closed_in_line(closed))
-            .collect();
-        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
-        if let Some(why) = rest_reason(&p, rest) {
+        // the card copies that preparation added, reusing bounded TLS scratch.
+        let mut scratch = PLAN_SCRATCH.take();
+        scratch.prefix.clear();
+        scratch.prefix.take(&call.summaries[call.bounds[g]..end]);
+        scratch.more.clear();
+        scratch.more.extend(
+            back.iter()
+                .flat_map(|(s, r)| {
+                    let o = std::sync::Arc::as_ptr(s) as usize;
+                    r.iter().map(move |&(a, b)| (o, a, b))
+                })
+                .chain(backs.iter().map(|&(a, b)| (0, a, b)))
+                .chain(super::closed_in_line(closed)),
+        );
+        super::join_ranges(&mut scratch.prefix.written, scratch.more.iter().map(|&(_, a, b)| (a, b)));
+        super::join_copy_ranges(&mut scratch.prefix.by_copy, scratch.more.iter().copied());
+        if let Some(why) = rest_reason(&scratch.prefix, rest) {
             add(DEP_UNSENT, 1);
             said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
         }
+        scratch.finish(crate::pressure::pressed());
+        PLAN_SCRATCH.set(scratch);
         add(PLAN_US, now.elapsed().as_micros() as u64);
     });
 }
@@ -964,6 +1057,33 @@ mod tests {
                 assert_eq!(rest_reason(&prefix, rest), None, "sent_with_unsent_dependency must remain 0");
             }
         }
+    }
+
+    #[test]
+    fn plan_scratch_reuses_bounded_capacity_and_evicts_oversize_or_pressed() {
+        let mut scratch = PlanScratch::default();
+        scratch.written.reserve(64);
+        scratch.by_copy.reserve(64);
+        scratch.more.reserve(64);
+        scratch.prefix.written.reserve(64);
+        scratch.written.push((0, 16));
+        scratch.finish(false);
+        assert!(scratch.written.is_empty());
+        assert!(scratch.written.capacity() >= 64);
+        assert!(scratch.prefix.written.capacity() >= 64);
+
+        // Oversized spike buffer is evicted on finish.
+        scratch.written.reserve(SCRATCH_CAP + 512);
+        scratch.more.reserve(SCRATCH_CAP + 512);
+        scratch.finish(false);
+        assert_eq!(scratch.written.capacity(), 0);
+        assert_eq!(scratch.more.capacity(), 0);
+        assert!(scratch.by_copy.capacity() >= 64);
+
+        // Pressure evicts all scratch buffers.
+        scratch.finish(true);
+        assert_eq!(scratch.by_copy.capacity(), 0);
+        assert_eq!(scratch.prefix.written.capacity(), 0);
     }
 }
 
