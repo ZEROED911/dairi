@@ -8693,8 +8693,10 @@ impl State {
         indexed: bool,
         stale: Option<u32>,
     ) -> u32 {
-        let mut stage = crate::pipeline::replay_stage(compute);
+        let mut stage = crate::pipeline::replay_image_stage(compute);
+        assert!(!stage.reads_title_heap(0), "private table, compute={compute}");
         stage.walks_listed = indexed;
+        assert_eq!(stage.reads_title_heap(0), indexed, "compute={compute}");
         bind_texture_scope(list, &[stage]);
         let live = self.live.begin();
         self.seen.begin(list, live);

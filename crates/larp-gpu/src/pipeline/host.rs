@@ -578,7 +578,7 @@ pub(crate) struct Plan {
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
     pub(crate) structures: bool,
-    title_reads: [bool; 2],
+    pub(super) title_reads: [bool; 2],
     /// The root SRV slots whose raw view's early bytes the shader adds
     /// (`USER_VIEW_BIAS`), one bit per slot.
     pub(crate) biased: [u64; 4],
@@ -702,9 +702,7 @@ impl Plan {
         // A translated view table contains private staged slot numbers, while
         // resource-heap roots and replacement shaders can address title slots.
         // Unknown containers retain conservative coverage.
-        let features = larp_shader::dxbc::Container::parse(&host.dxil).ok()
-            .and_then(|c| c.part(larp_shader::dxbc::FourCC::SFI0).and_then(|p| p.data.get(..4))
-                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap())));
+        let features = t.features;
         let roots = |root| host.user_data.iter().any(|u| u.root == root) || t.used.iter().any(|u| u.root == root);
         let lists = host.root_srvs.contains(&SLOT_TABLES);
         let title_reads = [

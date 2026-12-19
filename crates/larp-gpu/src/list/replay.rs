@@ -884,7 +884,7 @@ mod tests {
         };
         let pipeline = Texture(crate::pipeline::fixture(crate::pipeline::host::HostPipeline {
             compute: false, mesh: false, pso_unk: pso.cast().ok(), pso, root: root.clone(), root_unk: root.cast().ok(),
-            stages: vec![crate::pipeline::replay_image_stage()], slots: 0, inputs: [].into(), input_ranges: [(0, 0); 32],
+            stages: vec![crate::pipeline::replay_image_stage(false)], slots: 0, inputs: [].into(), input_ranges: [(0, 0); 32],
             rects: crate::pipeline::host::RectMode::None, name: "bench-image".into(), state: String::new(), samples: 1,
             sample_mask: u32::MAX, quad_stage: false, card_name: OnceLock::new(), group_base: None,
         }));
@@ -939,7 +939,7 @@ mod tests {
         };
         let write = |source: usize| crate::descriptor::create_srv(std::ptr::null(), sources[source].0, std::ptr::null(), table);
         write(0);
-        let stage = crate::pipeline::replay_image_stage();
+        let stage = crate::pipeline::replay_image_stage(false);
         assert!(crate::draw::ProgramImageTable::capture(crate::descriptor::heap(heap.0), &stage.plan.tables[0], table,
             crate::tablefill::Described::Transient(layout.as_ptr() as u64)).is_some());
         sample(true, 0);
