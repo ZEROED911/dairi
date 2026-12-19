@@ -234,12 +234,74 @@ pub(crate) fn prove<H>(
                 t
             };
             let alias = keep[0].0.clone();
-            let reader = staged(Some(&alias));
+            let table = crate::descriptor::heap(title).handle(0).unwrap();
+            let mut layout = [0u32; 8];
+            layout[2] = 1 | 1 << 24;
+            let result_buffer = || make(
+                D3D12_HEAP_TYPE_DEFAULT,
+                &D3D12_RESOURCE_DESC {
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..buffer
+                },
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let record_shader = |state: &mut crate::draw::State,
+                                 list: &HostList,
+                                 pipeline: &mut crate::pipeline::host::HostPipeline,
+                                 indexed: bool,
+                                 result: &ID3D12Resource,
+                                 output: &ID3D12Resource| {
+                crate::tablefill::filled(table, layout.as_ptr() as u64);
+                state.set_heaps(&[title]);
+                state.set_table(true, 0, table);
+                pipeline.stages[0].walks_listed = indexed;
+                assert!(state.bind(list, pipeline, true));
+                list.list.SetComputeRootUnorderedAccessView(2, result.GetGPUVirtualAddress());
+                list.list.Dispatch(8, 2, 1);
+                list.list.ResourceBarrier(&[transition(
+                    result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.list.CopyResource(output, result);
+                list.note_gpu_work();
+            };
+            // Record an actual private table read while the graphics upload of B
+            // is held at gate 1. The view rotates to B before A's list executes.
+            let early = (mip && !broad).then(|| {
+                let list = host.new_list_for(true).unwrap();
+                let mut state = crate::draw::State::default();
+                let result = result_buffer();
+                let images = crate::descriptor::stage::replay_rotation(
+                    [&keep[0].0, &keep[1].0],
+                    table,
+                    |step, _| {
+                        if step == 0 {
+                            record_shader(&mut state, &list, pipeline, false, &result, &outputs[0]);
+                        }
+                        None
+                    },
+                );
+                list.close();
+                (list, state, result, images)
+            });
+            let reader = if let Some((list, ..)) = &early {
+                let touch = Touch::of(&[list], None, &PreludeNotes::default(), 0);
+                assert!(!touch.registry_unknown && !touch.indexed_textures);
+                assert!(touch.names_mip(std::iter::once(&keep[0].0)));
+                assert!(!touch.names_mip(std::iter::once(&keep[1].0)));
+                touch
+            } else {
+                staged(Some(&alias))
+            };
             host.compute_lists(&reader, 0, 0, false);
+            let first_read = early.as_ref().map_or_else(
+                || reads[0].clone(),
+                |(list, ..)| Some(list.list.cast().unwrap()),
+            );
             let first = host
-                .send_lists(&mut submitted, COMPUTE, &reads[..1], None)
+                .send_lists(&mut submitted, COMPUTE, &[first_read], None)
                 .unwrap();
             let independent = reached(&host.fences[COMPUTE], first);
+            let upload_b_blocked = host.fences[GRAPHICS].GetCompletedValue() < marks[1];
             let reader_b = staged(Some(&keep[1].0));
             let unknown = staged(crate::draw::registry_resource(None));
             assert!(unknown.registry_unknown && unknown.registry_textures.is_empty());
@@ -276,7 +338,7 @@ pub(crate) fn prove<H>(
             gate.Signal(1).unwrap();
             assert!(reached(&host.fences[COMPUTE], last));
             assert!(reached(&host.fences[GRAPHICS], submitted[GRAPHICS]));
-            assert!(independent);
+            assert!(independent && upload_b_blocked);
             assert_eq!(ordered, marks[1]);
             let verify = |out: &ID3D12Resource, expected: &[u32]| {
                 let mut ptr = std::ptr::null_mut();
@@ -298,14 +360,7 @@ pub(crate) fn prove<H>(
                 let mut first = crate::draw::State::default();
                 let mut second = crate::draw::State::default();
                 let mut old = None;
-                let table = crate::descriptor::heap(title).handle(0).unwrap();
-                let mut layout = [0u32; 8];
-                layout[2] = 1 | 1 << 24;
-                let results = (!stale).then(|| [0, 1].map(|_| make(
-                    D3D12_HEAP_TYPE_DEFAULT,
-                    &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..buffer },
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                )));
+                let results = (!stale).then(|| [0, 1].map(|_| result_buffer()));
                 let images = crate::descriptor::stage::replay_rotation(
                     [&keep[0].0, &keep[1].0],
                     table,
@@ -318,21 +373,12 @@ pub(crate) fn prove<H>(
                                 1 => (&mut second, &next),
                                 _ => return None,
                             };
-                            crate::tablefill::filled(table, layout.as_ptr() as u64);
-                            state.set_heaps(&[title]);
-                            state.set_table(true, 0, table);
                             // Model a listed heap reader on A only. B must stay
                             // precise even when both use the same shader and heap.
-                            pipeline.stages[0].walks_listed = step == 0 && scope == Indexed;
-                            assert!(state.bind(list, pipeline, true));
-                            let result = &results[step];
-                            list.list.SetComputeRootUnorderedAccessView(2, result.GetGPUVirtualAddress());
-                            list.list.Dispatch(8, 2, 1);
-                            list.list.ResourceBarrier(&[transition(
-                                result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            )]);
-                            list.list.CopyResource(&outputs[step], result);
-                            list.note_gpu_work();
+                            record_shader(
+                                state, list, pipeline, step == 0 && scope == Indexed,
+                                &results[step], &outputs[step],
+                            );
                             return None;
                         }
                         Some(match step {
