@@ -16,7 +16,7 @@ fn reached(fence: &ID3D12Fence, value: u64) -> bool {
 
 pub(crate) fn prove<H>(
     device: ID3D12Device,
-    pipeline: &crate::pipeline::host::HostPipeline,
+    pipeline: &mut crate::pipeline::host::HostPipeline,
     view_heap: impl Fn() -> (crate::object::This, H),
 ) {
     assert!(texture_fences_enabled() && crate::queues::async_compute());
@@ -70,15 +70,21 @@ pub(crate) fn prove<H>(
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             ..buffer
         };
-        // Repeat the mip rows with incomplete binding information in both directions.
-        for (deferred, mip, broad) in [
-            (false, false, false),
-            (true, false, false),
-            (false, true, false),
-            (true, true, false),
-            (false, true, true),
-            (true, true, true),
+        #[derive(Clone, Copy, PartialEq)]
+        enum Scope { Private, Indexed, Stale }
+        use Scope::*;
+        for (deferred, mip, scope) in [
+            (false, false, Private),
+            (true, false, Private),
+            (false, true, Private),
+            (true, true, Private),
+            (false, true, Indexed),
+            (true, true, Indexed),
+            (false, true, Stale),
+            (true, true, Stale),
         ] {
+            let stale = scope == Stale;
+            let broad = scope != Private;
             let gate: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let mut keep = Vec::new();
             let mut collisions = Vec::new();
@@ -169,7 +175,7 @@ pub(crate) fn prove<H>(
                         )]);
                     } else {
                         list.CopyTextureRegion(&row, 0, 0, 0, &tex, None);
-                        if broad && index == 0 {
+                        if stale && index == 0 {
                             if let Some(run) = &compute {
                                 run.note_gpu_work();
                                 run.list.CopyTextureRegion(&row, 0, 0, 0, &tex, None);
@@ -247,7 +253,7 @@ pub(crate) fn prove<H>(
                     marks[1]
                 );
             }
-            let fallback = if deferred { &indexed } else { &unknown };
+            let fallback = if scope == Indexed { &indexed } else { &unknown };
             host.compute_lists(if broad { fallback } else { &reader_b }, 0, 0, false);
             // Reverse direction uses the same selector as graphics_send.
             let matches = |t: &Touch| t.names_mip(std::iter::once(&keep[0].0));
@@ -292,11 +298,10 @@ pub(crate) fn prove<H>(
                 let mut first = crate::draw::State::default();
                 let mut second = crate::draw::State::default();
                 let mut old = None;
-                let stale = broad && !deferred;
                 let table = crate::descriptor::heap(title).handle(0).unwrap();
                 let mut layout = [0u32; 8];
                 layout[2] = 1 | 1 << 24;
-                let results = (!broad).then(|| [0, 1].map(|_| make(
+                let results = (!stale).then(|| [0, 1].map(|_| make(
                     D3D12_HEAP_TYPE_DEFAULT,
                     &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..buffer },
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -316,6 +321,9 @@ pub(crate) fn prove<H>(
                             crate::tablefill::filled(table, layout.as_ptr() as u64);
                             state.set_heaps(&[title]);
                             state.set_table(true, 0, table);
+                            // Model a listed heap reader on A only. B must stay
+                            // precise even when both use the same shader and heap.
+                            pipeline.stages[0].walks_listed = step == 0 && scope == Indexed;
                             assert!(state.bind(list, pipeline, true));
                             let result = &results[step];
                             list.list.SetComputeRootUnorderedAccessView(2, result.GetGPUVirtualAddress());
@@ -330,15 +338,13 @@ pub(crate) fn prove<H>(
                         Some(match step {
                             0 => {
                                 let slot = first.replay_table_read(
-                                    if stale { &next } else { &run }, heap, record,
-                                    !stale, broad && deferred, None,
+                                    &next, heap, record, false, false, None,
                                 );
                                 old = Some(slot);
                                 slot
                             }
                             1 => second.replay_table_read(&next, heap, record, false, false, None),
-                            _ if stale => first.replay_table_read(&run, heap, record, true, false, old),
-                            _ => old.unwrap(),
+                            _ => first.replay_table_read(&run, heap, record, true, false, old),
                         })
                     },
                 );
@@ -365,7 +371,7 @@ pub(crate) fn prove<H>(
                 assert!(pending > after[COMPUTE]);
                 let before = host.waited.lock().unwrap()[GRAPHICS];
                 host.mip_dependencies(std::iter::once(&keep[1].0));
-                let independent_list = if broad { keep[1].2.1.clone() } else { Some(next.list.cast().unwrap()) };
+                let independent_list = if stale { keep[1].2.1.clone() } else { Some(next.list.cast().unwrap()) };
                 let free = host
                     .send_lists(&mut submitted, GRAPHICS, &[independent_list], None)
                     .unwrap();
@@ -396,7 +402,7 @@ pub(crate) fn prove<H>(
                 assert!(reached(&host.fences[COMPUTE], pending));
                 host.settle(&mut submitted, WHY_READ);
                 assert_eq!(line().lists, 0);
-                assert_eq!(observed, Some((pending, broad && deferred, stale, !stale, false)));
+                assert_eq!(observed, Some((pending, scope == Indexed, stale, !stale, false)));
                 assert_eq!(progressed, !broad);
                 assert!(blocked);
                 assert!(before < pending);
@@ -412,7 +418,7 @@ pub(crate) fn prove<H>(
                     );
                 }
                 verify(&outputs[0], &inputs[0]);
-                if !broad { verify(&outputs[1], &inputs[1]); }
+                if !stale { verify(&outputs[1], &inputs[1]); }
                 let done = host
                     .send_lists(&mut submitted, COMPUTE, &reads, None)
                     .unwrap();

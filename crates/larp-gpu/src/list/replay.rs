@@ -423,13 +423,13 @@ mod tests {
             std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
             result.unwrap()
         };
-        let pipeline = crate::pipeline::host::HostPipeline {
+        let mut pipeline = crate::pipeline::host::HostPipeline {
             compute: true, mesh: false, pso_unk: pso.cast().ok(), pso, root_unk: root.cast().ok(), root,
             stages: vec![crate::pipeline::replay_image_stage(true)], slots: 0, inputs: [].into(), input_ranges: [(0, 0); 32],
             rects: crate::pipeline::host::RectMode::None, name: "mip-read".into(), state: String::new(), samples: 1,
             sample_mask: u32::MAX, quad_stage: false, card_name: OnceLock::new(), group_base: None,
         };
-        crate::host::upload_order::prove(device, &pipeline, || {
+        crate::host::upload_order::prove(device, &mut pipeline, || {
             let heap = Texture(crate::descriptor::replay_view_heap());
             (heap.0, heap)
         });
