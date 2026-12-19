@@ -17,6 +17,7 @@ fn reached(fence: &ID3D12Fence, value: u64) -> bool {
 pub(crate) fn prove<H>(
     device: ID3D12Device,
     pipeline: &mut crate::pipeline::host::HostPipeline,
+    mut indexed_stage: crate::pipeline::host::Stage,
     view_heap: impl Fn() -> (crate::object::This, H),
 ) {
     assert!(texture_fences_enabled() && crate::queues::async_compute());
@@ -245,7 +246,7 @@ pub(crate) fn prove<H>(
                 },
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             );
-            let record_shader = |state: &mut crate::draw::State,
+            let mut record_shader = |state: &mut crate::draw::State,
                                  list: &HostList,
                                  pipeline: &mut crate::pipeline::host::HostPipeline,
                                  indexed: bool,
@@ -254,8 +255,10 @@ pub(crate) fn prove<H>(
                 crate::tablefill::filled(table, layout.as_ptr() as u64);
                 state.set_heaps(&[title]);
                 state.set_table(true, 0, table);
-                pipeline.stages[0].walks_listed = indexed;
-                assert!(state.bind(list, pipeline, true));
+                if indexed { std::mem::swap(&mut pipeline.stages[0], &mut indexed_stage); }
+                let bound = state.bind(list, pipeline, true);
+                if indexed { std::mem::swap(&mut pipeline.stages[0], &mut indexed_stage); }
+                assert!(bound);
                 list.list.SetComputeRootUnorderedAccessView(2, result.GetGPUVirtualAddress());
                 list.list.Dispatch(8, 2, 1);
                 list.list.ResourceBarrier(&[transition(
@@ -267,24 +270,25 @@ pub(crate) fn prove<H>(
             // Record an actual private table read while the graphics upload of B
             // is held at gate 1. The view rotates to B before A's list executes.
             let early = (mip && !broad).then(|| {
-                let list = host.new_list_for(true).unwrap();
-                let mut state = crate::draw::State::default();
-                let result = result_buffer();
+                let lists = [0, 1].map(|_| host.new_list_for(true).unwrap());
+                let mut states = [0, 1].map(|_| crate::draw::State::default());
+                let results = [0, 1].map(|_| result_buffer());
                 let images = crate::descriptor::stage::replay_rotation(
                     [&keep[0].0, &keep[1].0],
                     table,
                     |step, _| {
-                        if step == 0 {
-                            record_shader(&mut state, &list, pipeline, false, &result, &outputs[0]);
+                        if step < lists.len() {
+                            record_shader(&mut states[step], &lists[step], pipeline, false,
+                                &results[step], &outputs[step]);
                         }
                         None
                     },
                 );
-                list.close();
-                (list, state, result, images)
+                for list in &lists { list.close(); }
+                (lists, states, results, images)
             });
-            let reader = if let Some((list, ..)) = &early {
-                let touch = Touch::of(&[list], None, &PreludeNotes::default(), 0);
+            let reader = if let Some((lists, ..)) = &early {
+                let touch = Touch::of(&[&lists[0]], None, &PreludeNotes::default(), 0);
                 assert!(!touch.registry_unknown && !touch.indexed_textures);
                 assert!(touch.names_mip(std::iter::once(&keep[0].0)));
                 assert!(!touch.names_mip(std::iter::once(&keep[1].0)));
@@ -295,14 +299,22 @@ pub(crate) fn prove<H>(
             host.compute_lists(&reader, 0, 0, false);
             let first_read = early.as_ref().map_or_else(
                 || reads[0].clone(),
-                |(list, ..)| Some(list.list.cast().unwrap()),
+                |(lists, ..)| Some(lists[0].list.cast().unwrap()),
             );
             let first = host
                 .send_lists(&mut submitted, COMPUTE, &[first_read], None)
                 .unwrap();
             let independent = reached(&host.fences[COMPUTE], first);
             let upload_b_blocked = host.fences[GRAPHICS].GetCompletedValue() < marks[1];
-            let reader_b = staged(Some(&keep[1].0));
+            let reader_b = if let Some((lists, ..)) = &early {
+                let touch = Touch::of(&[&lists[1]], None, &PreludeNotes::default(), 0);
+                assert!(!touch.registry_unknown && !touch.indexed_textures);
+                assert!(!touch.names_mip(std::iter::once(&keep[0].0)));
+                assert!(touch.names_mip(std::iter::once(&keep[1].0)));
+                touch
+            } else {
+                staged(Some(&keep[1].0))
+            };
             let unknown = staged(crate::draw::registry_resource(None));
             assert!(unknown.registry_unknown && unknown.registry_textures.is_empty());
             let indexed = Touch {
@@ -332,13 +344,18 @@ pub(crate) fn prove<H>(
                 );
             }
             let ordered = host.waited.lock().unwrap()[COMPUTE];
+            let second_read = early.as_ref().map_or_else(
+                || reads[1].clone(),
+                |(lists, ..)| Some(lists[1].list.cast().unwrap()),
+            );
             let last = host
-                .send_lists(&mut submitted, COMPUTE, &reads[1..], None)
+                .send_lists(&mut submitted, COMPUTE, &[second_read], None)
                 .unwrap();
+            let matching_blocked = host.fences[COMPUTE].GetCompletedValue() < last;
             gate.Signal(1).unwrap();
             assert!(reached(&host.fences[COMPUTE], last));
             assert!(reached(&host.fences[GRAPHICS], submitted[GRAPHICS]));
-            assert!(independent && upload_b_blocked);
+            assert!(independent && upload_b_blocked && matching_blocked);
             assert_eq!(ordered, marks[1]);
             let verify = |out: &ID3D12Resource, expected: &[u32]| {
                 let mut ptr = std::ptr::null_mut();
@@ -373,8 +390,8 @@ pub(crate) fn prove<H>(
                                 1 => (&mut second, &next),
                                 _ => return None,
                             };
-                            // Model a listed heap reader on A only. B must stay
-                            // precise even when both use the same shader and heap.
+                            // The listed-stage fixture on A uses conservative scope.
+                            // B still binds the private stage on the same heap.
                             record_shader(
                                 state, list, pipeline, step == 0 && scope == Indexed,
                                 &results[step], &outputs[step],

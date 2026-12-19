@@ -735,6 +735,11 @@ impl Plan {
 }
 
 impl Stage {
+    pub(super) fn walks_listed_shader(shader: &Shader, t: &larp_shader::emit::HostShader) -> bool {
+        !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+            && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed)
+    }
+
     pub(crate) fn reads_title_heap(&self, kind: usize) -> bool {
         self.plan.title_reads[kind] || kind == 0 && (self.walks_listed || self.heap_structures)
     }
@@ -925,8 +930,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                walks_listed: Stage::walks_listed_shader(shader, t),
                 heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 fallback: stage_fallback,

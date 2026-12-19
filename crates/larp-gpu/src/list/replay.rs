@@ -425,11 +425,17 @@ mod tests {
         };
         let mut pipeline = crate::pipeline::host::HostPipeline {
             compute: true, mesh: false, pso_unk: pso.cast().ok(), pso, root_unk: root.cast().ok(), root,
-            stages: vec![crate::pipeline::replay_image_stage(true)], slots: 0, inputs: [].into(), input_ranges: [(0, 0); 32],
+            stages: vec![crate::pipeline::replay_image_stage_with_metadata(true, &cs, "bench".into())], slots: 0, inputs: [].into(), input_ranges: [(0, 0); 32],
             rects: crate::pipeline::host::RectMode::None, name: "mip-read".into(), state: String::new(), samples: 1,
             sample_mask: u32::MAX, quad_stage: false, card_name: OnceLock::new(), group_base: None,
         };
-        crate::host::upload_order::prove(device, &mut pipeline, || {
+        // The executable stays the image shader. A listed program identity
+        // exercises the same metadata classifier used by real title pipelines.
+        let listed = larp_shader::emit::sites::program_hash(0).unwrap();
+        let indexed = crate::pipeline::replay_image_stage_with_metadata(true, &cs, format!("{listed:016x}"));
+        assert!(!pipeline.stages[0].reads_title_heap(0));
+        assert!(indexed.walks_listed && indexed.reads_title_heap(0));
+        crate::host::upload_order::prove(device, &mut pipeline, indexed, || {
             let heap = Texture(crate::descriptor::replay_view_heap());
             (heap.0, heap)
         });

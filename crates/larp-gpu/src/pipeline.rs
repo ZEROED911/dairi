@@ -275,6 +275,11 @@ fn replay_sfi0(flags: u64) -> Vec<u8> {
 
 #[cfg(test)]
 pub(crate) fn replay_image_stage(compute: bool) -> host::Stage {
+    replay_image_stage_with_metadata(compute, &replay_sfi0(0x200_0000), "bench".into())
+}
+
+#[cfg(test)]
+pub(crate) fn replay_image_stage_with_metadata(compute: bool, dxil: &[u8], hash: String) -> host::Stage {
     use larp_shader::{HwStage, ResourceType, RootType, UsedResource};
     let translated = Translated {
         host: larp_shader::emit::HostShader {
@@ -288,16 +293,17 @@ pub(crate) fn replay_image_stage(compute: bool) -> host::Stage {
         used: vec![UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0,
             lower_bound: 0, stride: 8, dwords: 8, user_data: 0, slot: 0 }],
         stores: false, stores_by_address: false, stores_images: false, threads: compute.then_some([1, 1, 1]), replaced: false,
-        features: Translated::feature_flags(&replay_sfi0(0x200_0000)), dxil: Mutex::new(None), reloaded_dxil: Mutex::default(), plan: OnceLock::new(),
+        features: Translated::feature_flags(dxil), dxil: Mutex::new(None), reloaded_dxil: Mutex::default(), plan: OnceLock::new(),
     };
     let plan = translated.plan();
-    let shader = Arc::new(Shader { stage: if compute { "cs" } else { "ps" }, hash: "bench".into(), cull: false, container: Vec::new(),
+    let shader = Arc::new(Shader { stage: if compute { "cs" } else { "ps" }, hash, cull: false, container: Vec::new(),
         builder_spilled: OnceLock::new(), translated: OnceLock::from(Some(translated)),
         unreplaced: OnceLock::new(), quad: OnceLock::new(),
     });
+    let walks_listed = host::Stage::walks_listed_shader(&shader, &shader.translated().unwrap().host);
     host::Stage {
         shader, plan, root_cbvs: Vec::new(), root_srvs: vec![(larp_shader::emit::SLOT_TABLES, 1)], root_uavs: Vec::new(),
-        user_data: Some((0, 1)), walks_listed: false, heap_structures: false, quad: false, fallback: false,
+        user_data: Some((0, 1)), walks_listed, heap_structures: false, quad: false, fallback: false,
     }
 }
 
