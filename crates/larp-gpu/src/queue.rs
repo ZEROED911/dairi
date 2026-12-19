@@ -313,11 +313,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-            WAITING_LEN.store(waiting.len(), Ordering::Release);
-        }
+        register_waiting(this);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -435,11 +431,7 @@ impl Ahead {
             }
         }
         if pushed {
-            let mut waiting = lock(&WAITING);
-            if !waiting.contains(&(this as usize)) {
-                waiting.push(this as usize);
-                WAITING_LEN.store(waiting.len(), Ordering::Release);
-            }
+            register_waiting(this);
         }
         release_held(false, Releaser::Queue);
     }
@@ -1069,6 +1061,14 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     S_OK
 }
 
+fn register_waiting(this: This) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        waiting.push(this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
+    }
+}
+
 fn wait_now(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
@@ -1101,12 +1101,7 @@ fn wait_now(this: This, fence: This, value: u64) {
             }
         }
         if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            register_waiting(this);
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
         }
@@ -1449,6 +1444,44 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 mod tests {
     use super::drain_with_present_grace;
     use std::time::Duration;
+
+    #[test]
+    fn d_axis_final_release_races_drain_on_actual_fence_wait() {
+        use super::*;
+        use std::ptr::null;
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        for _ in 0..32 {
+            let mut q: This = null();
+            let mut fence: This = null();
+            assert_eq!(create(null(), &desc, &QUEUE_IIDS[0], &mut q), 0);
+            assert_eq!(crate::fence::create(null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), 0);
+            wait_now(q, fence, 1);
+            let addr = q as usize;
+            let one = releasing(Releaser::Queue);
+            {
+                let waiting = lock(&WAITING);
+                assert!(waiting.contains(&addr));
+                assert_eq!(WAITING_LEN.load(Ordering::Acquire), waiting.len());
+            }
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let last = scope.spawn(|| {
+                    start.wait();
+                    release(addr as This)
+                });
+                start.wait();
+                drain_held(false);
+                assert!(lock(&WAITING).contains(&addr));
+                drop(one);
+                assert_eq!(last.join().unwrap(), 0);
+            });
+            let waiting = lock(&WAITING);
+            assert!(!waiting.contains(&addr));
+            assert_eq!(WAITING_LEN.load(Ordering::Acquire), waiting.len());
+            drop(waiting);
+            crate::fence::release_title_fence(fence as usize);
+        }
+    }
 
     #[test]
     fn present_polls_unsignalled_write_then_wakes_on_final_removal() {

@@ -503,6 +503,9 @@ impl Front {
             inner.chunks.push_back(words);
             if !inner.active && inner.chunks.len() == 1 {
                 inner.notify_batch();
+                if recording.waiters.load(Acquire) != 0 {
+                    recording.moved.notify_all();
+                }
             }
             if !self.refs.is_empty() {
                 inner.refs.extend(self.refs.drain(..));
@@ -812,9 +815,11 @@ impl ReadyQueues {
 
     fn push(&self, rec: Arc<Recording>) {
         let mode = self.mode();
-        let shard = &self.shards[self.next_shard.fetch_add(1, Relaxed) & (mode.shards() - 1)];
+        let index = self.next_shard.fetch_add(1, Relaxed) & (mode.shards() - 1);
+        let shard = &self.shards[index];
         {
             let mut q = held(&shard.q);
+            rec.ready_shard.store(index as u8, Release);
             q.push_back(rec);
             if mode.track_len() {
                 shard.len.fetch_add(1, Release);
@@ -897,14 +902,17 @@ impl ReadyQueues {
         if self.queued_count.load(Acquire) == 0 {
             return;
         }
-        // Nothing of the batch left to find: no shard's lock.
-        if mode.fast_promote && pending.iter().all(|r| r.done()) {
-            return;
+        let mut candidates = 0u16;
+        if mode.fast_promote {
+            for rec in pending {
+                let index = rec.ready_shard.load(Acquire) as usize;
+                if index < mode.shards() && !rec.done() {
+                    candidates |= 1 << index;
+                }
+            }
         }
-        for shard in &self.shards[..mode.shards()] {
-            // An empty shard, without its lock. Promotion only moves a
-            // recording ahead; one pushed after this read is still drained.
-            if mode.fast_promote && shard.len.load(Acquire) == 0 {
+        for (index, shard) in self.shards[..mode.shards()].iter().enumerate() {
+            if mode.fast_promote && (candidates & (1 << index) == 0 || shard.len.load(Acquire) == 0) {
                 continue;
             }
             let mut q = held(&shard.q);
@@ -912,7 +920,8 @@ impl ReadyQueues {
                 continue;
             }
             for rec in pending {
-                if !rec.done()
+                if (!mode.fast_promote || rec.ready_shard.load(Acquire) as usize == index)
+                    && !rec.done()
                     && let Some(pos) = q.iter().position(|r| Arc::ptr_eq(r, rec))
                     && let Some(r) = q.remove(pos)
                 {
@@ -947,6 +956,8 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
 pub(crate) struct Recording {
+    #[cfg(test)]
+    synthetic: bool,
     kind: u32,
     inner: Mutex<Inner>,
     /// Translated to its end.
@@ -954,6 +965,9 @@ pub(crate) struct Recording {
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
     /// `Condvar::notify_all()` on every chunk when no submitter is waiting.
     waiters: std::sync::atomic::AtomicU32,
+    observers: std::sync::atomic::AtomicU32,
+    // Promotion hint only. A racing requeue still runs on its normal shard.
+    ready_shard: std::sync::atomic::AtomicU8,
     /// Mirror of `inner.back` for lock-free reads once created.
     back_ptr: std::sync::atomic::AtomicUsize,
     /// Told when chunks are translated and when it is done.
@@ -975,6 +989,7 @@ struct Inner {
     /// Strictly `true` while one thread is actively executing chunks on `back`
     /// (guarantees single-threaded FIFO access to the host command list).
     active: bool,
+    owner_epoch: u64,
     worker: Option<crate::deadline::Producer>,
     batch_waiters: smallvec::SmallVec<[Arc<BatchProgress>; 1]>,
     /// `true` while an `Arc<Recording>` entry is queued in global [`READY`].
@@ -985,8 +1000,14 @@ struct Inner {
     closed: bool,
 }
 
+fn event_wait() -> bool {
+    static EVENT_WAIT: OnceLock<bool> = OnceLock::new();
+    *EVENT_WAIT.get_or_init(|| crate::enabled_by_default("DAIRI_THIN_EVENT_WAIT"))
+}
+
 impl Inner {
     fn release(&mut self) {
+        self.owner_epoch = self.owner_epoch.wrapping_add(1);
         self.worker = None;
         self.active = false;
         self.notify_batch();
@@ -1044,6 +1065,10 @@ impl Recording {
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            synthetic: false,
+            observers: std::sync::atomic::AtomicU32::new(0),
+            ready_shard: std::sync::atomic::AtomicU8::new(u8::MAX),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
@@ -1153,7 +1178,7 @@ impl Recording {
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             self.translated.fetch_add(1, Release);
-            let wake = self.waiters.load(Acquire) != 0;
+            let wake = self.waiters.load(Acquire) != 0 || self.observers.load(Acquire) != 0;
             inner.release();
             active_guard.1 = false;
             let has_more = !inner.chunks.is_empty();
@@ -1218,46 +1243,58 @@ impl Recording {
         F: FnMut(This, &[u64], &AtomicBool) -> (u64, bool),
     {
         let target = self.handed.load(Acquire);
-        let _waiter = WaiterGuard::new(self);
-        loop {
-            let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
-            if finished {
+        let finished = || if whole { self.done() } else { self.translated.load(Acquire) >= target };
+        if finished() {
+            return;
+        }
+        // A rewriter can observe progress but must never request a handoff.
+        struct Observer<'a>(&'a Recording);
+        impl Drop for Observer<'_> {
+            fn drop(&mut self) {
+                self.0.observers.fetch_sub(1, AcqRel);
+            }
+        }
+        let rewrite = REWRITING.get();
+        let _observer = rewrite.then(|| {
+            self.observers.fetch_add(1, AcqRel);
+            Observer(self)
+        });
+        let _waiter = (!rewrite).then(|| WaiterGuard::new(self));
+        let timeout = std::time::Duration::from_millis(if event_wait() { 8 } else { 1 });
+        while !finished() {
+            let mut inner = held(&self.inner);
+            if finished() {
                 return;
             }
-            if !REWRITING.get() {
-                let stolen = {
-                    let mut inner = held(&self.inner);
-                    let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
-                    if finished {
-                        return;
-                    }
-                    if !inner.active && !inner.chunks.is_empty() {
-                        inner.active = true;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if stolen {
-                    self.run_active_with(false, &mut exec);
-                    continue;
-                }
-            }
-            let inner = held(&self.inner);
-            let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
-            if finished {
-                return;
-            }
-            if !REWRITING.get() && !inner.active && !inner.chunks.is_empty() {
+            if !rewrite && !inner.active && !inner.chunks.is_empty() {
+                inner.active = true;
                 drop(inner);
+                self.run_active_with(false, &mut exec);
                 continue;
             }
-            // Wait briefly for the active worker to complete its current chunk
-            // and hand off the remaining chunks to us.
-            let _loan = inner.boost_worker();
-            let res = self.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
-            drop(res);
+            let epoch = inner.owner_epoch;
+            let loan = if let Some(worker) = inner.worker.clone() {
+                drop(inner);
+                let loan = worker.waiting();
+                inner = held(&self.inner);
+                loan
+            } else {
+                None
+            };
+            // Recheck after lending outside the lock. Keep the loan across
+            // unrelated chunk completions while the same worker owns it.
+            drop(self.moved.wait_timeout_while(inner, timeout, |state| {
+                !finished() && state.owner_epoch == epoch
+                    && (rewrite || state.active || state.chunks.is_empty())
+            }));
+            drop(loan);
         }
+    }
+
+    fn needs_back_list(&self) -> bool {
+        #[cfg(test)]
+        if self.synthetic { return false; }
+        true
     }
 
     fn run_guarded(self: &Arc<Self>) {
@@ -1282,7 +1319,11 @@ impl Recording {
                 false
             } else {
                 inner.active = true;
+                inner.owner_epoch = inner.owner_epoch.wrapping_add(1);
                 inner.worker = crate::deadline::Producer::registered();
+                if self.observers.load(Acquire) != 0 {
+                    self.moved.notify_all();
+                }
                 // A rewrite waiter cannot steal. Refresh its producer loan on claim.
                 inner.notify_batch();
                 true
@@ -1323,11 +1364,12 @@ impl Recording {
                 if let Some((done_chunk, closed)) = prev.take() {
                     inner.kept.push(done_chunk);
                     self.translated.fetch_add(1, Release);
-                    let wake = self.waiters.load(Acquire) != 0;
+                    let handoff = self.waiters.load(Acquire) != 0;
+                    let wake = handoff || self.observers.load(Acquire) != 0;
                     if closed {
                         inner.closed = true;
                         let kept = std::mem::take(&mut inner.kept);
-                        let next_chunk = if yield_to_waiter && wake && !inner.chunks.is_empty() {
+                        let next_chunk = if yield_to_waiter && handoff && !inner.chunks.is_empty() {
                             None
                         } else {
                             inner.chunks.pop_front()
@@ -1364,7 +1406,7 @@ impl Recording {
                         // Cooperative handoff: if a submitting/relay thread is
                         // actively waiting on this list, yield after this chunk
                         // so it steals and finishes remaining chunks inline.
-                        if yield_to_waiter && wake && !inner.chunks.is_empty() {
+                        if yield_to_waiter && handoff && !inner.chunks.is_empty() {
                             inner.release();
                             active_guard.1 = false;
                             let requeue = self.waiters.load(Acquire) == 0 && !inner.queued;
@@ -1394,14 +1436,14 @@ impl Recording {
                     let Some(chunk) = inner.chunks.pop_front() else {
                         inner.release();
                         active_guard.1 = false;
-                        let wake = self.waiters.load(Acquire) != 0;
+                        let wake = self.waiters.load(Acquire) != 0 || self.observers.load(Acquire) != 0;
                         drop(inner);
                         if wake {
                             self.moved.notify_all();
                         }
                         return;
                     };
-                    if inner.back == 0 {
+                    if inner.back == 0 && self.needs_back_list() {
                         let b = back_list(self.kind) as usize;
                         inner.back = b;
                         self.back_ptr.store(b, Release);
@@ -1700,8 +1742,7 @@ impl BatchProgress {
         // Publication, worker claim, release (including unwind), and replay
         // completion all bump generation. Keep registrations and priority
         // loans intact through quiet periods. Retain a bounded recovery poll.
-        static EVENT_WAIT: OnceLock<bool> = OnceLock::new();
-        let timeout = if *EVENT_WAIT.get_or_init(|| crate::enabled_by_default("DAIRI_THIN_EVENT_WAIT")) {
+        let timeout = if event_wait() {
             std::time::Duration::from_millis(8)
         } else {
             std::time::Duration::from_micros(500)
@@ -2711,11 +2752,55 @@ mod submission_tests {
         ForeignChunk,
     }
 
-    fn recording(chunks: &[u64]) -> Arc<Recording> {
-        let rec = Arc::new(Recording::new(0));
+        fn recording(chunks: &[u64]) -> Arc<Recording> {
+        // Synthetic callbacks never record GPU commands or close a host list.
+        let mut recording = Recording::new(0);
+        recording.synthetic = true;
+        let rec = Arc::new(recording);
         held(&rec.inner).chunks.extend(chunks.iter().map(|&tag| vec![tag]));
         rec.handed.store(chunks.len() as u64, Release);
         rec
+    }
+
+    #[test]
+    fn d_axis_single_rewrite_observes_partial_and_whole_without_stealing() {
+        for whole in [false, true] {
+            let rec = recording(&[1, 2]);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    REWRITING.set(true);
+                    rec.wait_with(whole, |_, _, _| panic!("rewrite stole work"));
+                    REWRITING.set(false);
+                    assert_eq!(rec.done(), whole);
+                    assert_eq!(rec.translated.load(Acquire), 2);
+                });
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while rec.observers.load(Acquire) == 0 {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                assert_eq!(rec.waiters.load(Acquire), 0);
+                rec.run_from_worker_with(true, |_, words, _| (1, whole && words == [2]));
+                assert_eq!(rec.translated.load(Acquire), 2);
+            });
+            assert_eq!(rec.observers.load(Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn d_axis_promote_skips_busy_unrelated_shard() {
+        let queues = ReadyQueues::new();
+        queues.mode.set(ReadyMode { shards8: true, fast_promote: true }).unwrap();
+        let other = recording(&[1]);
+        let wanted = recording(&[2]);
+        queues.push(other.clone());
+        queues.push(wanted.clone());
+        let locked = held(&queues.shards[0].q);
+        queues.promote_batch(&[wanted.clone(), wanted.clone()], &mut Vec::new());
+        drop(locked);
+        assert!(Arc::ptr_eq(&queues.pop_or_steal(0).unwrap(), &wanted));
+        assert!(Arc::ptr_eq(&queues.pop_or_steal(0).unwrap(), &other));
+        assert!(queues.pop_or_steal(0).is_none());
     }
 
     #[test]
