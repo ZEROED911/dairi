@@ -236,11 +236,20 @@ impl<B> Staging<B> {
     }
 
     /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
-    /// Keeps the current arena ready for the next cut. The caller drops the
-    /// returned buffers outside its lock.
+    /// Keeps the current arena ready for the next cut unless under memory
+    /// pressure. Appends evicted buffers into `released` so the caller drops
+    /// them outside all locks.
+    pub(crate) fn trim_into_released(&mut self, finished: u64, now: u64, released: &mut Vec<Arena<B>>) {
+        let pressure = crate::pressure::pressed() || crate::memory_critical();
+        self.trim_into(finished, now, pressure, released);
+    }
+
+    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
+    /// Keeps the current arena ready for the next cut unless under memory
+    /// pressure. The caller drops the returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<Arena<B>> {
         let mut released = Vec::new();
-        self.trim_into(finished, now, crate::memory_critical(), &mut released);
+        self.trim_into_released(finished, now, &mut released);
         released
     }
 }

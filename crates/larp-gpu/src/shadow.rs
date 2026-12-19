@@ -2545,13 +2545,15 @@ impl Shadow {
         // where that cannot be had, the card's own memory fed through the
         // copy queue.
         let direct_requested = crate::heapfeed::direct_wanted();
+        let gpu_upload = host.card_mapped_supported();
         let mapped = direct_requested
             .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size))
             .flatten();
+        crate::heapfeed::record_direct_route(direct_requested, gpu_upload, mapped.is_some());
         tracing::info!(
             size,
             direct_requested,
-            gpu_upload = host.card_mapped_supported(),
+            gpu_upload,
             direct_mapped = mapped.is_some(),
             "fed heap upload route"
         );

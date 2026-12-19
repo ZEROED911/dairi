@@ -77,6 +77,20 @@ pub fn direct_totals() -> [u64; 4] {
     direct::totals()
 }
 
+pub(crate) fn record_direct_route(direct_requested: bool, gpu_upload_supported: bool, mapped_ok: bool) {
+    direct::record_route(direct_requested, gpu_upload_supported, mapped_ok);
+}
+
+pub(crate) fn direct_route_stats() -> [u64; 4] {
+    direct::route_stats()
+}
+
+static DIRTY_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn dirty_deferred_ranges() -> u64 {
+    DIRTY_DEFERRED.load(Ordering::Relaxed)
+}
+
 /// Whether the fed heap may be made in card memory the CPU maps
 /// ([`direct::mapped_heap_allowed`]).
 pub(crate) fn mapped_heap_allowed(upload_heaps: bool) -> bool {
@@ -927,22 +941,29 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Releases idle upload arenas of the feed and of its shards ([`shards`]).
+/// Releases idle upload arenas of the feed, its shards, and the coalescer
+/// strictly outside all locks, and trims coalescer scratch under pressure.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let mut released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now).len(),
-        Err(_) => return,
-    };
+    let mut released = Vec::new();
+    if let Ok(mut feed) = FEED.try_lock() {
+        feed.staging.trim_into_released(finished, now, &mut released);
+    }
     for shard in shards() {
         if let Ok(mut shard) = shard.try_lock() {
-            released += shard.staging.trim(finished, now).len();
+            shard.staging.trim_into_released(finished, now, &mut released);
         }
     }
+    let pressed = crate::pressure::pressed() || crate::memory_critical();
     if let Ok(mut sc) = SUBMIT_COALESCE.try_lock() {
-        released += sc.staging.trim(finished, now).len();
+        sc.staging.trim_into_released(finished, now, &mut released);
+        if pressed {
+            sc.trim_scratch(true);
+        }
     }
-    if released != 0 {
-        tracing::debug!(arenas = released, "fed graphics heap: released idle upload arenas");
+    let count = released.len();
+    drop(released);
+    if count != 0 {
+        tracing::debug!(arenas = count, "fed graphics heap: released idle upload arenas");
     }
 }
 
@@ -1377,6 +1398,8 @@ struct SubmitCoalescer {
     writes: Vec<ShardedSmallWrite>,
     overlap_writes: Vec<ShardedSmallWrite>,
     scratch_pool: Vec<Vec<u8>>,
+    deferred_writes: Vec<ShardedSmallWrite>,
+    deferred_scratch: Vec<u8>,
     blocks: Vec<CoalescedBlock>,
     overlap: OverlapScratch,
     skip_ranges: Vec<(usize, usize)>,
@@ -1386,11 +1409,81 @@ struct SubmitCoalescer {
     cards_own: Option<Arc<Vec<(usize, usize)>>>,
 }
 
+impl SubmitCoalescer {
+    fn trim_scratch(&mut self, pressed: bool) {
+        const CAP: usize = 4096;
+        if pressed || self.writes.capacity() > 65536 {
+            if pressed { self.writes = Vec::new(); } else { self.writes.shrink_to(65536); }
+        }
+        if pressed || self.overlap_writes.capacity() > CAP {
+            self.overlap_writes = Vec::new();
+        }
+        if pressed || self.blocks.capacity() > CAP {
+            self.blocks = Vec::new();
+        }
+        if pressed || self.skip_ranges.capacity() > CAP {
+            self.skip_ranges = Vec::new();
+        }
+        if pressed || self.conflict_spans.capacity() > CAP {
+            self.conflict_spans = Vec::new();
+        }
+        if pressed || self.conflict_seqs.capacity() > CAP {
+            self.conflict_seqs = Vec::new();
+        }
+        for buf in self.scratch_pool.iter_mut() {
+            if buf.is_empty() && (pressed || buf.capacity() > SHARD_SCRATCH_CAP) {
+                if pressed {
+                    *buf = Vec::new();
+                } else {
+                    buf.shrink_to(SHARD_SCRATCH_CAP / 2);
+                }
+            }
+        }
+        if self.deferred_writes.is_empty() && (pressed || self.deferred_writes.capacity() > CAP) {
+            self.deferred_writes = Vec::new();
+            self.deferred_scratch = Vec::new();
+        }
+    }
+}
+
+/// Preserves unflushed sharded writes and their exact scratch payloads when
+/// upload memory allocation fails, so the next submission authoritatively
+/// delivers every dirty range instead of silently dropping it.
+fn defer_unflushed_writes(
+    unflushed: &[ShardedSmallWrite],
+    scratches: &[Vec<u8>],
+    deferred_slot: u8,
+    out_writes: &mut Vec<ShardedSmallWrite>,
+    out_scratch: &mut Vec<u8>,
+) {
+    if unflushed.is_empty() {
+        return;
+    }
+    out_writes.reserve(unflushed.len());
+    for &w in unflushed {
+        let len = usize::from(w.len);
+        let src = &scratches[usize::from(w.shard)];
+        let off = w.scratch_off as usize;
+        let new_off = out_scratch.len() as u32;
+        out_scratch.extend_from_slice(&src[off..off + len]);
+        out_writes.push(ShardedSmallWrite {
+            at: w.at,
+            seq: w.seq,
+            scratch_off: new_off,
+            len: w.len,
+            shard: deferred_slot,
+        });
+    }
+    DIRTY_DEFERRED.fetch_add(unflushed.len() as u64, Ordering::Relaxed);
+}
+
 static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
     staging: Staging::new(crate::staging::COALESCED_HEAP_ARENA, uploads_made),
     writes: Vec::new(),
     overlap_writes: Vec::new(),
     scratch_pool: Vec::new(),
+    deferred_writes: Vec::new(),
+    deferred_scratch: Vec::new(),
     blocks: Vec::new(),
     overlap: OverlapScratch::new(),
     skip_ranges: Vec::new(),
@@ -1596,13 +1689,14 @@ fn flush_sharded_batch(
     overlap: &mut OverlapScratch,
     queued: &mut Vec<Queued>,
     made: &mut Option<Made>,
-) {
+) -> Option<usize> {
     if writes.is_empty() {
-        return;
+        return None;
     }
     coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks);
     let mut mapped_bytes = 0;
     let mut mapped_ranges = 0;
+    let mut unflushed_first = None;
     'blocks: for block in blocks.iter() {
         let block_len = (block.end - block.start) as usize;
         let direct = mapped.filter(|&(_, _, copies)| copies.clear(block.start as usize, block.end as usize));
@@ -1610,10 +1704,14 @@ fn flush_sharded_batch(
             // The same coalescer supplies both destinations. No unbounded
             // span or out-of-heap pointer can reach the copy below.
             assert!(block.start < block.end && block.end <= len as u64);
+            direct::mark_batch_written(block.start as usize, block.end as usize);
             mapped_bytes += block_len as u64;
             mapped_ranges += block.count;
             None
         } else {
+            if mapped.is_some() {
+                direct::note_stripe_reject();
+            }
             Some(loop {
                 match staging.cut_from(block_len as u64, made) {
                     Ok(p) => break p,
@@ -1623,6 +1721,7 @@ fn flush_sharded_batch(
                             Some(m) => *made = Some(m),
                             None => {
                                 no_upload_memory();
+                                unflushed_first = Some(block.first);
                                 break 'blocks;
                             }
                         }
@@ -1691,6 +1790,7 @@ fn flush_sharded_batch(
         direct::batch_written(mapped_ranges, mapped_bytes);
     }
     blocks.clear();
+    unflushed_first
 }
 
 /// Writers of a shard still taking bytes, by the parity of their generation.
@@ -1919,12 +2019,22 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
 /// Returns `(generation, small_min_at, small_max_end)`.
 fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (usize, u64, u64) {
     let shards = shards();
-    if sc.scratch_pool.len() < shards.len() {
-        sc.scratch_pool.resize_with(shards.len(), Vec::new);
+    let deferred_slot = shards.len();
+    if sc.scratch_pool.len() <= deferred_slot {
+        sc.scratch_pool.resize_with(deferred_slot + 1, Vec::new);
     }
     sc.writes.clear();
     let mut small_min = u64::MAX;
     let mut small_max = 0u64;
+    if !sc.deferred_writes.is_empty() {
+        std::mem::swap(&mut sc.deferred_scratch, &mut sc.scratch_pool[deferred_slot]);
+        sc.deferred_scratch.clear();
+        for w in sc.deferred_writes.drain(..) {
+            small_min = small_min.min(w.at);
+            small_max = small_max.max(w.at.saturating_add(u64::from(w.len)));
+            sc.writes.push(w);
+        }
+    }
     let mut held: [Option<std::sync::MutexGuard<'static, Shard>>; SHARDS_MADE] = [const { None }; SHARDS_MADE];
     for (slot, m) in held.iter_mut().zip(shards.iter()) {
         *slot = Some(m.lock().unwrap_or_else(|e| e.into_inner()));
@@ -3630,8 +3740,11 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     std::mem::swap(&mut queued, &mut guard.queued);
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
     let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
-    if guard.direct != 0 && !use_shards() {
-        direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
+    if guard.direct != 0 && !queued.is_empty() {
+        // Record pre-existing large queued copies before `batch_copies` so
+        // sharded direct routing sees stripes already claimed by this submission,
+        // and both sharded and single-lock routes update `LAST_SEND`.
+        direct::copies_issued(queued.iter().map(|q| (q.at, q.len)), number);
     }
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
@@ -3669,11 +3782,14 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             sc.cards_own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
             sc.cards_own_gen = own_gen;
         }
+        let deferred_slot = shards().len() as u8;
         let SubmitCoalescer {
             staging,
             writes,
             overlap_writes,
             scratch_pool,
+            deferred_writes,
+            deferred_scratch,
             blocks,
             overlap,
             skip_ranges,
@@ -3696,7 +3812,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 build_skip_ranges(cards_own_slice, heap_start, &queued, overlap_writes, skip_ranges);
                 skip_ranges.as_slice()
             };
-            flush_sharded_batch(
+            if let Some(unflushed) = flush_sharded_batch(
                 writes,
                 scratch_pool,
                 heap_start,
@@ -3709,7 +3825,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 overlap,
                 &mut queued,
                 &mut made,
-            );
+            ) {
+                defer_unflushed_writes(&writes[unflushed..], scratch_pool, deferred_slot, deferred_writes, deferred_scratch);
+            }
         }
         if !overlap_writes.is_empty() {
             if mapped.is_some() {
@@ -3720,10 +3838,11 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             // are epoch-partitioned around conflicting `q.seq`s with `max_gap = 0`.
             overlap_writes.sort_unstable_by_key(|w| w.seq);
             let mut cursor = 0usize;
+            let mut deferred_tail = false;
             for &boundary in conflict_seqs.iter() {
                 let split = cursor + overlap_writes[cursor..].partition_point(|w| w.seq < boundary);
                 if split > cursor {
-                    flush_sharded_batch(
+                    if let Some(unflushed) = flush_sharded_batch(
                         &mut overlap_writes[cursor..split],
                         scratch_pool,
                         heap_start,
@@ -3736,12 +3855,22 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                         overlap,
                         &mut queued,
                         &mut made,
-                    );
+                    ) {
+                        defer_unflushed_writes(
+                            &overlap_writes[cursor + unflushed..],
+                            scratch_pool,
+                            deferred_slot,
+                            deferred_writes,
+                            deferred_scratch,
+                        );
+                        deferred_tail = true;
+                        break;
+                    }
                 }
                 cursor = split;
             }
-            if cursor < overlap_writes.len() {
-                flush_sharded_batch(
+            if !deferred_tail && cursor < overlap_writes.len() {
+                if let Some(unflushed) = flush_sharded_batch(
                     &mut overlap_writes[cursor..],
                     scratch_pool,
                     heap_start,
@@ -3754,35 +3883,41 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                     overlap,
                     &mut queued,
                     &mut made,
-                );
+                ) {
+                    defer_unflushed_writes(
+                        &overlap_writes[cursor + unflushed..],
+                        scratch_pool,
+                        deferred_slot,
+                        deferred_writes,
+                        deferred_scratch,
+                    );
+                }
             }
             queued.sort_unstable_by_key(|q| q.seq);
             overlap_writes.clear();
         }
-        writes.clear();
-        if writes.capacity() > 65536 {
-            writes.shrink_to(65536);
+        if !deferred_writes.is_empty() {
+            QUEUED.store(true, Ordering::Release);
         }
+        writes.clear();
         for buf in scratch_pool.iter_mut() {
             buf.clear();
-            if buf.capacity() > SHARD_SCRATCH_CAP {
-                buf.shrink_to(SHARD_SCRATCH_CAP / 2);
-            }
         }
-
         conflict_seqs.clear();
+        sc.trim_scratch(crate::pressure::pressed());
     }
     drop(sc);
     drop(made);
     writers_done(generation);
     if queued.is_empty() {
+        if crate::pressure::pressed() || queued.capacity() > 2048 {
+            queued = Vec::new();
+        }
         SPARE.set(queued);
         return;
     }
     if direct::in_use() {
-        if use_shards() {
-            direct::copies_issued(queued.iter().map(|q| (q.at, q.len)), number);
-        }
+        direct::copies_issued(queued.iter().map(|q| (q.at, q.len)), number);
     }
     if crate::cardzones::times() {
         lie(&queued);
@@ -3829,6 +3964,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+    if crate::pressure::pressed() || queued.capacity() > 2048 {
+        queued = Vec::new();
     }
     SPARE.set(queued);
 }
@@ -5320,5 +5458,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn defer_unflushed_writes_preserves_exact_order_and_bytes_across_shards() {
+        let scratches = vec![
+            vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE],
+            vec![0x11, 0x22, 0x33, 0x44],
+        ];
+        let unflushed = [
+            ShardedSmallWrite { at: 64, seq: 10, scratch_off: 1, len: 3, shard: 0 },
+            ShardedSmallWrite { at: 128, seq: 11, scratch_off: 0, len: 4, shard: 1 },
+            ShardedSmallWrite { at: 256, seq: 12, scratch_off: 4, len: 1, shard: 0 },
+        ];
+        let mut deferred_writes = Vec::new();
+        let mut deferred_scratch = Vec::new();
+        let before = dirty_deferred_ranges();
+        defer_unflushed_writes(&unflushed, &scratches, 2, &mut deferred_writes, &mut deferred_scratch);
+        assert_eq!(dirty_deferred_ranges(), before + 3);
+        assert_eq!(deferred_writes.len(), 3);
+        assert!(deferred_writes.iter().all(|w| w.shard == 2));
+        assert_eq!(deferred_writes[0].seq, 10);
+        assert_eq!(&deferred_scratch[deferred_writes[0].scratch_off as usize..][..3], &[0xBB, 0xCC, 0xDD]);
+        assert_eq!(deferred_writes[1].seq, 11);
+        assert_eq!(&deferred_scratch[deferred_writes[1].scratch_off as usize..][..4], &[0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(deferred_writes[2].seq, 12);
+        assert_eq!(&deferred_scratch[deferred_writes[2].scratch_off as usize..][..1], &[0xEE]);
+    }
+
+    #[test]
+    fn direct_route_records_capability_and_rejection_states() {
+        record_direct_route(false, true, false);
+        assert_eq!(direct_route_stats()[0], 2);
+        record_direct_route(true, false, false);
+        assert_eq!(direct_route_stats()[0], 3);
+        record_direct_route(true, true, false);
+        assert_eq!(direct_route_stats()[0], 4);
+        record_direct_route(true, true, true);
+        assert_eq!(direct_route_stats()[0], 1);
+    }
+
+    #[test]
+    fn coalescer_trim_scratch_releases_buffers_under_pressure() {
+        let mut sc = SubmitCoalescer {
+            staging: Staging::new("test", |_, _| {}),
+            writes: Vec::with_capacity(1024),
+            overlap_writes: Vec::with_capacity(1024),
+            scratch_pool: vec![Vec::with_capacity(4096)],
+            deferred_writes: Vec::with_capacity(128),
+            deferred_scratch: Vec::with_capacity(4096),
+            blocks: Vec::with_capacity(256),
+            overlap: OverlapScratch::new(),
+            skip_ranges: Vec::with_capacity(256),
+            conflict_spans: Vec::with_capacity(256),
+            conflict_seqs: Vec::with_capacity(256),
+            cards_own_gen: 0,
+            cards_own: None,
+        };
+        sc.trim_scratch(false);
+        assert!(sc.writes.capacity() >= 1024);
+        sc.trim_scratch(true);
+        assert_eq!(sc.writes.capacity(), 0);
+        assert_eq!(sc.overlap_writes.capacity(), 0);
+        assert_eq!(sc.scratch_pool[0].capacity(), 0);
+        assert_eq!(sc.deferred_writes.capacity(), 0);
+        assert_eq!(sc.deferred_scratch.capacity(), 0);
+        assert_eq!(sc.blocks.capacity(), 0);
     }
 }

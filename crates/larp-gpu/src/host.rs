@@ -1886,6 +1886,7 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
     let coverage = crate::reflex::coverage();
     let gameplay = crate::reflex::gameplay();
     let heap_ring_routes = crate::staging::ring_routes();
+    let heap_direct_routes = crate::heapfeed::direct_route_stats();
     let heap_tail = crate::heapfeed::tail_join_totals();
     let barrier_batches = crate::barriers::batch_counts();
     let overlap = crate::queues::overlap_totals();
@@ -2044,6 +2045,11 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("heap_direct_ranges", crate::heapfeed::direct_totals()[1]),
         ("heap_direct_bytes", crate::heapfeed::direct_totals()[2]),
         ("heap_direct_batches", crate::heapfeed::direct_totals()[3]),
+        ("heap_direct_route", heap_direct_routes[0]),
+        ("heap_direct_reject_unflushed", heap_direct_routes[1]),
+        ("heap_direct_reject_inflight", heap_direct_routes[2]),
+        ("heap_direct_reject_stripe", heap_direct_routes[3]),
+        ("heap_dirty_deferred", crate::heapfeed::dirty_deferred_ranges()),
         ("heap_tail_joins", heap_tail[0]),
         ("heap_tail_bytes_saved", heap_tail[1]),
         ("heap_snapshot_expanded", HEAP_SNAPSHOT_COUNTS[0].load(Ordering::Relaxed)),

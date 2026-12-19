@@ -187,6 +187,36 @@ static LAST_SEND: AtomicU64 = AtomicU64::new(0);
 static TOTAL_RANGES: AtomicU64 = AtomicU64::new(0);
 static TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
 static TOTAL_BATCHES: AtomicU64 = AtomicU64::new(0);
+/// Mapped fed-heap route state: 0=uninit, 1=active, 2=disabled, 3=unsupported, 4=alloc_failed.
+static ROUTE_STATE: AtomicU64 = AtomicU64::new(0);
+/// Sharded direct-route rejection counters: [unflushed_pending, in_flight_submissions, stripe_copy_pending].
+static BATCH_REJECTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(super) fn record_route(direct_requested: bool, gpu_upload_supported: bool, mapped_ok: bool) {
+    let state = if mapped_ok {
+        1
+    } else if !direct_requested {
+        2
+    } else if !gpu_upload_supported {
+        3
+    } else {
+        4
+    };
+    ROUTE_STATE.store(state, Relaxed);
+}
+
+pub(super) fn route_stats() -> [u64; 4] {
+    [
+        ROUTE_STATE.load(Relaxed),
+        BATCH_REJECTS[0].load(Relaxed),
+        BATCH_REJECTS[1].load(Relaxed),
+        BATCH_REJECTS[2].load(Relaxed),
+    ]
+}
+
+pub(super) fn note_stripe_reject() {
+    BATCH_REJECTS[2].fetch_add(1, Relaxed);
+}
 
 pub(super) fn totals() -> [u64; 4] {
     [u64::from(in_use()), TOTAL_RANGES.load(Relaxed), TOTAL_BYTES.load(Relaxed), TOTAL_BATCHES.load(Relaxed)]
@@ -210,7 +240,12 @@ impl BatchCopies<'_> {
 
 pub(super) fn batch_copies(unflushed: bool) -> Option<BatchCopies<'static>> {
     let finished = crate::host::finished();
-    if unflushed || cut_now() > finished {
+    if unflushed {
+        BATCH_REJECTS[0].fetch_add(1, Relaxed);
+        return None;
+    }
+    if cut_now() > finished {
+        BATCH_REJECTS[1].fetch_add(1, Relaxed);
         return None;
     }
     let pending = if LAST_SEND.load(Relaxed) > finished { Some(MARKS.get()?) } else { None };
@@ -245,6 +280,16 @@ pub(super) fn staged(ranges: usize, bytes: u64, pending: bool) {
 pub(super) fn copies_issued(ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
     sent(ranges, number);
     LAST_SEND.store(number, Relaxed);
+}
+
+/// Records a sharded direct write's stripe ownership so both sharded and
+/// single-lock routes maintain identical `MARKS.direct` generations.
+pub(super) fn mark_batch_written(from: usize, to: usize) {
+    if from < to
+        && let Some(m) = MARKS.get()
+    {
+        m.wrote(from, to, cut_now());
+    }
 }
 
 /// The submission lock is still held, so no write epoch is needed here.
