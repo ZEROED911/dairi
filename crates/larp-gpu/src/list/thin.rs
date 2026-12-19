@@ -266,7 +266,7 @@ pub(super) struct Front {
     submitted: bool,
     copy_candidate: bool,
     program_candidate: bool,
-    program_ops: u8,
+    program_ops: u16,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -327,6 +327,24 @@ impl Front {
                 }
             }
             if compute { dispatch(this, 1, 1, 1); } else { draw(this, 3, 1, 0, 0); }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_compute_program(
+        this: This, kind: u32, pipeline: This, heap: This, inputs: [u64; 2], output: u64,
+    ) {
+        front(this).begin(kind, pipeline);
+        heaps(this, 1, &heap);
+        compute_uav(this, 1, output);
+        for i in 0..32 {
+            if i % 16 == 0 {
+                let address = inputs[(i / 16) as usize];
+                compute_view(this, 0, address);
+                root_view(this, true, false, 3, address);
+            }
+            compute_constant(this, 2, i, 0);
+            dispatch(this, 1, 1, 1);
         }
     }
 
@@ -404,7 +422,7 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.copy_candidate = kind == 0 && pipeline.is_null() && super::replay::enabled();
-        self.program_candidate = kind == 0 && program::enabled();
+        self.program_candidate = (kind == 0 || kind == 2) && program::enabled();
         self.program_ops = 0;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
@@ -466,7 +484,7 @@ impl Front {
             && self.words.len() + words <= program::MAX_WORDS
             && program::packet(op);
         if self.program_candidate && matches!(op, n if n == Plain::DRAW as u64 || n == Plain::DISPATCH as u64) {
-            self.program_ops += 1;
+            self.program_ops = self.program_ops.saturating_add(1);
         }
     }
 
@@ -534,7 +552,7 @@ impl Front {
                 return None;
             }
             if self.program_candidate && let Some(probe) = program::Probe::resolve(recording.kind, &self.words) {
-                if let Some(host) = probe.take() {
+                if let Some(host) = probe.take(recording) {
                     program::install(recording, host, &probe);
                     self.replayed();
                     return None;
@@ -1763,7 +1781,8 @@ pub(crate) fn submitted(lists: &[This], can_detach: bool) -> Vec<This> {
         front.close();
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
-            let single = can_detach && (front.copy_candidate || front.program_candidate)
+            let can_replay = can_detach && crate::host::late();
+            let single = can_replay && (front.copy_candidate || front.program_candidate)
                 && !lists[..index].contains(&l) && !lists[index + 1..].contains(&l);
             let program = front.prepare_submit(&recording, single);
             if !recording.done() {
@@ -2422,7 +2441,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         matches!(
             op,
             UPLOAD
+                | BARRIER
                 | BARRIER_GROUPS
+                | HEAPS
                 | COMPUTE_CONSTANTS
                 | GRAPHICS_CONSTANTS
                 | TABLE
@@ -2446,7 +2467,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             skip = abandoned.load(Acquire);
         }
         if !is_cpu_only(op) {
-            crate::barriers::flush_deferred();
+            crate::barriers::flush_deferred_before_command();
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
@@ -2482,6 +2503,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 closed = true;
             }
             BARRIER => {
+                if let Some(host) = super::host_list(list) {
+                    crate::barriers::begin_defer_list(host, host.has_non_barrier_commands());
+                }
                 super::barrier(list, n as u32, at_or(w, 1));
             }
             BARRIER_GROUPS => {

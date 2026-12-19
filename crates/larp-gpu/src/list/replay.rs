@@ -28,7 +28,7 @@ static COUNTS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !crate::enabled_by_default("DAIRI_CLOSED_COPY_LISTS") {
+        if !crate::host::late() || !crate::enabled_by_default("DAIRI_CLOSED_COPY_LISTS") {
             return false;
         }
         crate::pressure::on_pressure(|pressed| {
@@ -670,6 +670,47 @@ mod tests {
                 let a = crate::resource::host_copy(target.0).unwrap();
                 let b = crate::resource::host_copy(other.0).unwrap();
                 crate::barriers::verify_ordered_targets(host, [(&a.texture, 97), (&b.texture, 33)]);
+            } else {
+                let prepare_compute_cbv = |kind, value| {
+                    inputs[0].write(value);
+                    inputs[1].write(value + 1);
+                    outputs[0].write(0);
+                    let mut front = super::super::boxed(kind, std::ptr::null(), Made::Front);
+                    let this: This = (&mut *front as *mut List).cast_const().cast();
+                    thin::Front::fixture_compute_program(
+                        this, kind, pipeline.0, heap.0,
+                        [inputs[0].address(), inputs[1].address()], outputs[0].address(),
+                    );
+                    super::super::detach(&thin::submitted(&[this], true))
+                };
+                let execute_compute = |(lists, order): (Vec<super::super::Detached>, Vec<usize>)| {
+                    host.execute_late(lists, order, crate::queues::COMPUTE, [0; 2]);
+                    crate::host::settle_for_fence();
+                };
+                let want_compute = crate::queues::allocator_kind(true) == crate::allocators::COMPUTE;
+                let first = prepare_compute_cbv(2, 110);
+                assert_eq!(first.0[0].host().compute, want_compute);
+                assert!(first.0[0].host().program_replay.is_none());
+                execute_compute(first);
+                outputs[0].check_output(110, 111);
+
+                let admitted = prepare_compute_cbv(2, 112);
+                let cbv_sealed = admitted.0[0].host().list.as_raw();
+                assert_eq!(admitted.0[0].host().compute, want_compute);
+                assert!(admitted.0[0].host().program_replay.is_some());
+                execute_compute(admitted);
+                outputs[0].check_output(112, 113);
+
+                let hit = prepare_compute_cbv(2, 114);
+                assert_eq!(hit.0[0].host().list.as_raw(), cbv_sealed);
+                execute_compute(hit);
+                outputs[0].check_output(114, 115);
+
+                inputs[0].replace_shadow();
+                let replaced = prepare_compute_cbv(2, 116);
+                assert_ne!(replaced.0[0].host().list.as_raw(), cbv_sealed);
+                execute_compute(replaced);
+                outputs[0].check_output(116, 117);
             }
             println!("program rebind compute={compute} ops=32 prep_us {:.2} -> {:.2}",
                 sums[0].as_secs_f64() * 1e6 / 12.0, sums[1].as_secs_f64() * 1e6 / 12.0);

@@ -1208,7 +1208,10 @@ fn merge_access(a: u32, b: u32) -> Option<u32> {
 fn barrier_merge_setting(value: Option<&str>) -> bool {
     !value.is_some_and(|value| {
         let value = crate::env_value_unquoted(value);
-        value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false")
+        value == "0"
+            || value.eq_ignore_ascii_case("off")
+            || value.eq_ignore_ascii_case("false")
+            || value.eq_ignore_ascii_case("no")
     })
 }
 
@@ -1983,74 +1986,90 @@ fn textures_conflict(
     })
 }
 
-/// The API orders barriers by call, group, then entry. Preserve each
-/// group's contents and order, splitting before any overlapping subresource
-/// on the same resource or any alias-pool resource boundary.
+/// The API orders barriers by call, group, then entry. Coalesce consecutive
+/// conflict-free batches into a single global group (deduplicated across the
+/// window) and texture group, splitting before any split/discard boundary,
+/// overlapping subresource on the same resource, alias-pool resource boundary,
+/// or window cap.
 fn record_ordered_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) -> usize {
-    const MOST_GROUPS: usize = 32;
-    let on_compute = crate::queues::async_compute()
-        && unsafe { list.GetType() }
-            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    let sanitized: Option<Vec<(Vec<Global>, Vec<Texture>)>> = on_compute.then(|| {
-        batches
-            .iter()
-            .map(|b| {
-                (
-                    b.globals.iter().map(sanitize_compute_global).collect(),
-                    b.textures.iter().map(sanitize_compute_texture).collect(),
-                )
-            })
-            .collect()
-    });
-    let mut groups = [D3D12_BARRIER_GROUP::default(); MOST_GROUPS];
+    const MOST_MERGED_TEXTURES: usize = 512;
+    let mut merged_globals: Vec<Global> = Vec::new();
+    let mut merged_textures: Vec<Texture> = Vec::new();
     let mut seen: Vec<(*mut core::ffi::c_void, [u32; 6], bool)> = Vec::new();
-    let mut used = 0;
     let mut calls = 0;
-    let flush = |groups: &[D3D12_BARRIER_GROUP]| {
-        // SAFETY: valid groups in their original order. Their backing slices
-        // live in `batches` or `sanitized` until all native calls return.
-        unsafe { list.Barrier(groups) };
-    };
-    let slice_of = |i: usize| -> (&[Global], &[Texture]) {
-        if let Some(ref san) = sanitized {
-            (&san[i].0, &san[i].1)
-        } else {
-            (&batches[i].globals, &batches[i].textures)
+    let flush = |globals: &mut Vec<Global>, textures: &mut Vec<Texture>, seen: &mut Vec<_>, calls: &mut usize| {
+        if globals.is_empty() && textures.is_empty() {
+            return;
         }
+        dedup_globals(globals);
+        record(list, globals, textures);
+        globals.clear();
+        textures.clear();
+        seen.clear();
+        *calls += 1;
     };
     for (i, batch) in batches.iter().enumerate() {
         if i > 0 && duplicate_wait(&batches[i - 1], batch) {
             continue;
         }
-        let (globals, textures) = slice_of(i);
-        if globals.is_empty() && textures.is_empty() {
+        if batch.globals.is_empty() && batch.textures.is_empty() {
             continue;
         }
-        let needed = usize::from(!globals.is_empty()) + usize::from(!textures.is_empty());
-        let boundary = globals.iter().copied().any(has_split)
-            || textures.iter().any(|t| t.discards_contents() || t.sync.iter().any(|s| s & SYNC_SPLIT != 0));
-        let conflict = !textures.is_empty() && textures_conflict(&mut seen, textures, &batch.aliased);
-        if used != 0 && (boundary || used + needed > groups.len() || conflict) {
-            flush(&groups[..used]);
-            calls += 1;
-            used = 0;
-            seen.clear();
+        let boundary = batch.globals.iter().copied().any(has_split)
+            || batch.textures.iter().any(|t| t.discards_contents() || t.sync.iter().any(|s| s & SYNC_SPLIT != 0));
+        let conflict = !batch.textures.is_empty() && textures_conflict(&mut seen, &batch.textures, &batch.aliased);
+        let full_window = !merged_textures.is_empty() && merged_textures.len() + batch.textures.len() > MOST_MERGED_TEXTURES;
+        if boundary || conflict || full_window {
+            flush(&mut merged_globals, &mut merged_textures, &mut seen, &mut calls);
         }
         if boundary {
-            record_native(list, globals, textures);
+            record(list, &batch.globals, &batch.textures);
             calls += 1;
         } else {
-            used += barrier_groups(&mut groups[used..], globals, textures);
-            for (idx, t) in textures.iter().enumerate() {
+            merged_globals.extend_from_slice(&batch.globals);
+            merged_textures.extend_from_slice(&batch.textures);
+            for (idx, t) in batch.textures.iter().enumerate() {
                 seen.push((t.resource, t.sub, batch.aliased.get(idx).copied().unwrap_or(false)));
             }
         }
     }
-    if used != 0 {
-        flush(&groups[..used]);
-        calls += 1;
-    }
+    flush(&mut merged_globals, &mut merged_textures, &mut seen, &mut calls);
     calls
+}
+
+#[test]
+fn barrier_merge_setting_accepts_no_and_quoted_values() {
+    for off in ["0", "off", "OFF", "false", "no", "NO", "\"no\"", "'off'"] {
+        assert!(!barrier_merge_setting(Some(off)), "{off}");
+    }
+    for on in ["1", "on", "true", "yes", "\"1\""] {
+        assert!(barrier_merge_setting(Some(on)), "{on}");
+    }
+    assert!(barrier_merge_setting(None));
+}
+
+#[test]
+fn global_window_dedup_and_alias_batch_flags() {
+    let mut globals = vec![
+        Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [0x10, ACCESS_COPY_SOURCE] },
+        Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [0x10, ACCESS_COPY_SOURCE] },
+    ];
+    dedup_globals(&mut globals);
+    assert_eq!(globals.len(), 1);
+    let mut with_full = vec![globals[0], FULL, globals[0]];
+    dedup_globals(&mut with_full);
+    assert_eq!(with_full, vec![FULL]);
+
+    let tex = Texture {
+        sync: [SYNC_RENDER_TARGET, SYNC_COPY],
+        access: [0, 0],
+        layout: [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE],
+        resource: std::ptr::dangling_mut(),
+        sub: WHOLE,
+        flags: 0,
+    };
+    let batch = Batch::with_aliases(&[], &[tex], &[true]);
+    assert_eq!(batch.aliased, vec![true]);
 }
 
 #[test]
@@ -2239,6 +2258,7 @@ pub(crate) fn verify_ordered_targets(
 }
 
 impl Batch {
+    #[cfg(test)]
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
         Self {
             globals: globals.to_vec(),
@@ -2369,6 +2389,23 @@ pub(crate) fn flush_deferred() {
     }
 }
 
+/// Flushes any thread-local deferred barriers before a non-barrier GPU
+/// command and counts candidates immediately because the list can no longer
+/// be folded as barrier-only at submission.
+pub(crate) fn flush_deferred_before_command() {
+    let pending = DEFERRED_BARRIERS.with_borrow_mut(|slot| {
+        let d = slot.as_mut()?;
+        if d.batches.is_empty() {
+            return None;
+        }
+        d.count_stats = true;
+        Some((d.list7.clone(), std::mem::take(&mut d.batches)))
+    });
+    if let Some((list7, batches)) = pending {
+        record_batches_counted(&list7, &batches, true);
+    }
+}
+
 /// Flushes and clears any deferred barriers queued for `list` before it closes.
 pub(crate) fn flush_deferred_list(list: &HostList) {
     let raw_list7 = list.list7.as_raw() as usize;
@@ -2446,7 +2483,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.twins.is_empty() {
-                list.note_barriers(&read.kept, &read.textures);
+                list.note_barriers(&read.kept, &read.textures, &read.aliased);
             } else {
                 flush_deferred();
                 list.note_gpu_barrier_work();
@@ -2500,7 +2537,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    list.note_barriers(&[FULL], &[]);
+    list.note_barriers(&[FULL], &[], &[]);
     list.bump_indirect_epoch();
     crate::cardprofile::barriers(list, &[FULL], &[]);
     if !push_deferred(list, &[FULL], &[], &[]) {

@@ -22,6 +22,7 @@ const MAX_BINDINGS: usize = 16;
 #[derive(Clone, Copy)]
 enum Root {
     Table(u64, Described),
+    Cbv(u64),
     View(u64, u64),
 }
 
@@ -44,7 +45,7 @@ struct View {
 struct Bindings {
     heaps: [Option<Arc<HostHeap>>; 2],
     view_heap: usize,
-    samplers: Vec<(u32, u64)>,
+    samplers: Vec<(u32, u64, [u32; 4])>,
     views: Vec<View>,
     images: Vec<ProgramImageTable>,
     seq: u64,
@@ -180,6 +181,13 @@ impl Bindings {
                         }
                     }
                 }
+                n if n == Plain::COMPUTE_VIEW as u64 || n == Plain::GRAPHICS_VIEW as u64 => {
+                    if (n == Plain::COMPUTE_VIEW as u64) == pipeline.compute {
+                        let slot = roots.get_mut(args[0] as u32 as usize)?;
+                        *slot = Some(Root::Cbv(args[1]));
+                        dirty = true;
+                    }
+                }
                 n if dirty && (n == Plain::DRAW as u64 || n == Plain::DISPATCH as u64) => {
                     for &(slot, input) in &inputs {
                         bindings.add(input, roots[usize::from(slot)]?, titles)?;
@@ -224,9 +232,15 @@ impl Bindings {
                 if heap.handle(index)? != handle || index >= self.heaps[1].as_ref()?.count() {
                     return None;
                 }
-                let entry = (index, handle);
+                let entry = (index, handle, crate::descriptor::read_record::<4>(handle));
                 if !self.samplers.contains(&entry) {
                     self.samplers.push(entry);
+                }
+            }
+            (Input::View(ReplayRoot::Cbv), Root::Cbv(address)) => {
+                if !self.views.iter().any(|view| (view.root, view.address, view.size) == (ReplayRoot::Cbv, address, 0)) {
+                    let (shadow, gpu) = ReplayRoot::Cbv.resolve(address)?;
+                    self.views.push(View { root: ReplayRoot::Cbv, address, size: 0, shadow, gpu });
                 }
             }
             (Input::View(root), Root::View(address, size)) => {
@@ -244,15 +258,18 @@ impl Bindings {
     }
 
     fn apply(&self, list: &HostList, pipeline: &HostPipeline) {
-        list.note_texture_scope(pipeline.stages.iter().any(|stage| stage.reads_title_heap(0)));
+        list.note_texture_scope(false);
         for (kind, heap) in self.heaps.iter().enumerate() {
             let Some(heap) = heap else { continue };
             list.keep(&heap.heap);
-            list.hold_title_heap(heap.clone(), pipeline.stages.iter().any(|stage| stage.reads_title_heap(kind)));
+            let reads = kind == 1
+                && !self.samplers.is_empty()
+                && pipeline.stages.iter().any(|stage| stage.reads_title_heap(1));
+            list.hold_title_heap(heap.clone(), reads);
         }
         #[cfg(not(feature = "diagnostics"))]
         if let Some(heap) = &self.heaps[1] {
-            for &(index, handle) in &self.samplers {
+            for &(index, handle, _) in &self.samplers {
                 heap.mirror_sampler_fast(index, handle);
             }
         }
@@ -279,6 +296,7 @@ struct ViewKey {
 
 struct BindingKey {
     heaps: [Option<Weak<HostHeap>>; 2],
+    samplers: Box<[(u32, u64, [u32; 4])]>,
     views: Box<[ViewKey]>,
     uavs: Vec<(u64, Weak<Shadow>)>,
     slots: Vec<u32>,
@@ -299,6 +317,7 @@ impl BindingKey {
         }
         Self {
             heaps: bindings.heaps.each_ref().map(|heap| heap.as_ref().map(Arc::downgrade)),
+            samplers: bindings.samplers.as_slice().into(),
             views: bindings.views.iter().map(|view| ViewKey {
                 root: view.root, address: view.address, size: view.size, gpu: view.gpu,
                 shadow: Arc::downgrade(&view.shadow),
@@ -318,7 +337,8 @@ impl BindingKey {
             (Some(saved), Some(current)) => saved.as_ptr() == Arc::as_ptr(current),
             (None, None) => true,
             _ => false,
-        }) && self.images.len() == bindings.images.len()
+        }) && self.samplers.as_ref() == bindings.samplers.as_slice()
+            && self.images.len() == bindings.images.len()
             && self.images.iter().zip(&bindings.images).all(|(key, table)| key.matches(table))
             && self.views.len() == bindings.views.len()
             && self.views.iter().zip(&bindings.views).all(|(saved, view)| {
@@ -338,7 +358,7 @@ impl BindingKey {
     }
 
     fn seal(&mut self, state: &mut crate::draw::State) -> bool {
-        if !self.views.is_empty() && self.seq != descriptor::stage::seq() {
+        if (!self.views.is_empty() || !self.images.is_empty()) && self.seq != descriptor::stage::seq() {
             return false;
         }
         if self.uavs.is_empty() {
@@ -369,9 +389,9 @@ impl Drop for BindingKey {
     }
 }
 
-pub(super) const MAX_WORDS: usize = 384;
-const MOST_IDLE: usize = 8;
-const MOST_LIVE: usize = 16;
+pub(super) const MAX_WORDS: usize = 1024;
+const MOST_IDLE: usize = 16;
+const MOST_LIVE: usize = 32;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static SEEN: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
 
@@ -406,10 +426,12 @@ pub(super) fn packet(op: u64) -> bool {
             n if n == Plain::SET_PIPELINE as u64 || n == Plain::DRAW as u64
                 || n == Plain::DISPATCH as u64 || n == Plain::TOPOLOGY as u64
                 || n == Plain::STENCIL_REF as u64 || n == Plain::DEPTH_BOUNDS as u64
-                || n == Plain::GRAPHICS_CONSTANT as u64 || n == Plain::COMPUTE_CONSTANT as u64)
+                || n == Plain::GRAPHICS_CONSTANT as u64 || n == Plain::COMPUTE_CONSTANT as u64
+                || n == Plain::GRAPHICS_VIEW as u64 || n == Plain::COMPUTE_VIEW as u64)
 }
 
 pub(crate) struct Key {
+    kind: u32,
     hash: u64,
     words: Box<[u64]>,
     pso: ID3D12PipelineState,
@@ -421,9 +443,14 @@ pub(crate) struct Key {
 
 impl Key {
     pub(crate) fn independent_of(&self, other: &Self) -> bool {
-        self.separate_targets && other.separate_targets && self.targets.iter().all(|a| {
-            other.targets.iter().all(|b| !Weak::ptr_eq(a, b))
-        })
+        self.separate_targets && other.separate_targets
+            && self.targets.iter().all(|a| {
+                other.targets.iter().all(|b| !Weak::ptr_eq(a, b))
+                    && other.bindings.images.iter().all(|img| !img.references_texture(a))
+            })
+            && other.targets.iter().all(|b| {
+                self.bindings.images.iter().all(|img| !img.references_texture(b))
+            })
     }
 }
 
@@ -434,6 +461,7 @@ impl Drop for Key {
 }
 
 pub(super) struct Probe<'a> {
+    kind: u32,
     hash: u64,
     words: &'a [u64],
     pipeline: &'a HostPipeline,
@@ -445,7 +473,7 @@ pub(super) struct Probe<'a> {
 
 impl<'a> Probe<'a> {
     pub(super) fn resolve(kind: u32, stream: &'a [u64]) -> Option<Self> {
-        if kind != 0 || !enabled() || crate::rr::ready() || crate::rr::gbuffer::active() {
+        if (kind != 0 && kind != 2) || !enabled() || crate::rr::ready() || crate::rr::gbuffer::active() {
             return None;
         }
         let mut words = stream;
@@ -461,6 +489,18 @@ impl<'a> Probe<'a> {
             match op {
                 RESET => title_pipeline = args[0],
                 CLOSE => break,
+                VIEWPORTS | SCISSORS | BLEND_FACTOR | TARGETS | GRAPHICS_CONSTANTS if kind == 2 => {
+                    return None;
+                }
+                n if kind == 2 && (n == Plain::DRAW as u64
+                    || n == Plain::TOPOLOGY as u64
+                    || n == Plain::STENCIL_REF as u64
+                    || n == Plain::DEPTH_BOUNDS as u64
+                    || n == Plain::GRAPHICS_CONSTANT as u64
+                    || n == Plain::GRAPHICS_VIEW as u64) =>
+                {
+                    return None;
+                }
                 n if n == Plain::SET_PIPELINE as u64 => {
                     if title_pipeline != 0 && title_pipeline != args[0] {
                         return None;
@@ -502,7 +542,16 @@ impl<'a> Probe<'a> {
                     }
                     dispatches += 1;
                 }
-                HEAPS | TABLE | ROOT_VIEW => has_bindings = true,
+                TABLE | ROOT_VIEW => {
+                    if kind == 2 && args[0] & 1 == 0 {
+                        return None;
+                    }
+                    has_bindings = true;
+                }
+                HEAPS => has_bindings = true,
+                n if n == Plain::COMPUTE_VIEW as u64 || n == Plain::GRAPHICS_VIEW as u64 => {
+                    has_bindings = true;
+                }
                 _ if packet(op) => {}
                 _ => return None,
             }
@@ -521,20 +570,25 @@ impl<'a> Probe<'a> {
         }
         use std::hash::{BuildHasher, Hash, Hasher};
         let mut hash = crate::host::FastHash::default().build_hasher();
+        kind.hash(&mut hash);
         stream.hash(&mut hash);
         pipeline.pso.as_raw().hash(&mut hash);
         let bindings = Bindings::resolve(pipeline, stream, has_bindings)?;
-        Some(Self { hash: hash.finish(), words: stream, pipeline, targets, bindings, draws, dispatches })
+        Some(Self { kind, hash: hash.finish(), words: stream, pipeline, targets, bindings, draws, dispatches })
     }
 
-    pub(super) fn take(&self) -> Option<HostList> {
+    pub(super) fn take(&self, recording: &Recording) -> Option<HostList> {
         if !self.bindings.current() {
             return None;
         }
+        // SAFETY: this recording has not handed over a chunk yet; submitter owns its back.
+        let back = unsafe { &*recording.replay_back().cast::<List>() };
+        let want_compute = back.host.as_ref()?.compute;
         let mut idle = held(&IDLE);
         let at = idle.iter().position(|Idle(host)| {
             let key = host.program_replay.as_ref().unwrap();
-            key.hash == self.hash && key.words.as_ref() == self.words
+            host.compute == want_compute && key.kind == self.kind
+                && key.hash == self.hash && key.words.as_ref() == self.words
                 && key.pso == self.pipeline.pso && key.root == self.pipeline.root
                 && key.bindings.matches(&self.bindings)
                 && key.targets.len() == self.targets.len()
@@ -551,15 +605,21 @@ impl<'a> Probe<'a> {
             return None;
         }
         LIVE.fetch_update(Relaxed, Relaxed, |n| (n < MOST_LIVE).then_some(n + 1)).ok()?;
+        let bindings = BindingKey::from(&self.bindings);
+        let separate_targets = self.kind == 0
+            && !self.targets.is_empty()
+            && self.bindings.views.iter().all(|v| !matches!(v.root, ReplayRoot::Uav { .. }))
+            && bindings.uavs.is_empty()
+            && self.targets.iter().all(|(title, _)| crate::resource::committed_texture(*title));
         Some(Key {
+            kind: self.kind,
             hash: self.hash,
             words: self.words.into(),
             pso: self.pipeline.pso.clone(),
             root: self.pipeline.root.clone(),
             targets: self.targets.iter().map(|(_, copy)| Arc::downgrade(copy)).collect(),
-            bindings: BindingKey::from(&self.bindings),
-            separate_targets: self.bindings.views.is_empty() && self.bindings.heaps.iter().all(Option::is_none)
-                && self.targets.iter().all(|(title, _)| crate::resource::committed_texture(*title)),
+            bindings,
+            separate_targets,
         })
     }
 }
@@ -631,5 +691,27 @@ pub(crate) fn landed(mut host: HostList) {
         evicted
     };
     drop(evicted);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_admits_root_cbv_opcodes() {
+        assert!(packet(Plain::COMPUTE_VIEW as u64));
+        assert!(packet(Plain::GRAPHICS_VIEW as u64));
+    }
+
+    #[test]
+    fn binding_key_rejects_mutated_sampler_descriptor_words() {
+        let mut current = Bindings::default();
+        current.samplers.push((3, 0x1000, [1, 2, 3, 4]));
+        let saved = BindingKey::from(&current);
+        assert!(saved.matches(&current));
+
+        current.samplers[0].2[2] ^= 1;
+        assert!(!saved.matches(&current));
+    }
 }
 

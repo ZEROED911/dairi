@@ -5731,7 +5731,9 @@ impl Touch {
         for list in runs {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
-            t.indexed_textures |= list.texture_scope.load(Ordering::Relaxed) == 2 && list.replay.is_none();
+            t.indexed_textures |= list.texture_scope.load(Ordering::Relaxed) == 2
+                && list.replay.is_none()
+                && list.program_replay.is_none();
             if list.has_dirty(DIRTY_NAMED) {
                 for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                     t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
@@ -13054,7 +13056,9 @@ impl HostList {
     /// opened since: it holds nothing, and its allocator may have been
     /// reset, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
-        self.replay.is_none() && self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
+        self.replay.is_none()
+            && self.program_replay.is_none()
+            && self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
     }
 
     /// Opens `list` (this list or its list behind: `side`, a
@@ -13211,13 +13215,18 @@ impl HostList {
     }
 
     /// Tracks a title barrier call while the list can still be folded.
-    pub(crate) fn note_barriers(&self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
+    pub(crate) fn note_barriers(
+        &self,
+        globals: &[crate::barriers::Global],
+        textures: &[crate::barriers::Texture],
+        aliased: &[bool],
+    ) {
         if self.gpu_work.load(Ordering::Relaxed) < GPU_COMMANDS {
             self.mark_dirty(DIRTY_BARRIER_BATCHES);
             self.barrier_batches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(crate::barriers::Batch::new(globals, textures));
+                .push(crate::barriers::Batch::with_aliases(globals, textures, aliased));
             self.gpu_work.store(GPU_BARRIERS, Ordering::Relaxed);
         }
     }

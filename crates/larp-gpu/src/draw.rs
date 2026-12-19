@@ -1120,6 +1120,10 @@ impl ProgramImageKey {
                 (index, record, read) == (image.index, image.record, image.read) && copy.as_ptr() == Arc::as_ptr(&image.copy)
             })
     }
+
+    pub(crate) fn references_texture(&self, target: &std::sync::Weak<HostTexture>) -> bool {
+        self.entries.iter().any(|(_, _, _, tex)| std::sync::Weak::ptr_eq(tex, target))
+    }
 }
 
 fn decoded_view(record: Option<DecodedRecord>) -> Option<View> {

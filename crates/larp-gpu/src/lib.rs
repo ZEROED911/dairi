@@ -439,14 +439,20 @@ fn exp_flags_in(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
 pub fn enabled_opt_in(name: &str) -> bool {
     env_var(name).is_ok_and(|value| {
         let value = env_value_unquoted(&value);
-        value == "1" || value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true")
+        value == "1"
+            || value.eq_ignore_ascii_case("on")
+            || value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("yes")
     })
 }
 
 pub fn enabled_by_default(name: &str) -> bool {
     !env_var(name).is_ok_and(|value| {
         let value = env_value_unquoted(&value);
-        value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false")
+        value == "0"
+            || value.eq_ignore_ascii_case("off")
+            || value.eq_ignore_ascii_case("false")
+            || value.eq_ignore_ascii_case("no")
     })
 }
 
@@ -516,6 +522,21 @@ mod env_var_tests {
         // The CPU-bound send bypass is back to opt-in (read with `exp_flag`).
         if std::env::var_os("DAIRI_EXP_SENDPREP_CPU_BOUND").is_none() {
             assert!(!exp_flag("SENDPREP_CPU_BOUND"));
+        }
+        let key = "DAIRI_UNIT_TEST_GATE_NO_YES_01";
+        // SAFETY: isolated unique env var name only used in this test.
+        unsafe {
+            for off in ["0", "off", "false", "no", "NO", "\"no\"", "'No'"] {
+                std::env::set_var(key, off);
+                assert!(!enabled_by_default(key), "{off}");
+                assert!(!enabled_opt_in(key), "{off}");
+            }
+            for on in ["1", "on", "true", "yes", "YES", "\"yes\"", "'Yes'"] {
+                std::env::set_var(key, on);
+                assert!(enabled_by_default(key), "{on}");
+                assert!(enabled_opt_in(key), "{on}");
+            }
+            std::env::remove_var(key);
         }
     }
 
