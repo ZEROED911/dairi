@@ -1108,6 +1108,16 @@ impl Recording {
         held(&self.inner).back as This
     }
 
+    fn claim(&self, inner: &mut Inner) {
+        inner.active = true;
+        inner.owner_epoch = inner.owner_epoch.wrapping_add(1);
+        inner.worker = crate::deadline::Producer::registered();
+        if self.waiters.load(Acquire) != 0 || self.observers.load(Acquire) != 0 {
+            self.moved.notify_all();
+        }
+        inner.notify_batch();
+    }
+
     /// Claims and translates the remaining chunks of an idle recording.
     fn try_steal_inline(
         self: &Arc<Self>,
@@ -1119,7 +1129,7 @@ impl Recording {
         let stolen = {
             let mut inner = held(&self.inner);
             if !inner.active && !inner.chunks.is_empty() {
-                inner.active = true;
+                self.claim(&mut inner);
                 true
             } else {
                 false
@@ -1129,7 +1139,7 @@ impl Recording {
             return false;
         }
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run_active_with(false, exec);
+            self.run_active_with(false, None, exec);
         }))
         .is_err()
         {
@@ -1163,7 +1173,7 @@ impl Recording {
             if inner.active || inner.chunks.is_empty() {
                 return false;
             }
-            inner.active = true;
+            self.claim(&mut inner);
             let chunk = inner.chunks.pop_front().unwrap();
             if inner.back == 0 {
                 let b = back_list(self.kind) as usize;
@@ -1267,9 +1277,9 @@ impl Recording {
                 return;
             }
             if !rewrite && !inner.active && !inner.chunks.is_empty() {
-                inner.active = true;
+                self.claim(&mut inner);
                 drop(inner);
-                self.run_active_with(false, &mut exec);
+                self.run_active_with(false, (!whole).then_some(target), &mut exec);
                 continue;
             }
             let epoch = inner.owner_epoch;
@@ -1318,19 +1328,12 @@ impl Recording {
             if inner.active || inner.chunks.is_empty() {
                 false
             } else {
-                inner.active = true;
-                inner.owner_epoch = inner.owner_epoch.wrapping_add(1);
-                inner.worker = crate::deadline::Producer::registered();
-                if self.observers.load(Acquire) != 0 {
-                    self.moved.notify_all();
-                }
-                // A rewrite waiter cannot steal. Refresh its producer loan on claim.
-                inner.notify_batch();
+                self.claim(&mut inner);
                 true
             }
         };
         if acquired {
-            self.run_active_with(yield_to_waiter, exec);
+            self.run_active_with(yield_to_waiter, None, exec);
         }
     }
 
@@ -1340,7 +1343,8 @@ impl Recording {
     /// translator thread) and a submitter/relay thread is waiting on this
     /// recording, yields ownership after the current chunk so the waiting
     /// thread can finish remaining chunks inline with zero priority inversion.
-    fn run_active_with<F>(self: &Arc<Self>, yield_to_waiter: bool, mut exec: F)
+    /// A partial inline waiter releases ownership at its captured chunk target.
+    fn run_active_with<F>(self: &Arc<Self>, yield_to_waiter: bool, target: Option<u64>, mut exec: F)
     where
         F: FnMut(This, &[u64], &AtomicBool) -> (u64, bool),
     {
@@ -1363,13 +1367,14 @@ impl Recording {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
                     inner.kept.push(done_chunk);
-                    self.translated.fetch_add(1, Release);
+                    let translated = self.translated.fetch_add(1, Release) + 1;
+                    let reached_target = target.is_some_and(|target| translated >= target);
                     let handoff = self.waiters.load(Acquire) != 0;
                     let wake = handoff || self.observers.load(Acquire) != 0;
                     if closed {
                         inner.closed = true;
                         let kept = std::mem::take(&mut inner.kept);
-                        let next_chunk = if yield_to_waiter && handoff && !inner.chunks.is_empty() {
+                        let next_chunk = if (reached_target || (yield_to_waiter && handoff)) && !inner.chunks.is_empty() {
                             None
                         } else {
                             inner.chunks.pop_front()
@@ -1406,7 +1411,7 @@ impl Recording {
                         // Cooperative handoff: if a submitting/relay thread is
                         // actively waiting on this list, yield after this chunk
                         // so it steals and finishes remaining chunks inline.
-                        if yield_to_waiter && handoff && !inner.chunks.is_empty() {
+                        if (reached_target || (yield_to_waiter && handoff)) && !inner.chunks.is_empty() {
                             inner.release();
                             active_guard.1 = false;
                             let requeue = self.waiters.load(Acquire) == 0 && !inner.queued;
@@ -2785,6 +2790,114 @@ mod submission_tests {
             });
             assert_eq!(rec.observers.load(Acquire), 0);
         }
+    }
+
+    #[test]
+    fn d_axis_partial_inline_wait_stops_at_snapshot() {
+        let rec = recording(&[1]);
+        // Model a pending READY entry without publishing to the global test pool.
+        held(&rec.inner).queued = true;
+        rec.wait_with(false, |_, words, _| {
+            assert_eq!(words, [1]);
+            let mut inner = held(&rec.inner);
+            inner.chunks.push_back(vec![2]);
+            rec.handed.fetch_add(1, Release);
+            (1, false)
+        });
+        assert_eq!(rec.translated.load(Acquire), 1);
+        assert!(!held(&rec.inner).active);
+
+        let (started, active) = mpsc::channel();
+        let (finish, release) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let rec = &rec;
+            scope.spawn(move || {
+                rec.run_from_worker_with(false, |_, words, _| {
+                    assert_eq!(words, [2]);
+                    started.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(3)).unwrap();
+                    (1, true)
+                });
+            });
+            active.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(held(&rec.inner).active);
+            finish.send(()).unwrap();
+        });
+        assert!(rec.done());
+        assert_eq!(rec.translated.load(Acquire), 2);
+    }
+
+    #[test]
+    fn d_axis_rewrite_loan_moves_to_next_owner() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let rec = recording(&[1, 2]);
+        let (owner, owners) = mpsc::channel();
+        let (next, go) = mpsc::channel();
+        let (first_finish, first_done) = mpsc::channel::<()>();
+        let (finish, done) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let first_rec = &rec;
+            let first_owner = owner.clone();
+            scope.spawn(move || {
+                assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }, 0);
+                let producer = crate::deadline::Producer::register().unwrap();
+                // First owner yields with a later chunk still queued.
+                first_rec.run_from_worker_with(true, |_, words, _| {
+                    assert_eq!(words, [1]);
+                    first_owner.send(producer.clone()).unwrap();
+                    go.recv_timeout(Duration::from_secs(3)).unwrap();
+                    // A normal waiter supplies the handoff; the rewrite observer
+                    // is registered independently and cannot claim the baton.
+                    first_rec.waiters.fetch_add(1, AcqRel);
+                    (1, false)
+                });
+                first_rec.waiters.fetch_sub(1, AcqRel);
+                first_owner.send(producer).unwrap();
+                first_done.recv_timeout(Duration::from_secs(3)).unwrap();
+            });
+            let first = owners.recv_timeout(Duration::from_secs(3)).unwrap();
+            scope.spawn(|| {
+                REWRITING.set(true);
+                rec.wait_with(true, |_, _, _| panic!("rewrite stole work"));
+                REWRITING.set(false);
+            });
+            let await_priority = |producer: &crate::deadline::Producer, priority| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while producer.priority() != priority {
+                    assert!(Instant::now() < deadline, "producer priority never changed");
+                    std::thread::yield_now();
+                }
+            };
+            await_priority(&first, THREAD_PRIORITY_ABOVE_NORMAL);
+            next.send(()).unwrap();
+            owners.recv_timeout(Duration::from_secs(3)).unwrap();
+            await_priority(&first, THREAD_PRIORITY_NORMAL);
+            first_finish.send(()).unwrap();
+            let second_rec = &rec;
+            scope.spawn(move || {
+                assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }, 0);
+                let producer = crate::deadline::Producer::register().unwrap();
+                second_rec.run_from_worker_with(false, |_, words, _| {
+                    assert_eq!(words, [2]);
+                    owner.send(producer.clone()).unwrap();
+                    done.recv_timeout(Duration::from_secs(3)).unwrap();
+                    (1, true)
+                });
+                owner.send(producer).unwrap();
+                done.recv_timeout(Duration::from_secs(3)).unwrap();
+            });
+            let second = owners.recv_timeout(Duration::from_secs(3)).unwrap();
+            await_priority(&second, THREAD_PRIORITY_ABOVE_NORMAL);
+            finish.send(()).unwrap();
+            owners.recv_timeout(Duration::from_secs(3)).unwrap();
+            await_priority(&second, THREAD_PRIORITY_NORMAL);
+            finish.send(()).unwrap();
+        });
+        assert!(rec.done());
+        assert_eq!(rec.waiters.load(Acquire), 0);
+        assert_eq!(rec.observers.load(Acquire), 0);
     }
 
     #[test]
