@@ -205,14 +205,18 @@ impl Busy {
     }
 }
 
-/// When [`busy_take`] last took.
+/// When [`busy_take`] last took, and gameplay-scoped graphics-queue busy totals.
 static BUSY_TAKEN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static GAMEPLAY_BUSY_PREV: AtomicU64 = AtomicU64::new(0);
+static GAMEPLAY_BUSY_SESSION: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The card's busy time since the last call, per host queue: ms a frame
 /// and lists a frame (`None` with it off or no frame presented). The
 /// graphics queue's goes to the summary.
 pub(crate) fn busy_take() -> Option<Busy> {
     let frames = BUSY_FRAMES.swap(0, Ordering::Relaxed);
+    let gp_now = crate::reflex::gameplay_presents();
+    let gp_delta = gp_now.saturating_sub(GAMEPLAY_BUSY_PREV.swap(gp_now, Ordering::Relaxed));
     let taken = [0, 1].map(|q| [0, 1].map(|i| BUSY[q][i].swap(0, Ordering::Relaxed)));
     let now = std::time::Instant::now();
     let since = BUSY_TAKEN.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
@@ -229,6 +233,11 @@ pub(crate) fn busy_take() -> Option<Busy> {
     BUSY_SESSION[0].fetch_add(us, Ordering::Relaxed);
     BUSY_SESSION[1].fetch_add(1, Ordering::Relaxed);
     BUSY_SESSION[2].fetch_max(us, Ordering::Relaxed);
+    if gp_delta > 0 {
+        GAMEPLAY_BUSY_SESSION[0].fetch_add(us, Ordering::Relaxed);
+        GAMEPLAY_BUSY_SESSION[1].fetch_add(1, Ordering::Relaxed);
+        GAMEPLAY_BUSY_SESSION[2].fetch_max(us, Ordering::Relaxed);
+    }
     let frame_ms = since.map_or(0.0, |s| now.duration_since(s).as_secs_f64() * 1e3 / frames as f64);
     Some(Busy { queues, frame_ms })
 }
@@ -238,6 +247,12 @@ pub(crate) fn busy_take() -> Option<Busy> {
 pub(crate) fn busy_summary() -> [u64; 2] {
     let [sum, n, most] = [0, 1, 2].map(|i| BUSY_SESSION[i].load(Ordering::Relaxed));
     [sum / n.max(1), most]
+}
+
+/// Gameplay-scoped `gameplay_card_frame_us_avg` and `gameplay_card_frame_us_most`.
+pub(crate) fn gameplay_busy_summary() -> [u64; 2] {
+    let [sum, n, most] = [0, 1, 2].map(|i| GAMEPLAY_BUSY_SESSION[i].load(Ordering::Relaxed));
+    if n == 0 { [0, 0] } else { [sum / n, most] }
 }
 
 pub(crate) const PROFILE_SPANS: usize = 16;

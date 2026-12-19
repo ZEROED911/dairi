@@ -387,12 +387,42 @@ static BUILT: AtomicU64 = AtomicU64::new(0);
 /// A frame's number, and whether a tick gave it.
 type Frame = (u64, bool);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EngineKind {
+    Empty,
+    Gameplay,
+    NonGameplay,
+    Ambiguous,
+    Consumed,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EngineSlot {
+    title: u64,
+    sim: u64,
+    kind: EngineKind,
+}
+
+impl EngineSlot {
+    const EMPTY: Self = Self { title: 0, sim: 0, kind: EngineKind::Empty };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EngineTake {
+    Gameplay(u64),
+    NonGameplay,
+    Ambiguous,
+    Duplicate,
+    Mismatch,
+}
+
 /// Frames whose token item the render thread has posted and the submit
 /// thread has not run, oldest first, and the frame the submit thread is in.
 struct Submitting {
     posted: VecDeque<Frame>,
     current: Option<Frame>,
-    engine: [(u64, u64); ENGINE_FRAMES],
+    engine: [EngineSlot; ENGINE_FRAMES],
+    sim_starts: [(u64, Option<Instant>); ENGINE_FRAMES],
     ambiguous: bool,
     last_origin: u64,
     last_gameplay_present: Option<(u64, Instant)>,
@@ -409,7 +439,8 @@ impl Default for Submitting {
         Self {
             posted: VecDeque::with_capacity(POSTED + 1),
             current: None,
-            engine: [(0, 0); ENGINE_FRAMES],
+            engine: [EngineSlot::EMPTY; ENGINE_FRAMES],
+            sim_starts: [(0, None); ENGINE_FRAMES],
             ambiguous: false,
             last_origin: 0,
             last_gameplay_present: None,
@@ -418,34 +449,62 @@ impl Default for Submitting {
 }
 
 impl Submitting {
-    fn bind_engine(&mut self, title: u64, frame: Frame) {
+    fn bind_engine(&mut self, title: u64, frame: Frame) -> bool {
         let at = title as usize % ENGINE_FRAMES;
-        if self.engine[at].1 != 0 {
+        let evicted_gameplay = self.engine[at].kind == EngineKind::Gameplay;
+        if evicted_gameplay {
             UNMATCHED.fetch_add(1, Relaxed);
         }
         // After a lost origin the order alone cannot identify later posts.
         // Keep vendor markers but refuse ambiguous engine samples.
-        self.engine[at] = (title, if !self.ambiguous && frame.1 { frame.0 } else { 0 });
+        self.engine[at] = if self.ambiguous {
+            EngineSlot { title, sim: 0, kind: EngineKind::Ambiguous }
+        } else if frame.1 {
+            EngineSlot { title, sim: frame.0, kind: EngineKind::Gameplay }
+        } else {
+            EngineSlot { title, sim: 0, kind: EngineKind::NonGameplay }
+        };
         self.last_origin = title;
+        evicted_gameplay
     }
 
-    fn take_engine(&mut self, title: u64, success: bool) -> Option<u64> {
+    fn take_engine(&mut self, title: u64, success: bool) -> EngineTake {
         if title == 0 {
-            return None;
+            return EngineTake::Mismatch;
         }
         let slot = &mut self.engine[title as usize % ENGINE_FRAMES];
-        if slot.0 != title {
-            return None;
+        if slot.title != title || slot.kind == EngineKind::Empty {
+            return EngineTake::Mismatch;
         }
         // Once the latest real origin has reached Present and the render
         // handoff is empty, the old ambiguous prefix has drained.
         if success && self.ambiguous && self.last_origin == title && self.posted.is_empty() {
             self.ambiguous = false;
         }
-        if slot.1 == 0 {
-            return None;
+        match slot.kind {
+            EngineKind::Empty => EngineTake::Mismatch,
+            EngineKind::Consumed => EngineTake::Duplicate,
+            EngineKind::NonGameplay => {
+                slot.kind = EngineKind::Consumed;
+                EngineTake::NonGameplay
+            }
+            EngineKind::Ambiguous => {
+                slot.kind = EngineKind::Consumed;
+                EngineTake::Ambiguous
+            }
+            EngineKind::Gameplay => {
+                slot.kind = EngineKind::Consumed;
+                EngineTake::Gameplay(std::mem::take(&mut slot.sim))
+            }
         }
-        Some(std::mem::take(&mut slot.1))
+    }
+
+    fn is_gameplay_origin(&self, title: u64) -> bool {
+        if title == 0 {
+            return false;
+        }
+        let slot = &self.engine[title as usize % ENGINE_FRAMES];
+        slot.title == title && slot.kind == EngineKind::Gameplay
     }
 }
 
@@ -553,74 +612,127 @@ impl Latency {
 }
 
 static LATENCY: Latency = Latency::new();
-static SIM_STARTS: Mutex<[(u64, Option<Instant>); ENGINE_FRAMES]> = Mutex::new([(0, None); ENGINE_FRAMES]);
 static VENDOR_STARTS: Mutex<[(u64, Option<Instant>); 16]> = Mutex::new([(0, None); 16]);
 static SIMULATIONS: AtomicU64 = AtomicU64::new(0);
 static PRESENT_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static PRESENT_FAILURES: AtomicU64 = AtomicU64::new(0);
 static UNMATCHED: AtomicU64 = AtomicU64::new(0);
 static POST_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+static NON_GAMEPLAY: AtomicU64 = AtomicU64::new(0);
 static GAMEPLAY: Latency = Latency::new();
 static GAMEPLAY_LONG: AtomicU64 = AtomicU64::new(0);
+static GAMEPLAY_SEVERE: AtomicU64 = AtomicU64::new(0);
+static GAMEPLAY_OVER250: AtomicU64 = AtomicU64::new(0);
+static GAMEPLAY_PRESENTS: AtomicU64 = AtomicU64::new(0);
+static GAMEPLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn sim_started(frame: u64) {
     SIMULATIONS.fetch_add(1, Relaxed);
-    SIM_STARTS.lock().unwrap_or_else(PoisonError::into_inner)[frame as usize % ENGINE_FRAMES] =
-        (frame, Some(Instant::now()));
+    submitting().sim_starts[frame as usize % ENGINE_FRAMES] = (frame, Some(Instant::now()));
+}
+
+/// Returns whether `title` currently maps to an unconsumed gameplay origin.
+pub(crate) fn is_gameplay_origin(title: u64) -> bool {
+    submitting().is_gameplay_origin(title)
+}
+
+/// Monotonic count of successfully matched gameplay presents.
+pub(crate) fn gameplay_presents() -> u64 {
+    GAMEPLAY_PRESENTS.load(Relaxed)
+}
+
+/// Whether the most recently observed present was a matched gameplay frame.
+pub(crate) fn gameplay_active() -> bool {
+    GAMEPLAY_ACTIVE.load(Relaxed)
 }
 
 /// Called after the real host Present, independent of the Reflex mode.
 /// The plane's frame token must match its origin event; repeated presents,
 /// stale slots and unsuccessful presents never manufacture a latency sample.
-pub(crate) fn observe_present(title: u64, success: bool) {
+/// Returns `true` when `title` matched a gameplay simulation and succeeded.
+pub(crate) fn observe_present(title: u64, success: bool) -> bool {
     PRESENT_ATTEMPTS.fetch_add(1, Relaxed);
     let now = Instant::now();
-    let (simulation, previous) = {
+    let (us, dt, is_gameplay) = {
         let mut state = submitting();
-        let simulation = state.take_engine(title, success);
-        // An extra present of the same title frame still belongs in the
-        // interval leading to the next base frame. A different unmatched
-        // token breaks the covered sequence.
-        let previous = if simulation.is_some()
-            || state.last_gameplay_present.is_some_and(|(last, _)| last != title)
-        {
-            state.last_gameplay_present.take()
-        } else {
-            None
-        };
-        (simulation, previous)
+        let take = state.take_engine(title, success);
+        if !success {
+            if take != EngineTake::Duplicate {
+                state.last_gameplay_present = None;
+            }
+            drop(state);
+            PRESENT_FAILURES.fetch_add(1, Relaxed);
+            return false;
+        }
+        match take {
+            EngineTake::NonGameplay => {
+                state.last_gameplay_present = None;
+                drop(state);
+                NON_GAMEPLAY.fetch_add(1, Relaxed);
+                GAMEPLAY_ACTIVE.store(false, Relaxed);
+                return false;
+            }
+            EngineTake::Duplicate => {
+                if state.last_gameplay_present.is_some_and(|(last, _)| last != title) {
+                    state.last_gameplay_present = None;
+                }
+                drop(state);
+                UNMATCHED.fetch_add(1, Relaxed);
+                return false;
+            }
+            EngineTake::Ambiguous | EngineTake::Mismatch => {
+                state.last_gameplay_present = None;
+                drop(state);
+                UNMATCHED.fetch_add(1, Relaxed);
+                return false;
+            }
+            EngineTake::Gameplay(simulation) => {
+                let start_slot = &mut state.sim_starts[simulation as usize % ENGINE_FRAMES];
+                let start = (start_slot.0 == simulation)
+                    .then(|| start_slot.1.take())
+                    .flatten();
+                let Some(start) = start else {
+                    state.last_gameplay_present = None;
+                    drop(state);
+                    UNMATCHED.fetch_add(1, Relaxed);
+                    return false;
+                };
+                let us = now.saturating_duration_since(start).as_micros() as u64;
+                let previous = match state.last_gameplay_present {
+                    Some((prior, _)) if prior < title => state.last_gameplay_present.replace((title, now)),
+                    None => {
+                        state.last_gameplay_present = Some((title, now));
+                        None
+                    }
+                    Some(_) => None,
+                };
+                let dt = previous.and_then(|(prior_token, prior_time)| {
+                    (prior_token.checked_add(1) == Some(title)).then(|| {
+                        now.saturating_duration_since(prior_time).as_micros() as u64
+                    })
+                });
+                (us, dt, true)
+            }
+        }
     };
-    if !success {
-        PRESENT_FAILURES.fetch_add(1, Relaxed);
-        return;
-    }
-    let Some(simulation) = simulation else {
-        UNMATCHED.fetch_add(1, Relaxed);
-        return;
-    };
-    let start = {
-        let mut starts = SIM_STARTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = &mut starts[simulation as usize % ENGINE_FRAMES];
-        (slot.0 == simulation).then(|| slot.1.take()).flatten()
-    };
-    let Some(start) = start else {
-        UNMATCHED.fetch_add(1, Relaxed);
-        return;
-    };
-    let us = now.saturating_duration_since(start).as_micros() as u64;
-    LATENCY.record(us);
-    if let Some((prior_token, prior_time)) = previous
-        && prior_token.checked_add(1) == Some(title)
-    {
-        let dt = now.saturating_duration_since(prior_time).as_micros() as u64;
-        if dt != 0 {
+    if is_gameplay {
+        LATENCY.record(us);
+        if let Some(dt) = dt.filter(|&dt| dt != 0) {
             GAMEPLAY.record(dt);
             if dt > 100_000 {
                 GAMEPLAY_LONG.fetch_add(1, Relaxed);
             }
+            if dt >= 150_000 {
+                GAMEPLAY_SEVERE.fetch_add(1, Relaxed);
+            }
+            if dt > 250_000 {
+                GAMEPLAY_OVER250.fetch_add(1, Relaxed);
+            }
         }
+        GAMEPLAY_PRESENTS.fetch_add(1, Relaxed);
+        GAMEPLAY_ACTIVE.store(true, Relaxed);
     }
-    submitting().last_gameplay_present = Some((title, now));
+    is_gameplay
 }
 
 /// [`Latency::summary`] of the session so far.
@@ -628,7 +740,7 @@ pub(crate) fn latency() -> [u64; 3] {
     LATENCY.summary()
 }
 
-pub(crate) fn coverage() -> [u64; 6] {
+pub(crate) fn coverage() -> [u64; 7] {
     [
         LATENCY.count.load(Relaxed),
         SIMULATIONS.load(Relaxed),
@@ -636,16 +748,17 @@ pub(crate) fn coverage() -> [u64; 6] {
         PRESENT_FAILURES.load(Relaxed),
         UNMATCHED.load(Relaxed),
         POST_OVERFLOW.load(Relaxed),
+        NON_GAMEPLAY.load(Relaxed),
     ]
 }
 
 /// Interval-based gameplay FPS in milli-FPS, with inverse frame-time
-/// quantiles as in the existing low-FPS report.
-pub(crate) fn gameplay() -> [u64; 6] {
+/// quantiles as in the existing low-FPS report, plus severe and >250ms counts.
+pub(crate) fn gameplay() -> [u64; 8] {
     let frames = GAMEPLAY.count.load(std::sync::atomic::Ordering::Acquire);
     let total = GAMEPLAY.sum_us.load(Relaxed);
     if frames == 0 || total == 0 {
-        return [0; 6];
+        return [0; 8];
     }
     let inverse = |us: u64| 1_000_000_000 / us.max(1);
     let slowest = |denominator: u64| {
@@ -665,6 +778,8 @@ pub(crate) fn gameplay() -> [u64; 6] {
         slowest(100),
         slowest(1000),
         GAMEPLAY_LONG.load(Relaxed),
+        GAMEPLAY_SEVERE.load(Relaxed),
+        GAMEPLAY_OVER250.load(Relaxed),
     ]
 }
 
@@ -845,29 +960,63 @@ pub(crate) fn line() {
 
 #[cfg(test)]
 mod latency_tests {
-    use super::{Latency, Submitting, ENGINE_FRAMES};
+    use super::{EngineTake, Latency, Submitting, ENGINE_FRAMES};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn engine_tokens_match_once_across_wrap_and_recover_after_a_drained_prefix() {
         let mut s = Submitting::default();
-        s.bind_engine(1, (10, true));
-        s.bind_engine(1 + ENGINE_FRAMES as u64, (20, true));
-        assert_eq!(s.take_engine(1, true), None);
-        assert_eq!(s.take_engine(1 + ENGINE_FRAMES as u64, true), Some(20));
-        assert_eq!(s.take_engine(1 + ENGINE_FRAMES as u64, true), None);
+        assert!(!s.bind_engine(1, (10, true)));
+        assert!(s.bind_engine(1 + ENGINE_FRAMES as u64, (20, true)));
+        assert_eq!(s.take_engine(1, true), EngineTake::Mismatch);
+        assert_eq!(s.take_engine(1 + ENGINE_FRAMES as u64, true), EngineTake::Gameplay(20));
+        assert_eq!(s.take_engine(1 + ENGINE_FRAMES as u64, true), EngineTake::Duplicate);
         s.ambiguous = true;
         s.posted.push_back((30, true));
-        s.bind_engine(100, (25, true));
-        assert_eq!(s.take_engine(100, true), None);
+        assert!(!s.bind_engine(100, (25, true)));
+        assert_eq!(s.take_engine(100, true), EngineTake::Ambiguous);
         assert!(s.ambiguous);
         s.posted.pop_front();
-        s.bind_engine(101, (30, true));
-        assert_eq!(s.take_engine(101, false), None);
+        assert!(!s.bind_engine(101, (30, true)));
+        assert_eq!(s.take_engine(101, false), EngineTake::Ambiguous);
         assert!(s.ambiguous);
-        assert_eq!(s.take_engine(101, true), None);
+        assert_eq!(s.take_engine(101, true), EngineTake::Duplicate);
         assert!(!s.ambiguous);
-        s.bind_engine(102, (40, true));
-        assert_eq!(s.take_engine(102, true), Some(40));
+        assert!(!s.bind_engine(102, (40, true)));
+        assert!(s.is_gameplay_origin(102));
+        assert_eq!(s.take_engine(102, true), EngineTake::Gameplay(40));
+        assert!(!s.is_gameplay_origin(102));
+    }
+
+    #[test]
+    fn non_gameplay_duplicate_and_non_consecutive_tokens_are_separated() {
+        let mut s = Submitting::default();
+        let t0 = Instant::now();
+        s.sim_starts[10 % ENGINE_FRAMES] = (10, Some(t0));
+        s.bind_engine(10, (10, true));
+        assert_eq!(s.take_engine(10, true), EngineTake::Gameplay(10));
+        s.last_gameplay_present = Some((10, t0 + Duration::from_millis(16)));
+
+        // Non-gameplay frame (menu/loading) must be distinct from unmatched and break the interval.
+        s.bind_engine(11, (0, false));
+        assert!(!s.is_gameplay_origin(11));
+        assert_eq!(s.take_engine(11, true), EngineTake::NonGameplay);
+        assert_eq!(s.take_engine(11, true), EngineTake::Duplicate);
+
+        // Non-consecutive gameplay token (10 -> 12) must not manufacture an interval.
+        s.sim_starts[12 % ENGINE_FRAMES] = (12, Some(t0 + Duration::from_millis(50)));
+        s.bind_engine(12, (12, true));
+        assert_eq!(s.take_engine(12, true), EngineTake::Gameplay(12));
+        assert_eq!(s.take_engine(12, true), EngineTake::Duplicate);
+        assert_eq!(s.take_engine(0, true), EngineTake::Mismatch);
+
+        // Wrapped sim_starts slot must not match a stale simulation id.
+        let mut wrapped = Submitting::default();
+        wrapped.sim_starts[5 % ENGINE_FRAMES] = (5 + ENGINE_FRAMES as u64, Some(t0));
+        wrapped.bind_engine(5, (5, true));
+        assert_eq!(wrapped.take_engine(5, true), EngineTake::Gameplay(5));
+        let slot = &mut wrapped.sim_starts[5 % ENGINE_FRAMES];
+        assert_ne!(slot.0, 5);
     }
 
     #[test]

@@ -191,6 +191,26 @@ pub(crate) fn capped() -> Option<(u32, u32)> {
     (cap > 0 && asked() > cap).then(|| (asked(), cap))
 }
 
+pub(crate) fn requested_x() -> u32 {
+    asked()
+}
+
+pub(crate) fn advertised_x() -> u32 {
+    let cap = CAPPED_TO.load(Relaxed);
+    if cap > 0 {
+        cap
+    } else if presents() {
+        asked()
+    } else {
+        0
+    }
+}
+
+pub(crate) fn effective_x() -> u32 {
+    let each = SHOWN_EACH.load(Relaxed);
+    if each > 1 { each } else { 0 }
+}
+
 fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
     if let Ok(p) = crate::env_var("XESS_PATH") {
         let trimmed = p.trim();

@@ -240,6 +240,8 @@ static LATEST: Mutex<Option<Latest>> = Mutex::new(None);
 /// PC's busy share and of the other programs' share, in tenths of a percent,
 /// and how many readings found the PC saturated.
 static READINGS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static GAMEPLAY_BUSY_PREV: AtomicU64 = AtomicU64::new(0);
+static GAMEPLAY_READINGS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 pub(crate) fn latest() -> Option<Latest> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -248,13 +250,22 @@ pub(crate) fn latest() -> Option<Latest> {
 /// Notes a reading: the PC `busy` and the programs `others`, percent.
 pub(crate) fn note(busy: f32, others: f32) {
     let tenths = |p: f32| (p.clamp(0.0, 100.0) * 10.0).round() as u64;
+    let busy_t = tenths(busy);
     READINGS[0].fetch_add(1, Relaxed);
-    READINGS[1].fetch_add(tenths(busy), Relaxed);
-    READINGS[2].fetch_max(tenths(busy), Relaxed);
+    READINGS[1].fetch_add(busy_t, Relaxed);
+    READINGS[2].fetch_max(busy_t, Relaxed);
     READINGS[3].fetch_add(tenths(others), Relaxed);
     READINGS[4].fetch_max(tenths(others), Relaxed);
     if busy >= SATURATED {
         READINGS[5].fetch_add(1, Relaxed);
+    }
+    let gp_now = crate::reflex::gameplay_presents();
+    if gp_now > GAMEPLAY_BUSY_PREV.swap(gp_now, Relaxed) {
+        GAMEPLAY_READINGS[0].fetch_add(1, Relaxed);
+        GAMEPLAY_READINGS[1].fetch_add(busy_t, Relaxed);
+        if busy >= SATURATED {
+            GAMEPLAY_READINGS[2].fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -272,6 +283,19 @@ pub(crate) fn summary() -> [u64; 6] {
         avg(READINGS[3].load(Relaxed)),
         (READINGS[4].load(Relaxed) as f64 / 10.0).round() as u64,
         if n == 0 { 0 } else { (READINGS[5].load(Relaxed) as f64 * 100.0 / n as f64).round() as u64 },
+    ]
+}
+
+/// Gameplay-scoped CPU readings: `[readings, avg_busy_pct, saturated_pct]`.
+pub(crate) fn gameplay_summary() -> [u64; 3] {
+    let n = GAMEPLAY_READINGS[0].load(Relaxed);
+    if n == 0 {
+        return [0; 3];
+    }
+    [
+        n,
+        (GAMEPLAY_READINGS[1].load(Relaxed) as f64 / n as f64 / 10.0).round() as u64,
+        (GAMEPLAY_READINGS[2].load(Relaxed) as f64 * 100.0 / n as f64).round() as u64,
     ]
 }
 

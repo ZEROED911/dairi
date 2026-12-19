@@ -34,3 +34,21 @@ test('missing measurements stay unknown and sampled spans stay separate',async()
   assert.deepEqual(Object.keys(b.lists),['- pixel-6800ca4531a415e8'])
   assert.match(report(b),/pso_post_waits=2/)
 })
+
+test('gameplay-scoped metrics, latency availability and FG gate labels',async()=>{
+  const [a,b]=await analyze([
+    'DAIRI-BUILD-ID:g1;',
+    'SESSION SUMMARY: latency_available=0 latency_avg_ms=0 latency_p99_ms=0 latency_non_gameplay=42',
+    'DAIRI-BUILD-ID:g2;',
+    'SESSION SUMMARY: latency_available=1 latency_avg_ms=32 latency_p99_ms=54 latency_non_gameplay=12 gameplay_intervals=100 gameplay_frames=101 gameplay_prep_us_avg=4200 gameplay_card_frame_us_avg=19500 frame_generation_requested_x=4 frame_generation_advertised_x=2 frame_generation_effective_x=0 frame_generation_gate_reason=3'
+  ])
+  const ra=report(a)
+  assert.match(ra,/latency=unavailable/)
+  assert.doesNotMatch(ra,/latency_avg_ms=/)
+  assert.match(ra,/latency_non_gameplay=42/)
+  const rb=report(b)
+  assert.match(rb,/latency_avg_ms=32/)
+  assert.match(rb,/gameplay_prep_us_avg=4200/)
+  assert.match(rb,/gameplay_card_frame_us_avg=19500/)
+  assert.match(rb,/fg_gate=paused_base_fps/)
+})

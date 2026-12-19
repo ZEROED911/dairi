@@ -1761,9 +1761,15 @@ static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
-    // Prep, thin-list and heap-feed waits are always counted: the F9 panel
-    // and the session summary show their averages.
-    if us > 0 && (slot == HITCH_PREP || slot == HITCH_THIN_WAIT || slot == HITCH_HEAPFEED || hitch_threshold_us() != 0) {
+    // Prep, thin-list, heap-feed and GPU waits are always counted: the F9 panel,
+    // gameplay phase averages, and the session summary show their averages.
+    if us > 0
+        && (slot == HITCH_PREP
+            || slot == HITCH_THIN_WAIT
+            || slot == HITCH_HEAPFEED
+            || slot == HITCH_GPU_WAIT
+            || hitch_threshold_us() != 0)
+    {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
 }
@@ -1886,6 +1892,10 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
     let latency = crate::reflex::latency();
     let coverage = crate::reflex::coverage();
     let gameplay = crate::reflex::gameplay();
+    let gp_phase = gameplay_phase_summary();
+    let gp_card = crate::cardzones::gameplay_busy_summary();
+    let gp_cpu = crate::busy::gameplay_summary();
+    let fg = crate::dlssfg::telemetry();
     let heap_ring_routes = crate::staging::ring_routes();
     let heap_direct_routes = crate::heapfeed::direct_route_stats();
     let heap_tail = crate::heapfeed::tail_join_totals();
@@ -1955,16 +1965,40 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("latency_present_failures", coverage[3]),
         ("latency_unmatched", coverage[4]),
         ("latency_post_overflow", coverage[5]),
+        ("latency_non_gameplay", coverage[6]),
         ("gameplay_intervals", gameplay[0]),
         ("gameplay_fps_avg_milli", gameplay[1]),
         ("gameplay_fps_med_milli", gameplay[2]),
         ("gameplay_fps_low1_milli", gameplay[3]),
         ("gameplay_fps_low01_milli", gameplay[4]),
         ("gameplay_over100ms", gameplay[5]),
+        ("gameplay_severe_hitches", gameplay[6]),
+        ("gameplay_over250ms", gameplay[7]),
+        ("gameplay_frames", gp_phase[0]),
+        ("gameplay_prep_us_avg", gp_phase[1]),
+        ("gameplay_thin_wait_us_avg", gp_phase[2]),
+        ("gameplay_heapfeed_us_avg", gp_phase[3]),
+        ("gameplay_gpu_wait_us_avg", gp_phase[4]),
+        ("gameplay_draws_avg", gp_phase[5]),
+        ("gameplay_card_frame_us_avg", gp_card[0]),
+        ("gameplay_card_frame_us_most", gp_card[1]),
+        ("gameplay_cpu_readings", gp_cpu[0]),
+        ("gameplay_cpu_busy_avg_pct", gp_cpu[1]),
+        ("gameplay_cpu_saturated_pct", gp_cpu[2]),
+        ("gameplay_dstorage_reads", GAMEPLAY_DSTORAGE[0].load(Ordering::Relaxed)),
+        ("gameplay_dstorage_blocked_reads", GAMEPLAY_DSTORAGE[1].load(Ordering::Relaxed)),
+        ("gameplay_dstorage_blocked_reads_late", GAMEPLAY_DSTORAGE[2].load(Ordering::Relaxed)),
         ("frame_generation_slow_pauses", crate::dlssfg::slow_pauses()),
         ("frame_generation_late_pauses", crate::dlssfg::late_pauses()),
         ("frame_generation_count_switches", 0),
         ("frame_generation_auto_held", crate::dlssfg::auto_held()),
+        ("frame_generation_requested_x", fg[0]),
+        ("frame_generation_advertised_x", fg[1]),
+        ("frame_generation_effective_x", fg[2]),
+        ("frame_generation_min_base_fps", fg[3]),
+        ("frame_generation_gate_reason", fg[4]),
+        ("frame_generation_capped_frames", fg[5]),
+        ("frame_generation_paused_base_frames", fg[6]),
         ("dlss_feature_make_most_ms", crate::dlss::feature_make_most_ms()),
         ("dlss_early_made", crate::dlss::early_counts().0),
         ("dlss_early_used", crate::dlss::early_counts().1),
@@ -2128,6 +2162,23 @@ static DSTORAGE_READS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// real-time queue, and of them and late, those the title was blocked on
 /// (a status entry after them asked for while pending).
 static DSTORAGE_READ_KINDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static GAMEPLAY_DSTORAGE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static GAMEPLAY_PHASE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn gameplay_phase_summary() -> [u64; 6] {
+    let frames = GAMEPLAY_PHASE[0].load(Ordering::Relaxed);
+    if frames == 0 {
+        return [0; 6];
+    }
+    [
+        frames,
+        GAMEPLAY_PHASE[1].load(Ordering::Relaxed) / frames,
+        GAMEPLAY_PHASE[2].load(Ordering::Relaxed) / frames,
+        GAMEPLAY_PHASE[3].load(Ordering::Relaxed) / frames,
+        GAMEPLAY_PHASE[4].load(Ordering::Relaxed) / frames,
+        GAMEPLAY_PHASE[5].load(Ordering::Relaxed) / frames,
+    ]
+}
 
 /// A read landed this long after the title submitted it shows late: a
 /// quarter second is several frames of a world streaming past at speed.
@@ -2138,8 +2189,18 @@ const DSTORAGE_READ_LATE: std::time::Duration = std::time::Duration::from_millis
 /// for the session summary (`dstorage_reads_late`, `dstorage_urgent_reads_late`,
 /// `dstorage_read_most_ms`, `dstorage_queue_most_ms`).
 pub fn note_dstorage_read(urgent: bool, blocked: bool, queued: std::time::Duration, landed: std::time::Duration) {
+    let late = landed > DSTORAGE_READ_LATE;
     note_dstorage_read_in(&DSTORAGE_READS, urgent, queued, landed);
-    note_dstorage_read_kind_in(&DSTORAGE_READ_KINDS, urgent, blocked, landed > DSTORAGE_READ_LATE);
+    note_dstorage_read_kind_in(&DSTORAGE_READ_KINDS, urgent, blocked, late);
+    if crate::reflex::gameplay_active() {
+        GAMEPLAY_DSTORAGE[0].fetch_add(1, Ordering::Relaxed);
+        if blocked {
+            GAMEPLAY_DSTORAGE[1].fetch_add(1, Ordering::Relaxed);
+            if late {
+                GAMEPLAY_DSTORAGE[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// The CPU time DirectStorage's workers spent inflating zlib and decoding
@@ -16137,11 +16198,19 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, is_gameplay: bool) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
+        if is_gameplay && !crate::pipeline::startup_active() {
+            GAMEPLAY_PHASE[0].fetch_add(1, Ordering::Relaxed);
+            GAMEPLAY_PHASE[1].fetch_add(h_us[HITCH_PREP], Ordering::Relaxed);
+            GAMEPLAY_PHASE[2].fetch_add(h_us[HITCH_THIN_WAIT], Ordering::Relaxed);
+            GAMEPLAY_PHASE[3].fetch_add(h_us[HITCH_HEAPFEED], Ordering::Relaxed);
+            GAMEPLAY_PHASE[4].fetch_add(h_us[HITCH_GPU_WAIT], Ordering::Relaxed);
+            GAMEPLAY_PHASE[5].fetch_add(frame_draws, Ordering::Relaxed);
+        }
         // Page faults during this frame (one cheap call a frame), for a
         // long hitch's line.
         let frame_faults = crate::memline::note_frame();
@@ -16671,6 +16740,7 @@ impl Host {
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {
             tracing::warn!(format = desc.Format.0, "present: a picture of this format cannot be presented");
+            let _ = crate::reflex::observe_present(title_token, false);
             return None;
         };
         // The planes laid over the first, each with the format it is read
@@ -16711,6 +16781,7 @@ impl Host {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
+                    let _ = crate::reflex::observe_present(title_token, false);
                     return None;
                 }
             };
@@ -16780,6 +16851,7 @@ impl Host {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    let _ = crate::reflex::observe_present(title_token, false);
                     return None;
                 }
             }
@@ -16789,17 +16861,19 @@ impl Host {
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
+        let dlssfg_gameplay = crate::reflex::is_gameplay_origin(title_token);
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, title_token);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, dlssfg_gameplay);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                let _ = crate::reflex::observe_present(title_token, false);
                 return None;
             };
             // Sent ahead ([`late`]) unless the frame is to be
@@ -16960,7 +17034,7 @@ impl Host {
                     let _sl_sync = crate::streamline::present_sync();
                     p.swap_chain.Present(sync_interval, flags)
                 };
-                crate::reflex::observe_present(title_token, present_hr.0 == 0);
+                let is_gameplay = crate::reflex::observe_present(title_token, present_hr.0 == 0);
                 if let Some(token) = reflex {
                     crate::reflex::present_end(token);
                 }
@@ -16975,8 +17049,8 @@ impl Host {
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
+                p.meter.frame(p.hwnd, is_gameplay);
             }
-            p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -19900,16 +19974,40 @@ mod mips_retire_batch_tests {
                 "latency_present_failures",
                 "latency_unmatched",
                 "latency_post_overflow",
+                "latency_non_gameplay",
                 "gameplay_intervals",
                 "gameplay_fps_avg_milli",
                 "gameplay_fps_med_milli",
                 "gameplay_fps_low1_milli",
                 "gameplay_fps_low01_milli",
                 "gameplay_over100ms",
+                "gameplay_severe_hitches",
+                "gameplay_over250ms",
+                "gameplay_frames",
+                "gameplay_prep_us_avg",
+                "gameplay_thin_wait_us_avg",
+                "gameplay_heapfeed_us_avg",
+                "gameplay_gpu_wait_us_avg",
+                "gameplay_draws_avg",
+                "gameplay_card_frame_us_avg",
+                "gameplay_card_frame_us_most",
+                "gameplay_cpu_readings",
+                "gameplay_cpu_busy_avg_pct",
+                "gameplay_cpu_saturated_pct",
+                "gameplay_dstorage_reads",
+                "gameplay_dstorage_blocked_reads",
+                "gameplay_dstorage_blocked_reads_late",
                 "frame_generation_slow_pauses",
                 "frame_generation_late_pauses",
                 "frame_generation_count_switches",
                 "frame_generation_auto_held",
+                "frame_generation_requested_x",
+                "frame_generation_advertised_x",
+                "frame_generation_effective_x",
+                "frame_generation_min_base_fps",
+                "frame_generation_gate_reason",
+                "frame_generation_capped_frames",
+                "frame_generation_paused_base_frames",
                 "dlss_feature_make_most_ms",
                 "dlss_early_made",
                 "dlss_early_used",
@@ -19991,6 +20089,11 @@ mod mips_retire_batch_tests {
                 "heap_direct_ranges",
                 "heap_direct_bytes",
                 "heap_direct_batches",
+                "heap_direct_route",
+                "heap_direct_reject_unflushed",
+                "heap_direct_reject_inflight",
+                "heap_direct_reject_stripe",
+                "heap_dirty_deferred",
                 "heap_tail_joins",
                 "heap_tail_bytes_saved",
                 "heap_snapshot_expanded",

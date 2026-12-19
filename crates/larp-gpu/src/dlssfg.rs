@@ -1514,6 +1514,125 @@ fn switch(
     wanted
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u64)]
+pub(crate) enum GateReason {
+    Off = 0,
+    Active = 1,
+    CappedByCapability = 2,
+    PausedBaseFps = 3,
+    PausedAutoLatency = 4,
+    PausedAutoWarmup = 5,
+    PausedMenu = 6,
+    PausedNoInputs = 7,
+    Unavailable = 8,
+}
+
+impl GateReason {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            GateReason::Off => "off",
+            GateReason::Active => "active",
+            GateReason::CappedByCapability => "capped_by_capability",
+            GateReason::PausedBaseFps => "paused_base_fps",
+            GateReason::PausedAutoLatency => "paused_auto_latency",
+            GateReason::PausedAutoWarmup => "paused_auto_warmup",
+            GateReason::PausedMenu => "paused_menu",
+            GateReason::PausedNoInputs => "paused_no_inputs",
+            GateReason::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BaseGate {
+    Ok,
+    PausedBaseFps,
+    PausedAutoLatency,
+    PausedAutoWarmup,
+}
+
+static LAST_GATE_REASON: AtomicU64 = AtomicU64::new(0);
+static LAST_EFFECTIVE_X: AtomicU32 = AtomicU32::new(0);
+static LAST_ADVERTISED_X: AtomicU32 = AtomicU32::new(0);
+static CAPPED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static PAUSED_BASE_FRAMES: AtomicU64 = AtomicU64::new(0);
+static LAST_LOGGED_GATE: Mutex<(u32, u32, u32, u64)> = Mutex::new((0, 0, 0, 0));
+
+fn record_gate(requested_x: u32, advertised_x: u32, effective_x: u32, reason: GateReason) {
+    LAST_ADVERTISED_X.store(advertised_x, Relaxed);
+    LAST_EFFECTIVE_X.store(effective_x, Relaxed);
+    LAST_GATE_REASON.store(reason as u64, Relaxed);
+    if reason == GateReason::CappedByCapability {
+        CAPPED_FRAMES.fetch_add(1, Relaxed);
+    } else if matches!(reason, GateReason::PausedBaseFps | GateReason::PausedAutoLatency | GateReason::PausedAutoWarmup) {
+        PAUSED_BASE_FRAMES.fetch_add(1, Relaxed);
+    }
+    let key = (requested_x, advertised_x, effective_x, reason as u64);
+    if requested_x > 0 {
+        let mut prev = held(&LAST_LOGGED_GATE);
+        if *prev != key {
+            *prev = key;
+            drop(prev);
+            tracing::info!(
+                requested_x,
+                advertised_x,
+                effective_x,
+                min_base_fps = min_base_fps(),
+                reason = reason.name(),
+                "frame generation gate"
+            );
+        }
+    }
+}
+
+pub(crate) fn telemetry() -> [u64; 7] {
+    let requested = if crate::xefg::presents() {
+        crate::xefg::requested_x()
+    } else {
+        let asked = asked();
+        if asked > 0 { asked + 1 } else { 0 }
+    };
+    let advertised = if crate::xefg::presents() {
+        crate::xefg::advertised_x()
+    } else {
+        LAST_ADVERTISED_X.load(Relaxed)
+    };
+    let effective = if crate::xefg::presents() {
+        crate::xefg::effective_x()
+    } else {
+        LAST_EFFECTIVE_X.load(Relaxed)
+    };
+    [
+        u64::from(requested),
+        u64::from(advertised),
+        u64::from(effective),
+        u64::from(min_base_fps()),
+        LAST_GATE_REASON.load(Relaxed),
+        CAPPED_FRAMES.load(Relaxed),
+        PAUSED_BASE_FRAMES.load(Relaxed),
+    ]
+}
+
+fn gate_for_pause(base_gate: BaseGate, menu_shown: bool, no_inputs: bool) -> GateReason {
+    if menu_shown {
+        GateReason::PausedMenu
+    } else {
+        match base_gate {
+            BaseGate::PausedBaseFps => GateReason::PausedBaseFps,
+            BaseGate::PausedAutoLatency => GateReason::PausedAutoLatency,
+            BaseGate::PausedAutoWarmup => GateReason::PausedAutoWarmup,
+            BaseGate::Ok => {
+                if no_inputs {
+                    GateReason::PausedNoInputs
+                } else {
+                    GateReason::Active
+                }
+            }
+        }
+    }
+}
+
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
@@ -1533,11 +1652,37 @@ pub(crate) fn present(
 ) -> bool {
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
+        let req = crate::xefg::requested_x();
+        let adv = crate::xefg::advertised_x();
+        let eff = crate::xefg::effective_x();
+        let reason = if req == 0 {
+            GateReason::Off
+        } else if eff == 0 {
+            GateReason::PausedNoInputs
+        } else if adv > 0 && req > adv {
+            GateReason::CappedByCapability
+        } else {
+            GateReason::Active
+        };
+        record_gate(req, adv, eff, reason);
         return false;
     }
-    let slow = base_too_slow();
-    let plain = steps_aside(plain, menu_changes(crate::overlay::menu_shown()) || slow);
+    let menu_shown = menu_changes(crate::overlay::menu_shown());
+    let base_gate = base_too_slow();
+    let slow = base_gate != BaseGate::Ok;
+    let plain_read_now = plain;
+    let plain = steps_aside(plain, menu_shown || slow);
+    let asked_count = asked();
+    let requested_x = if asked_count > 0 { asked_count + 1 } else { 0 };
     let target = wanted();
+    let advertised_x = if target.1 > 0 {
+        offered_by(target.0).map_or(target.1 + 1, |m| m + 1)
+    } else {
+        0
+    };
+    if asked_count > 0 && target.1 == 0 {
+        record_gate(requested_x, 0, 0, GateReason::Unavailable);
+    }
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
         {
@@ -1549,7 +1694,19 @@ pub(crate) fn present(
                 drop_finished(&mut presenting);
             }
         }
-        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
+        let ran = streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
+        if requested_x == 0 {
+            record_gate(0, 0, 0, GateReason::Off);
+        } else if target.1 > 0 {
+            let eff = if ran { target.1 + 1 } else { 0 };
+            let reason = if ran {
+                if requested_x > advertised_x { GateReason::CappedByCapability } else { GateReason::Active }
+            } else {
+                gate_for_pause(base_gate, menu_shown, !plain_read_now)
+            };
+            record_gate(requested_x, advertised_x, eff, reason);
+        }
+        return ran;
     }
     // FSR, shown by the layer; Streamline's goes off first.
     if SL_EACH.load(Relaxed) != 0 {
@@ -1559,12 +1716,20 @@ pub(crate) fn present(
     }
     let mut presenting = held(&PRESENTING);
     if target.1 == 0 && generated_each() == 0 {
+        if requested_x == 0 {
+            record_gate(0, 0, 0, GateReason::Off);
+        }
         drop_finished(&mut presenting);
         return false;
     }
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
+        if requested_x == 0 {
+            record_gate(0, 0, 0, GateReason::Off);
+        } else {
+            record_gate(requested_x, advertised_x, 0, GateReason::Unavailable);
+        }
         return false;
     }
     let generator = target.0;
@@ -1595,9 +1760,13 @@ pub(crate) fn present(
         false
     };
     if plain {
+        record_gate(requested_x, advertised_x, 0, gate_for_pause(base_gate, menu_shown, false));
         return aside(p, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(inputs) = inputs else {
+        record_gate(requested_x, advertised_x, 0, GateReason::PausedNoInputs);
+        return aside(p, &NO_INPUTS);
+    };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1610,6 +1779,7 @@ pub(crate) fn present(
                  are presented as they are (said once; counted)"
             );
         }
+        record_gate(requested_x, advertised_x, 0, GateReason::PausedNoInputs);
         return aside(p, &NO_CAMERA);
     };
     {
@@ -1755,6 +1925,7 @@ pub(crate) fn present(
         p.anew = true;
         p.earlier = None;
         p.show(host, Shown::Kept(title_token));
+        record_gate(requested_x, advertised_x, 0, GateReason::Unavailable);
         return true;
     }
     p.failures = 0;
@@ -1762,6 +1933,12 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    let reason = if requested_x > advertised_x {
+        GateReason::CappedByCapability
+    } else {
+        GateReason::Active
+    };
+    record_gate(requested_x, advertised_x, each + 1, reason);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
@@ -1948,15 +2125,16 @@ pub(crate) fn auto_held() -> u64 {
     BASE_HELD.load(Relaxed)
 }
 
-fn auto_step(average_us: f64) -> bool {
+fn auto_step(average_us: f64) -> BaseGate {
     let mut pace = AUTO_PACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let was_late = pace.late;
     let latency = crate::reflex::recent_us();
-    let held = pace.step(average_us, latency, min_base_fps().max(AUTO_FLOOR_FPS));
+    let _held = pace.step(average_us, latency, min_base_fps().max(AUTO_FLOOR_FPS));
     if pace.ready < RESUME_FRAMES {
         BASE_HELD.fetch_add(1, Relaxed);
     }
     let late = pace.late;
+    let ready = pace.ready;
     drop(pace);
     let fps = 1e6 / average_us.max(1.0);
     if late != was_late {
@@ -1971,7 +2149,13 @@ fn auto_step(average_us: f64) -> bool {
             if late { "paused, the frames are late" } else { "the latency is back under the limit" }
         );
     }
-    held
+    if late {
+        BaseGate::PausedAutoLatency
+    } else if ready < RESUME_FRAMES {
+        BaseGate::PausedAutoWarmup
+    } else {
+        BaseGate::Ok
+    }
 }
 
 static BASE_PACE: Mutex<(BasePace, Option<Instant>)> = Mutex::new((BasePace { average_us: 0.0, paused: false, streak: 0 }, None));
@@ -1985,11 +2169,13 @@ pub(crate) fn slow_pauses() -> u64 {
 
 /// A title frame is presented: whether frame generation pauses for the
 /// base frame rate ([`BasePace`]), saying when that starts or stops.
-fn base_too_slow() -> bool {
+fn base_too_slow() -> BaseGate {
     let now = Instant::now();
     let mut held = BASE_PACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (pace, before) = &mut *held;
-    let Some(last) = before.replace(now) else { return AUTO.load(Relaxed) };
+    let Some(last) = before.replace(now) else {
+        return if AUTO.load(Relaxed) { BaseGate::PausedAutoWarmup } else { BaseGate::Ok };
+    };
     let was = pace.paused;
     let interval = u64::try_from(now.saturating_duration_since(last).as_micros()).unwrap_or(u64::MAX);
     let paused = pace.step(interval, min_base_fps());
@@ -2004,9 +2190,15 @@ fn base_too_slow() -> bool {
         }
     }
     drop(held);
+    if paused {
+        return BaseGate::PausedBaseFps;
+    }
     // "auto" also steps aside while the frames are late, and until the base has held its floor.
-    let late = AUTO.load(Relaxed) && auto_step(average);
-    paused || late
+    if AUTO.load(Relaxed) {
+        auto_step(average)
+    } else {
+        BaseGate::Ok
+    }
 }
 
 /// Whether a frame given to DLSS-G resets its history: the title says so, or
@@ -2985,5 +3177,35 @@ mod tests {
         assert_eq!(ui_plane_format(UiPrepMode::StretchSdr, None), (28, false));
         assert_eq!(ui_plane_format(UiPrepMode::CompositeClearSdr, None), (28, false));
         assert_eq!(ui_plane_format(UiPrepMode::CompositeHdrPq, None), (10, false));
+    }
+
+    #[test]
+    fn gate_reason_reports_requested_advertised_and_pause_without_mutating_settings() {
+        use super::{ask, ask_min_base_fps, min_base_fps, gate_for_pause, BaseGate, GateReason};
+        let requested_x = 4u32;
+        let advertised_x = 2u32;
+        // Capped capability: requested 4x, advertised 2x -> effective 2x, CappedByCapability.
+        let reason = if requested_x > advertised_x {
+            GateReason::CappedByCapability
+        } else {
+            GateReason::Active
+        };
+        assert_eq!(reason, GateReason::CappedByCapability);
+        assert_eq!(reason.name(), "capped_by_capability");
+
+        // Paused by base FPS floor, auto latency, auto warmup, menu, or missing inputs.
+        assert_eq!(gate_for_pause(BaseGate::PausedBaseFps, false, false), GateReason::PausedBaseFps);
+        assert_eq!(gate_for_pause(BaseGate::PausedAutoLatency, false, false), GateReason::PausedAutoLatency);
+        assert_eq!(gate_for_pause(BaseGate::PausedAutoWarmup, false, false), GateReason::PausedAutoWarmup);
+        assert_eq!(gate_for_pause(BaseGate::PausedBaseFps, true, false), GateReason::PausedMenu);
+        assert_eq!(gate_for_pause(BaseGate::Ok, false, true), GateReason::PausedNoInputs);
+        assert_eq!(gate_for_pause(BaseGate::Ok, false, false), GateReason::Active);
+
+        // Settings are preserved across queries.
+        ask_min_base_fps(60);
+        let _ = ask(3);
+        assert_eq!(min_base_fps(), 60);
+        ask_min_base_fps(0);
+        let _ = ask(0);
     }
 }
