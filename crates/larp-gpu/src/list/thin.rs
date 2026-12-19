@@ -1019,6 +1019,7 @@ impl Inner {
         }
     }
 
+    #[cfg(test)]
     fn boost_worker(&self) -> Option<crate::deadline::Loan> {
         self.worker.as_ref()?.waiting()
     }
@@ -1055,6 +1056,23 @@ impl Drop for WaiterGuard<'_> {
                 READY_QUEUES.push(self.0.clone());
             }
         }
+    }
+}
+
+/// RAII guard for a thread observing a [`Recording`] without requesting a
+/// worker handoff (for example, while `REWRITING` forbids inline stealing).
+struct ObserverGuard<'a>(&'a Recording);
+
+impl<'a> ObserverGuard<'a> {
+    fn new(rec: &'a Recording) -> Self {
+        rec.observers.fetch_add(1, AcqRel);
+        Self(rec)
+    }
+}
+
+impl Drop for ObserverGuard<'_> {
+    fn drop(&mut self) {
+        self.0.observers.fetch_sub(1, AcqRel);
     }
 }
 
@@ -1258,17 +1276,8 @@ impl Recording {
             return;
         }
         // A rewriter can observe progress but must never request a handoff.
-        struct Observer<'a>(&'a Recording);
-        impl Drop for Observer<'_> {
-            fn drop(&mut self) {
-                self.0.observers.fetch_sub(1, AcqRel);
-            }
-        }
         let rewrite = REWRITING.get();
-        let _observer = rewrite.then(|| {
-            self.observers.fetch_add(1, AcqRel);
-            Observer(self)
-        });
+        let _observer = rewrite.then(|| ObserverGuard::new(self));
         let _waiter = (!rewrite).then(|| WaiterGuard::new(self));
         let timeout = std::time::Duration::from_millis(if event_wait() { 8 } else { 1 });
         while !finished() {
@@ -1763,13 +1772,61 @@ impl BatchProgress {
     }
 }
 
+const SUBMISSION_SCRATCH_CAP: usize = 2048;
+
+#[derive(Default)]
+struct SubmissionScratch {
+    slots: Vec<(Option<Arc<Recording>>, This, Option<Box<program::Key>>)>,
+    pending: Vec<Arc<Recording>>,
+    promoted: Vec<Arc<Recording>>,
+    progress: Option<Arc<BatchProgress>>,
+}
+
+thread_local! {
+    static SUBMISSION_SCRATCH: std::cell::RefCell<SubmissionScratch> = Default::default();
+}
+
+impl SubmissionScratch {
+    fn take() -> Self {
+        SUBMISSION_SCRATCH.take()
+    }
+
+    fn restore(mut self, pressed: bool) {
+        self.slots.clear();
+        self.pending.clear();
+        self.promoted.clear();
+        if self.progress.as_ref().is_some_and(|p| Arc::strong_count(p) != 1) {
+            self.progress = None;
+        }
+        if pressed {
+            SUBMISSION_SCRATCH.set(Self::default());
+            return;
+        }
+        let max_cap = self.slots.capacity().max(self.pending.capacity()).max(self.promoted.capacity());
+        if max_cap <= SUBMISSION_SCRATCH_CAP {
+            SUBMISSION_SCRATCH.set(self);
+        }
+    }
+}
+
+#[cfg(test)]
 fn drain_submission(
     pending: &mut Vec<Arc<Recording>>,
     queues: &ReadyQueues,
     batch_park: bool,
-    mut exec: impl FnMut(This, &[u64], &AtomicBool) -> (u64, bool),
+    exec: impl FnMut(This, &[u64], &AtomicBool) -> (u64, bool),
 ) {
     let mut progress = None;
+    drain_submission_with_progress(pending, queues, batch_park, &mut progress, exec);
+}
+
+fn drain_submission_with_progress(
+    pending: &mut Vec<Arc<Recording>>,
+    queues: &ReadyQueues,
+    batch_park: bool,
+    progress: &mut Option<Arc<BatchProgress>>,
+    mut exec: impl FnMut(This, &[u64], &AtomicBool) -> (u64, bool),
+) {
     let mut steal_cursor = 0usize;
     loop {
         pending.retain(|r| !r.done());
@@ -1785,7 +1842,8 @@ fn drain_submission(
             progress.get_or_insert_with(|| Arc::new(BatchProgress::default())).wait(pending);
             continue;
         }
-        if !REWRITING.get() {
+        let rewrite = REWRITING.get();
+        if !rewrite {
             let mut helped = false;
             for _ in 0..queues.shard_count() {
                 let Some(other) = queues.pop_or_steal(steal_cursor) else {
@@ -1802,15 +1860,45 @@ fn drain_submission(
             }
         }
         let target = &pending[0];
-        let _waiter = WaiterGuard::new(target);
-        let inner = held(&target.inner);
-        if !target.done() && (REWRITING.get() || inner.active || inner.chunks.is_empty()) {
-            let _loan = inner.boost_worker();
-            let park = std::time::Instant::now();
-            let res = target.moved.wait_timeout(inner, std::time::Duration::from_micros(500));
-            let timed_out = res.as_ref().is_ok_and(|(_, state)| state.timed_out());
-            drop(res);
-            crate::framehistory::recording_wait(park.elapsed(), timed_out);
+        let _observer = rewrite.then(|| ObserverGuard::new(target));
+        let _waiter = (!rewrite).then(|| WaiterGuard::new(target));
+        let mut inner = held(&target.inner);
+        if !target.done() && (rewrite || inner.active || inner.chunks.is_empty()) {
+            let epoch = inner.owner_epoch;
+            let loan = if let Some(worker) = inner.worker.clone() {
+                drop(inner);
+                let loan = worker.waiting();
+                inner = held(&target.inner);
+                loan
+            } else {
+                None
+            };
+            let parked = if !target.done()
+                && inner.owner_epoch == epoch
+                && (rewrite || inner.active || inner.chunks.is_empty())
+            {
+                let park = std::time::Instant::now();
+                let timeout = if event_wait() && pending.len() == 1 {
+                    std::time::Duration::from_millis(8)
+                } else {
+                    std::time::Duration::from_micros(500)
+                };
+                let res = target.moved.wait_timeout_while(inner, timeout, |state| {
+                    !target.done()
+                        && state.owner_epoch == epoch
+                        && (rewrite || state.active || state.chunks.is_empty())
+                });
+                let timed_out = res.as_ref().is_ok_and(|(_, state)| state.timed_out());
+                drop(res);
+                Some((park.elapsed(), timed_out))
+            } else {
+                drop(inner);
+                None
+            };
+            drop(loan);
+            if let Some((elapsed, timed_out)) = parked {
+                crate::framehistory::recording_wait(elapsed, timed_out);
+            }
         }
     }
 }
@@ -1825,21 +1913,12 @@ fn drain_submission(
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This], can_detach: bool) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
-    #[derive(Default)]
-    struct Scratch {
-        slots: Vec<(Option<Arc<Recording>>, This, Option<Box<program::Key>>)>,
-        pending: Vec<Arc<Recording>>,
-        promoted: Vec<Arc<Recording>>,
-    }
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<Scratch> = Default::default();
-    }
     // Take ownership across translation so nested submissions are independent.
-    let Scratch { mut slots, mut pending, mut promoted } = SCRATCH.take();
-    slots.reserve(lists.len());
+    let mut scratch = SubmissionScratch::take();
+    scratch.slots.reserve(lists.len());
     for (index, &l) in lists.iter().enumerate() {
         if !is_front(l) {
-            slots.push((None, l, None));
+            scratch.slots.push((None, l, None));
             continue;
         }
         let front = front(l);
@@ -1851,27 +1930,33 @@ pub(crate) fn submitted(lists: &[This], can_detach: bool) -> Vec<This> {
                 && !lists[..index].contains(&l) && !lists[index + 1..].contains(&l);
             let program = front.prepare_submit(&recording, single);
             if !recording.done() {
-                pending.push(recording.clone());
+                scratch.pending.push(recording.clone());
             }
-            slots.push((Some(recording), std::ptr::null(), program));
+            scratch.slots.push((Some(recording), std::ptr::null(), program));
         }
     }
-    if !pending.is_empty() {
+    if !scratch.pending.is_empty() {
         let _prep = crate::governor::recording_prep();
         // Promote every queued recording in this blocking submission from worker
         // shards into the front of `urgent` (preserving batch order) so workers
         // focus on this submission first while the submitting thread steals
         // chunks inline.
-        READY_QUEUES.promote_batch(&pending, &mut promoted);
-        promoted.clear();
+        READY_QUEUES.promote_batch(&scratch.pending, &mut scratch.promoted);
+        scratch.promoted.clear();
 
         static BATCH_PARK: OnceLock<bool> = OnceLock::new();
         let batch_park = *BATCH_PARK.get_or_init(|| crate::enabled_by_default("DAIRI_THIN_BATCH_PARK"));
-        drain_submission(&mut pending, &READY_QUEUES, batch_park, translate);
+        drain_submission_with_progress(
+            &mut scratch.pending,
+            &READY_QUEUES,
+            batch_park,
+            &mut scratch.progress,
+            translate,
+        );
     }
 
-    let mut final_out = Vec::with_capacity(slots.len());
-    for (slot, direct, program) in slots.drain(..) {
+    let mut final_out = Vec::with_capacity(scratch.slots.len());
+    for (slot, direct, program) in scratch.slots.drain(..) {
         match slot {
             None => final_out.push(direct),
             Some(recording) => {
@@ -1886,12 +1971,8 @@ pub(crate) fn submitted(lists: &[This], can_detach: bool) -> Vec<This> {
         }
     }
     // Never retain a pathological submission or live recording references.
-    debug_assert!(pending.is_empty() && promoted.is_empty());
-    if !crate::pressure::pressed() && slots.capacity().max(pending.capacity()).max(promoted.capacity()) <= 2048 {
-        SCRATCH.set(Scratch { slots, pending, promoted });
-    } else {
-        SCRATCH.set(Scratch::default());
-    }
+    debug_assert!(scratch.pending.is_empty() && scratch.promoted.is_empty());
+    scratch.restore(crate::pressure::pressed());
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, thin_t0.elapsed().as_micros() as u64);
     final_out
 }
@@ -2898,6 +2979,136 @@ mod submission_tests {
         assert!(rec.done());
         assert_eq!(rec.waiters.load(Acquire), 0);
         assert_eq!(rec.observers.load(Acquire), 0);
+    }
+
+    #[test]
+    fn d_axis_legacy_drain_rewrite_observes_without_baton_and_transfers_loan() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let rec = recording(&[1, 2]);
+        let queues = ReadyQueues::new();
+        let (owner, owners) = mpsc::channel();
+        let (next, go) = mpsc::channel();
+        let (first_finish, first_done) = mpsc::channel::<()>();
+        let (finish, done) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let first_rec = &rec;
+            let first_owner = owner.clone();
+            scope.spawn(move || {
+                assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }, 0);
+                let producer = crate::deadline::Producer::register().unwrap();
+                first_rec.run_from_worker_with(true, |_, words, _| {
+                    assert_eq!(words, [1]);
+                    first_owner.send(producer.clone()).unwrap();
+                    go.recv_timeout(Duration::from_secs(3)).unwrap();
+                    // Legacy rewrite observer must NOT have registered a waiter baton.
+                    assert_eq!(first_rec.waiters.load(Acquire), 0);
+                    assert_eq!(first_rec.observers.load(Acquire), 1);
+                    // Simulate a separate normal waiter so worker yields after chunk 1.
+                    first_rec.waiters.fetch_add(1, AcqRel);
+                    (1, false)
+                });
+                first_rec.waiters.fetch_sub(1, AcqRel);
+                first_owner.send(producer).unwrap();
+                first_done.recv_timeout(Duration::from_secs(3)).unwrap();
+            });
+            let first = owners.recv_timeout(Duration::from_secs(3)).unwrap();
+            let drain_rec = Arc::clone(&rec);
+            let drain_queues = &queues;
+            scope.spawn(move || {
+                REWRITING.set(true);
+                let mut pending = vec![drain_rec];
+                drain_submission(&mut pending, drain_queues, false, |_, _, _| {
+                    panic!("legacy rewrite drain must not steal work");
+                });
+                REWRITING.set(false);
+                assert!(pending.is_empty());
+            });
+            let await_priority = |producer: &crate::deadline::Producer, priority| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while producer.priority() != priority {
+                    assert!(Instant::now() < deadline, "producer priority never changed");
+                    std::thread::yield_now();
+                }
+            };
+            await_priority(&first, THREAD_PRIORITY_ABOVE_NORMAL);
+            next.send(()).unwrap();
+            owners.recv_timeout(Duration::from_secs(3)).unwrap();
+            await_priority(&first, THREAD_PRIORITY_NORMAL);
+            first_finish.send(()).unwrap();
+            let second_rec = &rec;
+            scope.spawn(move || {
+                assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }, 0);
+                let producer = crate::deadline::Producer::register().unwrap();
+                second_rec.run_from_worker_with(false, |_, words, _| {
+                    assert_eq!(words, [2]);
+                    owner.send(producer.clone()).unwrap();
+                    done.recv_timeout(Duration::from_secs(3)).unwrap();
+                    (1, true)
+                });
+                owner.send(producer).unwrap();
+                done.recv_timeout(Duration::from_secs(3)).unwrap();
+            });
+            let second = owners.recv_timeout(Duration::from_secs(3)).unwrap();
+            await_priority(&second, THREAD_PRIORITY_ABOVE_NORMAL);
+            finish.send(()).unwrap();
+            owners.recv_timeout(Duration::from_secs(3)).unwrap();
+            await_priority(&second, THREAD_PRIORITY_NORMAL);
+            finish.send(()).unwrap();
+        });
+        assert!(rec.done());
+        assert_eq!(rec.waiters.load(Acquire), 0);
+        assert_eq!(rec.observers.load(Acquire), 0);
+    }
+
+    #[test]
+    fn d_axis_submission_scratch_reuses_and_bounds_tls() {
+        // Start clean on this thread.
+        SubmissionScratch::take().restore(true);
+
+        let mut first = SubmissionScratch::take();
+        first.slots.reserve(32);
+        first.pending.reserve(16);
+        first.promoted.reserve(8);
+        let progress = Arc::new(BatchProgress::default());
+        let progress_ptr = Arc::as_ptr(&progress);
+        first.progress = Some(progress);
+        let slots_ptr = first.slots.as_ptr();
+        first.restore(false);
+
+        // Consecutive submission reuses both vector allocations and BatchProgress.
+        let mut reused = SubmissionScratch::take();
+        assert_eq!(reused.slots.as_ptr(), slots_ptr);
+        assert!(reused.slots.capacity() >= 32);
+        assert!(reused.pending.capacity() >= 16);
+        assert!(reused.promoted.capacity() >= 8);
+        assert_eq!(reused.progress.as_ref().map(Arc::as_ptr), Some(progress_ptr));
+
+        // Nested take gets an independent scratch; oversized outer drop must not clobber it.
+        let mut nested = SubmissionScratch::take();
+        assert_eq!(nested.slots.capacity(), 0);
+        nested.slots.reserve(16);
+        let nested_ptr = nested.slots.as_ptr();
+        nested.restore(false);
+
+        reused.slots.reserve(SUBMISSION_SCRATCH_CAP + 1);
+        reused.restore(false);
+        let kept_nested = SubmissionScratch::take();
+        assert_eq!(kept_nested.slots.as_ptr(), nested_ptr);
+        assert!(kept_nested.slots.capacity() <= SUBMISSION_SCRATCH_CAP);
+
+        // Pressure clears both the returning scratch and anything resident in TLS.
+        kept_nested.restore(false);
+        let mut temp = SubmissionScratch::take();
+        temp.pending.push(recording(&[1]));
+        temp.restore(true);
+        let after_pressure = SubmissionScratch::take();
+        assert_eq!(after_pressure.slots.capacity(), 0);
+        assert_eq!(after_pressure.pending.capacity(), 0);
+        assert_eq!(after_pressure.promoted.capacity(), 0);
+        assert!(after_pressure.progress.is_none());
+        after_pressure.restore(true);
     }
 
     #[test]
