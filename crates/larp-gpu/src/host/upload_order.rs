@@ -63,7 +63,7 @@ pub(crate) fn prove(device: ID3D12Device) {
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             ..buffer
         };
-        for deferred in [false, true] {
+        for (deferred, mip) in [(false, false), (true, false), (false, true), (true, true)] {
             let gate: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let mut keep = Vec::new();
             let mut collisions = Vec::new();
@@ -163,13 +163,14 @@ pub(crate) fn prove(device: ID3D12Device) {
                 if index == 1 {
                     host.queues[GRAPHICS].Wait(&gate, 1).unwrap();
                 }
-                host.texture_fences
-                    .lock()
-                    .unwrap()
-                    .record([key].into_iter());
-                host.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |t| {
-                    t.registry_textures.contains(&key)
-                });
+                if mip {
+                    host.mip_dependencies(std::iter::once(&texture));
+                } else {
+                    host.texture_fences.lock().unwrap().record([key].into_iter());
+                    host.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |t| {
+                        t.registry_textures.contains(&key)
+                    });
+                }
                 if deferred {
                     let pending = host.tex_sends_made.swap(false, Ordering::Relaxed);
                     let (group, end) = host
@@ -194,16 +195,35 @@ pub(crate) fn prove(device: ID3D12Device) {
                 inputs.push(words);
                 outputs.push(output);
             }
-            let mut reader = Touch::default();
-            reader.registry_textures.insert(keys[0]);
+            let staged = |resource: Option<&ID3D12Resource>| {
+                let mut list = Deferred::default();
+                list.registry_read(resource);
+                let mut t = Touch::default();
+                list.collect_registry(&mut t);
+                t
+            };
+            let alias = keep[0].0.clone();
+            let reader = staged(Some(&alias));
             host.compute_lists(&reader, 0, 0, false);
             let first = host
                 .send_lists(&mut submitted, COMPUTE, &reads[..1], None)
                 .unwrap();
             let independent = reached(&host.fences[COMPUTE], first);
-            reader.registry_textures.clear();
-            reader.registry_textures.insert(keys[1]);
-            host.compute_lists(&reader, 0, 0, false);
+            let reader_b = staged(Some(&keep[1].0));
+            let unknown = staged(None);
+            let indexed = Touch { indexed_textures: true, ..Default::default() };
+            for t in [&unknown, &indexed] {
+                assert_eq!(host.texture_fences.lock().unwrap().required(t, marks[1]), marks[1]);
+            }
+            host.compute_lists(&reader_b, 0, 0, false);
+            // Reverse direction uses the same selector as graphics_send.
+            let matches = |t: &Touch| t.names_mip(std::iter::once(&keep[0].0));
+            let flights = [(1, Some(&reader)), (2, Some(&reader_b))];
+            assert_eq!(Host::texture_dependency(&flights, 0, matches), Some((1, true)));
+            assert_eq!(Host::texture_dependency(&flights, 1, matches), None);
+            for t in [&unknown, &indexed] {
+                assert_eq!(Host::texture_dependency(&[(2, Some(t))], 0, matches), Some((2, false)));
+            }
             let ordered = host.waited.lock().unwrap()[COMPUTE];
             let last = host
                 .send_lists(&mut submitted, COMPUTE, &reads[1..], None)

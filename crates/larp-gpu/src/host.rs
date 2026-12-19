@@ -5040,6 +5040,19 @@ impl Drop for ExpandedHeapRefreshes<'_> {
 }
 
 impl Deferred {
+    fn registry_read(&mut self, resource: Option<&ID3D12Resource>) {
+        if let Some(resource) = resource {
+            self.registry_textures.insert(resource.as_raw() as usize);
+        } else {
+            self.registry_unknown = true;
+        }
+    }
+
+    fn collect_registry(&self, touch: &mut Touch) {
+        touch.registry_textures.extend(self.registry_textures.iter().copied());
+        touch.registry_unknown |= self.registry_unknown;
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -5736,6 +5749,10 @@ struct Touch {
 }
 
 impl Touch {
+    fn names_mip<'a>(&self, mut textures: impl Iterator<Item = &'a ID3D12Resource>) -> bool {
+        textures.any(|r| self.registry_textures.contains(&(r.as_raw() as usize)))
+    }
+
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.
@@ -5759,8 +5776,7 @@ impl Touch {
             }
             {
                 let deferred = list.deferred();
-                t.registry_textures.extend(deferred.registry_textures.iter().copied());
-                t.registry_unknown |= deferred.registry_unknown;
+                deferred.collect_registry(&mut t);
                 for step in &deferred.copies {
                     match step {
                         Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
@@ -5934,8 +5950,6 @@ const TEXTURE_SLOTS: usize = 2048;
 struct TextureFences {
     slots: Box<[u64]>,
     pending: [u64; TEXTURE_SLOTS / 64],
-    wildcard: u64,
-    pending_all: bool,
 }
 
 impl Default for TextureFences {
@@ -5943,8 +5957,6 @@ impl Default for TextureFences {
         Self {
             slots: vec![0; TEXTURE_SLOTS].into_boxed_slice(),
             pending: [0; TEXTURE_SLOTS / 64],
-            wildcard: 0,
-            pending_all: false,
         }
     }
 }
@@ -5962,9 +5974,6 @@ impl TextureFences {
     }
 
     fn publish(&mut self, fence: u64) {
-        if std::mem::take(&mut self.pending_all) {
-            self.wildcard = fence;
-        }
         for (i, word) in self.pending.iter_mut().enumerate() {
             let mut bits = std::mem::take(word);
             while bits != 0 {
@@ -5981,7 +5990,7 @@ impl TextureFences {
         if c.textures.is_empty() && c.registry_textures.is_empty() {
             return 0;
         }
-        let mut need = self.wildcard;
+        let mut need = 0;
         for &key in c.textures.keys().chain(c.registry_textures.iter()) {
             need = need.max(self.slots[Self::slot(key)]);
             if need == latest {
@@ -9287,11 +9296,6 @@ impl Host {
             }
         }
         let ahead = coalesce.is_none();
-        // Mip copies can be named by private staged views, even without an indexed heap.
-        if texture_fences_enabled() {
-            self.texture_fences.lock().unwrap_or_else(|e| e.into_inner()).pending_all = true;
-        }
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |t| !t.registry_textures.is_empty());
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -9338,6 +9342,10 @@ impl Host {
                 }
             }
         }
+        // Handles can change backing while old staged views survive. Match
+        // the SRV resource, including sources and Shows-only transitions.
+        // Failed resolutions emit no access to that resource.
+        self.mip_dependencies(seen.iter().map(|s| &s.texture));
         let residency_value = crate::residency::required_for(seen.iter().map(|texture| &texture.texture));
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
@@ -11247,17 +11255,7 @@ impl Host {
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
             let live = |fence| fence > waited;
             if scoped_texture_sends() && is_tex {
-                let mut latest = 0;
-                let mut named = false;
-                for (fence, touch) in flights.iter().filter(|(fence, _)| live(*fence)) {
-                    let names = touch.is_none_or(&touches);
-                    let unknown = touch.is_none_or(|t| t.indexed_textures || t.registry_unknown);
-                    if names || unknown {
-                        latest = *fence;
-                        named |= names;
-                    }
-                }
-                return (latest != 0).then_some((latest, named));
+                return Self::texture_dependency(flights, waited, &touches);
             }
             let latest = flights.iter().rev().find(|f| live(f.0))?.0;
             Some((latest, flights.iter().any(|(fence, t)| live(*fence) && t.is_none_or(&touches))))
@@ -11268,6 +11266,34 @@ impl Host {
                 crate::queues::untold_send(kind);
             }
         }
+    }
+
+    fn mip_dependencies<'a>(&self, textures: impl Iterator<Item = &'a ID3D12Resource> + Clone) {
+        let precise = texture_fences_enabled();
+        if precise {
+            self.texture_fences.lock().unwrap_or_else(|e| e.into_inner())
+                .record(textures.clone().map(|r| r.as_raw() as usize));
+        }
+        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |t| {
+            !t.registry_textures.is_empty() && (!precise || t.names_mip(textures.clone()))
+        });
+    }
+
+    fn texture_dependency(
+        flights: &[(u64, Option<&Touch>)],
+        waited: u64,
+        touches: impl Fn(&Touch) -> bool,
+    ) -> Option<(u64, bool)> {
+        let mut latest = 0;
+        let mut named = false;
+        for &(fence, touch) in flights.iter().filter(|(f, _)| *f > waited) {
+            let names = touch.is_none_or(&touches);
+            if names || touch.is_none_or(|t| t.indexed_textures || t.registry_unknown) {
+                latest = fence;
+                named |= names;
+            }
+        }
+        (latest != 0).then_some((latest, named))
     }
 
     fn publish_prelude_sends(&self, marks: &[u64], fence: u64, all: bool, textures: bool) {
@@ -14598,12 +14624,7 @@ impl HostList {
     }
 
     pub(crate) fn registry_texture_read(&self, resource: Option<&ID3D12Resource>) {
-        let mut deferred = self.deferred();
-        if let Some(resource) = resource {
-            deferred.registry_textures.insert(resource.as_raw() as usize);
-        } else {
-            deferred.registry_unknown = true;
-        }
+        self.deferred().registry_read(resource);
     }
 
     pub(crate) fn hold_title_heap(&self, heap: std::sync::Arc<crate::descriptor::host::HostHeap>, reads: bool) {
@@ -19149,7 +19170,7 @@ mod lazy_touch_and_submit_tests {
         c.indexed_textures = false;
         c.registry_textures.insert(48);
         assert_eq!(f.required(&c, 13), 13);
-        f.pending_all = true;
+        f.record([48].into_iter());
         f.publish(19);
         f.record([32].into_iter());
         f.publish(23);
