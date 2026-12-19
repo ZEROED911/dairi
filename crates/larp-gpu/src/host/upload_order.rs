@@ -1,0 +1,228 @@
+use super::*;
+use crate::queues::{COMPUTE, GRAPHICS};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+
+fn reached(fence: &ID3D12Fence, value: u64) -> bool {
+    let start = std::time::Instant::now();
+    // SAFETY: the host owns the fence throughout the poll.
+    while unsafe { fence.GetCompletedValue() } < value {
+        if start.elapsed().as_secs() >= 5 {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    true
+}
+
+pub(crate) fn prove(device: ID3D12Device) {
+    assert!(texture_fences_enabled() && crate::queues::async_compute());
+    let host = create_queues(device.clone(), true).unwrap();
+    let mut submitted = host.submitted.lock().unwrap();
+    let info: ID3D12InfoQueue = device.cast().unwrap();
+    // SAFETY: resources and allocators outlive both queue fences. Each row is
+    // exactly one aligned pitch and each borrowed copy location stays local.
+    unsafe {
+        info.ClearStoredMessages();
+        let make = |heap, desc: &D3D12_RESOURCE_DESC, state| {
+            let mut out: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: heap,
+                        CreationNodeMask: 1,
+                        VisibleNodeMask: 1,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    desc,
+                    state,
+                    None,
+                    &mut out,
+                )
+                .unwrap();
+            out.unwrap()
+        };
+        let buffer = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let image = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 16,
+            Format: DXGI_FORMAT_R32_UINT,
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..buffer
+        };
+        for deferred in [false, true] {
+            let gate: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut keep = Vec::new();
+            let mut collisions = Vec::new();
+            let tail_alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let tail: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &tail_alloc, None)
+                .unwrap();
+            tail.Close().unwrap();
+            let mut inputs = Vec::new();
+            let mut outputs = Vec::new();
+            let mut keys = Vec::new();
+            let mut reads = Vec::new();
+            let mut marks = Vec::new();
+            for index in 0..2 {
+                // A collision intentionally serializes both uploads. Keep rejected
+                // allocations alive so this independence test gets distinct slots.
+                let texture = (0..16)
+                    .find_map(|_| {
+                        let candidate =
+                            make(D3D12_HEAP_TYPE_DEFAULT, &image, D3D12_RESOURCE_STATE_COMMON);
+                        if index == 1
+                            && TextureFences::slot(keys[0])
+                                == TextureFences::slot(candidate.as_raw() as usize)
+                        {
+                            collisions.push(candidate);
+                            None
+                        } else {
+                            Some(candidate)
+                        }
+                    })
+                    .expect("two independent texture slots");
+                let upload = make(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    &buffer,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let output = make(
+                    D3D12_HEAP_TYPE_READBACK,
+                    &buffer,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                let key = texture.as_raw() as usize;
+                keys.push(key);
+                let words: Vec<u32> = (0..1024)
+                    .map(|n| n ^ (index * 0xa55a1234) ^ u32::from(deferred))
+                    .collect();
+                let mut ptr = std::ptr::null_mut();
+                upload.Map(0, None, Some(&mut ptr)).unwrap();
+                std::ptr::copy_nonoverlapping(words.as_ptr(), ptr.cast(), words.len());
+                upload.Unmap(0, None);
+                let record = |kind, buf: &ID3D12Resource| {
+                    let alloc: ID3D12CommandAllocator =
+                        device.CreateCommandAllocator(kind).unwrap();
+                    let list: ID3D12GraphicsCommandList =
+                        device.CreateCommandList(0, kind, &alloc, None).unwrap();
+                    let tex = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    };
+                    let row = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(buf),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: image.Format,
+                                    Width: 64,
+                                    Height: 16,
+                                    Depth: 1,
+                                    RowPitch: 256,
+                                },
+                            },
+                        },
+                    };
+                    if kind == D3D12_COMMAND_LIST_TYPE_DIRECT {
+                        list.CopyTextureRegion(&tex, 0, 0, 0, &row, None);
+                        list.ResourceBarrier(&[transition(
+                            &texture,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )]);
+                    } else {
+                        list.CopyTextureRegion(&row, 0, 0, 0, &tex, None);
+                    }
+                    list.Close().unwrap();
+                    (alloc, Some(list.cast::<ID3D12CommandList>().unwrap()))
+                };
+                let write = record(D3D12_COMMAND_LIST_TYPE_DIRECT, &upload);
+                let read = record(D3D12_COMMAND_LIST_TYPE_COMPUTE, &output);
+                reads.push(read.1.clone());
+                if index == 1 {
+                    host.queues[GRAPHICS].Wait(&gate, 1).unwrap();
+                }
+                host.texture_fences
+                    .lock()
+                    .unwrap()
+                    .record([key].into_iter());
+                host.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |t| {
+                    t.registry_textures.contains(&key)
+                });
+                if deferred {
+                    let pending = host.tex_sends_made.swap(false, Ordering::Relaxed);
+                    let (group, end) = host
+                        .send_groups(
+                            &mut submitted,
+                            GRAPHICS,
+                            &[write.1.clone(), Some(tail.cast().unwrap())],
+                            &[1],
+                            None,
+                        )
+                        .unwrap();
+                    host.publish_prelude_sends(&group, end, false, pending);
+                    assert!(group[0] < end);
+                    marks.push(group[0]);
+                } else {
+                    host.send_lists(&mut submitted, GRAPHICS, &[write.1.clone()], None)
+                        .unwrap();
+                    host.sends_signal(&mut submitted, true);
+                    marks.push(submitted[GRAPHICS]);
+                }
+                keep.push((texture, upload, write, read));
+                inputs.push(words);
+                outputs.push(output);
+            }
+            let mut reader = Touch::default();
+            reader.registry_textures.insert(keys[0]);
+            host.compute_lists(&reader, 0, 0, false);
+            let first = host
+                .send_lists(&mut submitted, COMPUTE, &reads[..1], None)
+                .unwrap();
+            let independent = reached(&host.fences[COMPUTE], first);
+            reader.registry_textures.clear();
+            reader.registry_textures.insert(keys[1]);
+            host.compute_lists(&reader, 0, 0, false);
+            let ordered = host.waited.lock().unwrap()[COMPUTE];
+            let last = host
+                .send_lists(&mut submitted, COMPUTE, &reads[1..], None)
+                .unwrap();
+            gate.Signal(1).unwrap();
+            assert!(reached(&host.fences[COMPUTE], last));
+            assert!(reached(&host.fences[GRAPHICS], submitted[GRAPHICS]));
+            assert!(independent);
+            assert_eq!(ordered, marks[1]);
+            for (out, expected) in outputs.iter().zip(inputs) {
+                let mut ptr = std::ptr::null_mut();
+                out.Map(0, None, Some(&mut ptr)).unwrap();
+                assert_eq!(
+                    std::slice::from_raw_parts(ptr.cast::<u32>(), 1024),
+                    expected
+                );
+                out.Unmap(0, None);
+            }
+        }
+        assert_eq!(info.GetNumStoredMessages(), 0);
+    }
+}

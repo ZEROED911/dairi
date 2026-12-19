@@ -2696,6 +2696,16 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        create_queues(device, debug)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod upload_order;
+
+fn create_queues(device: ID3D12Device, debug: bool) -> windows::core::Result<Host> {
+    // SAFETY: queues, fences and descriptor sizes all belong to this live device.
+    unsafe {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -11260,6 +11270,18 @@ impl Host {
         }
     }
 
+    fn publish_prelude_sends(&self, marks: &[u64], fence: u64, all: bool, textures: bool) {
+        if all || textures {
+            let mark = marks.first().copied().unwrap_or(fence);
+            if all {
+                self.sends_at.store(mark, Ordering::Release);
+            }
+            if textures {
+                self.publish_texture_sends(mark);
+            }
+        }
+    }
+
     fn publish_texture_sends(&self, value: u64) {
         if texture_fences_enabled() {
             self.texture_fences.lock().unwrap_or_else(|e| e.into_inner()).publish(value);
@@ -12409,15 +12431,7 @@ impl Host {
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(self);
             }
-            if defer_sends_signal || defer_tex_sends_signal {
-                let mark = marks.first().copied().unwrap_or(fence);
-                if defer_sends_signal {
-                    self.sends_at.store(mark, Ordering::Release);
-                }
-                if defer_tex_sends_signal {
-                    self.publish_texture_sends(mark);
-                }
-            }
+            self.publish_prelude_sends(&marks, fence, defer_sends_signal, defer_tex_sends_signal);
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs = Vec::new();
             let mut writes = Vec::new();

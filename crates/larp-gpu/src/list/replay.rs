@@ -355,6 +355,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "isolated graphics and compute queues with GPU validation"]
+    fn prove_texture_upload_order() {
+        crate::host::upload_order::prove(choose_device());
+    }
+
+    #[test]
     #[ignore = "isolated delayed-residency replay with GPU validation"]
     fn prove_precise_residency() {
         crate::residency::prove_precise_waits(&choose_device());
