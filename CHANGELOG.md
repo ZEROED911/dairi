@@ -1,5 +1,62 @@
 # Changelog
 
+## 2.10.0
+
+### Found
+
+- The 2.9 field sessions (two runs on the primary machine and 204 five-second windows on a second 32-core / 32 GB adapter) showed long cold startup (`first_post_startup_ms` ~26.5 min), thousands of CPU-side residency waits (1,391 ms), blocked late DirectStorage reads, high submit/barrier amplification, memory pressure peaking past 36 GB private, and unmeasured gameplay-only metrics due to menu frames and unmatched vendor markers.
+- No live title binary or full gameplay run was available in the build environment; all runtime behavior changes below are verified by unit tests, WARP/Agility 620 GPU-validation replays, and isolated shader/storage/audio fixtures. Gameplay FPS, cold launch wall-clock time, and live frame pacing remain field-only.
+
+### Audio
+
+- Ordered command acceptance and bounded result slots in `apu.rs` and `opus.rs`, with worker creation ahead of consumption and fence-owned heap-range leases in `audio.rs` (`DAIRI_DSP_LEGACY_CONVOLUTION=1` restores the legacy convolution path).
+- Consumer-credit XMA scheduling prioritizes depleted playable rings before speculative decode, and partitioned convolution retains the prior input block with overlap-save.
+
+### Graphics, Descriptors, and Residency
+
+- Title view and sampler writes target a CPU-only mirror; `Host::submit` seals dirty slots under making stripes and publishes immutable pages via a bounded GPU publisher fenced across direct and compute readers (`DAIRI_DESCRIPTOR_PUBLICATION=0` restores the legacy path).
+- Stage metadata and DXIL feature flags scope reader coverage to title heaps actually addressable by the pipeline, allowing private-table bindings to retire obsolete holds without stalling title-slot publication.
+- All temporal upscaler/reconstruction contexts (SR, RR, FSR, XeSS) advance request serials before possible skips and reset history on first use or failed/skipped predecessors.
+
+### Submission, Barriers, and CPU Wall
+
+- `barriers::record_ordered_batches` coalesces consecutive conflict-free barrier batches into one deduplicated global group and one texture group (capped at 512 textures), preserving split/discard boundaries, overlapping subresources, and placed alias flags.
+- Closed-list program replay expands to 1024 words, adds root CBV opcodes, supports compute-queue (`kind == 2`) multi-dispatch replay, and validates 16-byte sampler descriptors and image-stage sequences (`DAIRI_CLOSED_PROGRAM_LISTS=0`, `DAIRI_SUBMIT_MERGE=0`, `DAIRI_BARRIER_BATCH=0`).
+- `list/thin.rs` separates rewrite observers from worker handoff batons, moves priority-loan graph updates outside the recording lock, bounds TLS submission/prep scratch under memory pressure (`DAIRI_THIN_EVENT_WAIT=0` restores 500 us/1 ms polling), and avoids unnecessary `governor::Wake` dirty writes when idle.
+
+### Heap Feed and Memory
+
+- `heapfeed.rs` and `staging.rs` unify direct mapped-heap route accounting, tail-join small adjacent scratch snapshots (`DAIRI_HEAP_TAIL_JOIN=0`), defer unflushed writes cleanly on staging allocation failure instead of dropping tail blocks, and reject new GPU-upload ring arenas when memory pressure is active.
+- `staging::trim`, `heapfeed::trim_uploads`, `descriptor::host`, `dstorage/scratch.rs`, and `pipeline::driver::trim_idle` release idle allocations and helper processes under `pressure::pressed()` and drop released native objects outside all locks.
+
+### Compute and Shaders
+
+- `host.rs::compute_lists` and `Host::mips_send` scope texture-upload waits to matching host/registry resources across direct and compute queues (`DAIRI_TEXTURE_FENCES=0` restores broad mip ordering) while preserving conservative waits for indexed and unknown readers.
+- The shader translator coalesces shifted raw buffer loads, lowers `movrel` via binary muxing, and schedules independent explicit-LOD texture samples within a block while preserving exact `EXEC` and quad-kill semantics.
+
+### Streaming and DirectStorage
+
+- `dstorage/join.rs` promotes shared decodes to blocked-read priority and staging share when a title-blocked follower joins (`DAIRI_DSTORAGE_JOIN=0`, `DAIRI_DEADLINE_LOANS=0`).
+- `dstorage.rs` adds bounded 16-entry lookahead on staging refusals with fairness caps, serializes per-lane fence dispatchers, keeps cancelled mip holds in `retiring` until destination writes finish, and reports exclusive Read/Inflate/Unpack/Write/Store/MipLanding timings in `dstorage queue`.
+- `texevents.rs` falls back to exact-size dedicated allocations when small shared-arena cuts fail, and `mips.rs` retains prior images on failed detiles and retries the full active level set.
+
+### Cold Startup and Pipelines
+
+- `pipeline/make.rs` and `pipeline.rs` schedule compilation by shared shader-stage readiness (`DAIRI_PIPELINE_DEPENDENCIES=0`), persist warm pipeline manifests v2 across compatible builds, assign startup workers to distinct physical cores before releasing them for gameplay, and shed idle/pending translated DXIL under memory budgets (`LARP_SHED_DXIL=0`).
+- Clean shutdown paths (`exit`, console close, `TerminateProcess`, lifecycle `end`, and `run.rs`) terminate isolated driver-bake helpers (`shutdown_workers`), flush saves, save pipeline caches, log the session summary, and drain logs.
+
+### Telemetry and Frame Generation
+
+- `reflex.rs` pairs simulation start and origin tokens through `Host::present` atomically under one lock, separating non-gameplay frames (`latency_non_gameplay`), duplicates, failures, and wrap/overflow ambiguity from matched gameplay intervals (`gameplay_fps_*`, `gameplay_severe_hitches`, `gameplay_over250ms`).
+- `host.rs`, `cardzones.rs`, and `busy.rs` report gameplay-scoped phase averages (`gameplay_frames`, `gameplay_prep_us_avg`, `gameplay_thin_wait_us_avg`, `gameplay_heapfeed_us_avg`, `gameplay_gpu_wait_us_avg`, `gameplay_draws_avg`, `gameplay_card_frame_us_*`, `gameplay_cpu_*`, `gameplay_dstorage_*`).
+- `dlssfg.rs`, `xefg.rs`, and `tools/dairi-loganalyze.mjs` report requested vs. advertised vs. effective frame-generation multipliers (`frame_generation_requested_x`, `frame_generation_advertised_x`, `frame_generation_effective_x`) and the active gate reason (`frame_generation_gate_reason`, `fg_gate=...`) without altering player settings.
+
+### Verification and Limits
+
+- `scripts/check.ps1 -Scope Full` passed (runtime crates, `larp`, `tools/bench`, `tools/loganalyze.test.mjs`, `tools/release-check.mjs`, launcher frontend tests/build, and `launcher/src-tauri` tests).
+- WARP Agility 620 GPU-validation replays passed for descriptor publication, closed program/compute/merged list reuse, and forward/reverse mip upload ordering with zero unexpected validation messages.
+- Live gameplay FPS, cold-start wall-clock duration, and multi-hour session memory behavior remain unverified in this build environment and require field testing.
+
 ## 2.9.0
 
 ### Found
