@@ -413,7 +413,7 @@ impl SmallEntry for SmallWrite {
 struct ShardedSmallWrite {
     at: u64,
     seq: u64,
-    scratch_off: u32,
+    scratch_off: usize,
     len: u16,
     shard: u8,
 }
@@ -1439,42 +1439,71 @@ impl SubmitCoalescer {
                 }
             }
         }
-        if self.deferred_writes.is_empty() && (pressed || self.deferred_writes.capacity() > CAP) {
+        if pressed || self.overlap.active.capacity() > CAP || self.overlap.bytes.capacity() > SHARD_SCRATCH_CAP {
+            self.overlap = OverlapScratch::new();
+        }
+        if self.deferred_writes.is_empty()
+            && (pressed || self.deferred_writes.capacity() > CAP || self.deferred_scratch.capacity() > SHARD_SCRATCH_CAP)
+        {
             self.deferred_writes = Vec::new();
             self.deferred_scratch = Vec::new();
         }
     }
 }
 
-/// Preserves unflushed sharded writes and their exact scratch payloads when
-/// upload memory allocation fails, so the next submission authoritatively
-/// delivers every dirty range instead of silently dropping it.
+/// On allocation failure some newer copies may already be committed to this
+/// submission. Include them as masks in the same last-writer sweep used for
+/// upload assembly. Keep only live snapshot bytes across repeated retries.
 fn defer_unflushed_writes(
     unflushed: &[ShardedSmallWrite],
+    issued: impl Iterator<Item = (u64, u64, u64)>,
     scratches: &[Vec<u8>],
     deferred_slot: u8,
     out_writes: &mut Vec<ShardedSmallWrite>,
     out_scratch: &mut Vec<u8>,
 ) {
-    if unflushed.is_empty() {
-        return;
+    #[derive(Clone, Copy)]
+    struct Candidate {
+        at: u64,
+        len: u32,
+        seq: u64,
+        source: Option<usize>,
     }
-    out_writes.reserve(unflushed.len());
-    for &w in unflushed {
-        let len = usize::from(w.len);
-        let src = &scratches[usize::from(w.shard)];
-        let off = w.scratch_off as usize;
-        let new_off = out_scratch.len() as u32;
-        out_scratch.extend_from_slice(&src[off..off + len]);
+    impl SmallEntry for Candidate {
+        fn at(&self) -> u64 { self.at }
+        fn len(&self) -> u32 { self.len }
+        fn order_key(&self) -> u64 { self.seq }
+    }
+
+    let mut candidates = Vec::with_capacity(unflushed.len());
+    let mut lo = u64::MAX;
+    let mut hi = 0;
+    for (i, w) in unflushed.iter().enumerate() {
+        lo = lo.min(w.at);
+        hi = hi.max(w.at + u64::from(w.len));
+        candidates.push(Candidate { at: w.at, len: w.len.into(), seq: w.seq, source: Some(i) });
+    }
+    for (seq, start, bytes) in issued {
+        let mut at = start.max(lo);
+        let end = start.saturating_add(bytes).min(hi);
+        while at < end {
+            let len = (end - at).min(u64::from(u32::MAX)) as u32;
+            candidates.push(Candidate { at, len, seq, source: None });
+            at += u64::from(len);
+        }
+    }
+    candidates.sort_unstable_by_key(|c| c.at);
+    winning_runs(lo..hi, &candidates, &mut BinaryHeap::new(), |run, winner| {
+        let Some(i) = winner.and_then(|c| c.source) else { return };
+        let w = unflushed[i];
+        let off = w.scratch_off as usize + (run.start - w.at) as usize;
+        let len = (run.end - run.start) as usize;
+        let scratch_off = out_scratch.len();
+        out_scratch.extend_from_slice(&scratches[usize::from(w.shard)][off..off + len]);
         out_writes.push(ShardedSmallWrite {
-            at: w.at,
-            seq: w.seq,
-            scratch_off: new_off,
-            len: w.len,
-            shard: deferred_slot,
+            at: run.start, seq: w.seq, scratch_off, len: len as u16, shard: deferred_slot,
         });
-    }
-    DIRTY_DEFERRED.fetch_add(unflushed.len() as u64, Ordering::Relaxed);
+    });
 }
 
 static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
@@ -1646,31 +1675,38 @@ fn partition_overlapping_small_writes(
     conflict_seqs.sort_unstable();
     conflict_seqs.dedup();
     merge_u64_spans(conflict_spans);
-    // Move any small write intersecting a conflicting large write into
-    // `overlap_out`, expanding `conflict_spans` to the union of moved small
-    // writes so transitive small-small overlaps stay in `overlap_out` too.
-    loop {
-        let before = overlap_out.len();
-        let mut added_spans = false;
-        writes.retain(|w| {
-            let w_end = w.at + u64::from(w.len);
-            if intersects_u64_spans(w.at, w_end, conflict_spans) {
-                overlap_out.push(*w);
-                conflict_spans.push((w.at, w_end));
-                added_spans = true;
-                false
-            } else {
-                true
-            }
-        });
-        if added_spans {
-            merge_u64_spans(conflict_spans);
-        }
-        if overlap_out.len() == before {
-            break;
-        }
-    }
+    partition_components(writes, conflict_spans, overlap_out);
     conflict_spans.clear();
+}
+
+/// Sorted writes form contiguous overlap components. Classify each whole
+/// component once, keeping the binary-search input immutable and disjoint.
+fn partition_components(
+    writes: &mut Vec<ShardedSmallWrite>,
+    conflicts: &[(u64, u64)],
+    overlap: &mut Vec<ShardedSmallWrite>,
+) {
+    let mut clean = 0;
+    let mut first = 0;
+    while first < writes.len() {
+        let start = writes[first].at;
+        let mut end = start + u64::from(writes[first].len);
+        let mut next = first + 1;
+        while next < writes.len() && writes[next].at < end {
+            end = end.max(writes[next].at + u64::from(writes[next].len));
+            next += 1;
+        }
+        if intersects_u64_spans(start, end, conflicts) {
+            overlap.extend_from_slice(&writes[first..next]);
+        } else {
+            if clean != first {
+                writes.copy_within(first..next, clean);
+            }
+            clean += next - first;
+        }
+        first = next;
+    }
+    writes.truncate(clean);
 }
 
 /// Coalesces a batch of `ShardedSmallWrite`s (all lying within one conflict-free
@@ -1943,7 +1979,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                         s.pending_small.push(ShardedSmallWrite {
                             at,
                             seq,
-                            scratch_off: scratch_off as u32,
+                            scratch_off,
                             len: byte_len as u16,
                             shard: index as u8,
                         });
@@ -3826,7 +3862,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 &mut queued,
                 &mut made,
             ) {
-                defer_unflushed_writes(&writes[unflushed..], scratch_pool, deferred_slot, deferred_writes, deferred_scratch);
+                deferred_writes.extend_from_slice(&writes[unflushed..]);
             }
         }
         if !overlap_writes.is_empty() {
@@ -3856,13 +3892,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                         &mut queued,
                         &mut made,
                     ) {
-                        defer_unflushed_writes(
-                            &overlap_writes[cursor + unflushed..],
-                            scratch_pool,
-                            deferred_slot,
-                            deferred_writes,
-                            deferred_scratch,
-                        );
+                        deferred_writes.extend_from_slice(&overlap_writes[cursor + unflushed..]);
                         deferred_tail = true;
                         break;
                     }
@@ -3884,22 +3914,25 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                     &mut queued,
                     &mut made,
                 ) {
-                    defer_unflushed_writes(
-                        &overlap_writes[cursor + unflushed..],
-                        scratch_pool,
-                        deferred_slot,
-                        deferred_writes,
-                        deferred_scratch,
-                    );
+                    deferred_writes.extend_from_slice(&overlap_writes[cursor + unflushed..]);
                 }
             }
             queued.sort_unstable_by_key(|q| q.seq);
             overlap_writes.clear();
         }
-        if !deferred_writes.is_empty() {
-            QUEUED.store(true, Ordering::Release);
-        }
         writes.clear();
+        if !deferred_writes.is_empty() {
+            std::mem::swap(writes, deferred_writes);
+            defer_unflushed_writes(
+                writes, queued.iter().map(|q| (q.seq, q.at, q.len)), scratch_pool,
+                deferred_slot, deferred_writes, deferred_scratch,
+            );
+            writes.clear();
+            if !deferred_writes.is_empty() {
+                DIRTY_DEFERRED.fetch_add(deferred_writes.len() as u64, Ordering::Relaxed);
+                QUEUED.store(true, Ordering::Release);
+            }
+        }
         for buf in scratch_pool.iter_mut() {
             buf.clear();
         }
@@ -5316,7 +5349,7 @@ mod tests {
             let buf = &mut scratches[usize::from(shard)];
             let off = buf.len() as u32;
             buf.extend_from_slice(bytes);
-            ShardedSmallWrite { at, seq, scratch_off: off, len: bytes.len() as u16, shard }
+            ShardedSmallWrite { at, seq, scratch_off: off as usize, len: bytes.len() as u16, shard }
         };
 
         // Shard 1 writes [4..12) at seq 20 (LATER than shard 0's seq 10, even though
@@ -5377,7 +5410,7 @@ mod tests {
             let buf = &mut scratches[usize::from(shard)];
             let off = buf.len() as u32;
             buf.extend_from_slice(bytes);
-            ShardedSmallWrite { at, seq, scratch_off: off, len: bytes.len() as u16, shard }
+            ShardedSmallWrite { at, seq, scratch_off: off as usize, len: bytes.len() as u16, shard }
         };
         let mut small = vec![
             push(0, 35, 0, &[0x33; 4]),
@@ -5461,6 +5494,58 @@ mod tests {
     }
 
     #[test]
+    fn retry_matches_ordered_bytes_after_partial_and_full_overwrites() {
+        // Exhaust all placements of two already issued ranges around three
+        // pending snapshots, including a newer snapshot inside an issued span.
+        let sources = [vec![1; 10], vec![3; 4], vec![5; 2]];
+        let pending = [
+            ShardedSmallWrite { at: 6, seq: 5, scratch_off: 0, len: 2, shard: 2 },
+            ShardedSmallWrite { at: 2, seq: 1, scratch_off: 0, len: 10, shard: 0 },
+            ShardedSmallWrite { at: 4, seq: 3, scratch_off: 0, len: 4, shard: 1 },
+        ];
+        for a in 0..=12 {
+            for b in 0..=6 {
+                let mut expected = [0; 16];
+                expected[2..12].fill(1);
+                expected[a..a + 4].fill(2);
+                expected[4..8].fill(3);
+                expected[b..b + 10].fill(4);
+                expected[6..8].fill(5);
+                let mut actual = [0; 16];
+                actual[a..a + 4].fill(2);
+                actual[b..b + 10].fill(4);
+                let issued = [(2, a as u64, 4), (4, b as u64, 10)];
+                let (mut retry, mut bytes) = (Vec::new(), Vec::new());
+                defer_unflushed_writes(&pending, issued.into_iter(), &sources, 3, &mut retry, &mut bytes);
+                assert_eq!(bytes.len(), expected.iter().filter(|&&v| v % 2 == 1).count());
+                for w in retry {
+                    let at = w.at as usize;
+                    let off = w.scratch_off as usize;
+                    let n = usize::from(w.len);
+                    actual[at..at + n].copy_from_slice(&bytes[off..off + n]);
+                }
+                assert_eq!(actual, expected, "a={a} b={b}");
+            }
+        }
+        let (mut retry, mut bytes) = (Vec::new(), Vec::new());
+        defer_unflushed_writes(&pending, std::iter::once((6, 0, u64::MAX)), &sources, 3, &mut retry, &mut bytes);
+        assert!(retry.is_empty() && bytes.is_empty());
+    }
+
+    #[test]
+    fn conflict_at_chain_end_moves_all_overlaps_but_leaves_touching_neighbors() {
+        let mut writes: Vec<_> = (0..4096).map(|at| ShardedSmallWrite {
+            at, seq: at, len: 2, shard: 0, scratch_off: 0,
+        }).collect();
+        writes[0].len = 1;
+        writes.push(ShardedSmallWrite { at: 4097, seq: 4097, len: 1, shard: 0, scratch_off: 0 });
+        let mut overlap = Vec::new();
+        partition_components(&mut writes, &[(4096, 4097)], &mut overlap);
+        assert_eq!(overlap.len(), 4095);
+        assert_eq!(writes.iter().map(|w| w.at).collect::<Vec<_>>(), [0, 4097]);
+    }
+
+    #[test]
     fn defer_unflushed_writes_preserves_exact_order_and_bytes_across_shards() {
         let scratches = vec![
             vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE],
@@ -5473,9 +5558,7 @@ mod tests {
         ];
         let mut deferred_writes = Vec::new();
         let mut deferred_scratch = Vec::new();
-        let before = dirty_deferred_ranges();
-        defer_unflushed_writes(&unflushed, &scratches, 2, &mut deferred_writes, &mut deferred_scratch);
-        assert_eq!(dirty_deferred_ranges(), before + 3);
+        defer_unflushed_writes(&unflushed, std::iter::empty(), &scratches, 2, &mut deferred_writes, &mut deferred_scratch);
         assert_eq!(deferred_writes.len(), 3);
         assert!(deferred_writes.iter().all(|w| w.shard == 2));
         assert_eq!(deferred_writes[0].seq, 10);
