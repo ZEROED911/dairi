@@ -238,6 +238,7 @@ pub(crate) const FAST_FP: u32 = 512;
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
 ///   16384 UAV fences only where work can reach the barrier since a prior fence.
 ///   32768 remove consumed legacy multiply zero guards.
+///   2097152 issue independent explicit-LOD samples before their extracts.
 ///   65536 schedule independent reciprocals earlier.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
@@ -256,7 +257,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | bitcode::opt::EARLY_RECIPROCALS | FAST_MUL_LEGACY | FAST_FP | PRECISE_UAV_FENCES | FOLD_LEGACY_ZERO | PEER_EXCHANGE | FUSED_EXCHANGE | SINGLE_WAVE_PUBLISH | BINARY_MOVREL;
+    let all = bitcode::opt::ALL | bitcode::opt::EARLY_RECIPROCALS | FAST_MUL_LEGACY | FAST_FP | PRECISE_UAV_FENCES | FOLD_LEGACY_ZERO | PEER_EXCHANGE | FUSED_EXCHANGE | SINGLE_WAVE_PUBLISH | BINARY_MOVREL | bitcode::opt::SAMPLE_BURST;
     parsed.map_or(all, |n| n & all)
 }
 

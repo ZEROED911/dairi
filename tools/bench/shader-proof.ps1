@@ -1,9 +1,10 @@
-param([Parameter(Mandatory)][string]$Capture)
+param([Parameter(Mandatory)][string]$Capture, [switch]$HotPair)
 $ErrorActionPreference = 'Stop'
 $out = Join-Path $PSScriptRoot '..\..\target\shader-proof'
 [void][IO.Directory]::CreateDirectory($out)
 $missing = 0
 foreach ($hash in Get-Content (Join-Path $PSScriptRoot 'hot-shaders.txt')) {
+    if ($HotPair -and $hash -notin @('6800ca4531a415e8','96c9731667f957ab')) { continue }
     if ($hash -cnotmatch '^[0-9a-f]{16}$') { throw 'Invalid hash list' }
     $found = $false
     foreach ($file in Get-ChildItem -LiteralPath $Capture -File -Filter "$hash.*.dxil") {

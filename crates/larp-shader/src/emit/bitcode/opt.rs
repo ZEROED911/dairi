@@ -96,6 +96,7 @@ pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+pub(crate) const SAMPLE_BURST: u32 = 1 << 21;
 pub(crate) const EARLY_RECIPROCALS: u32 = 1 << 16;
 static RECIPROCALS_MOVED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -768,9 +769,43 @@ impl Module {
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
         }
+        if passes & SAMPLE_BURST != 0 {
+            self.group_samples();
+        }
         if passes & EARLY_RECIPROCALS != 0 {
             self.schedule_reciprocals();
         }
+    }
+
+    // Keep up to four independent texture requests together. Only move
+    // extracts, never reads relative to other reads, barriers or control flow.
+    fn group_samples(&mut self) {
+        for b in 0..self.blocks.len() {
+            let mut start = 0;
+            let mut count = 0;
+            for pos in 0..self.blocks[b].body.len() {
+                let body = &self.blocks[b].body;
+                let id = body[pos];
+                match &self.insts[id as usize].op {
+                    Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.sampleLevel.f32" => {
+                        if count == 0 || count == 4 || !Self::independent_sample(args, &body[start..pos]) {
+                            count = 0;
+                            start = pos;
+                        } else {
+                            self.blocks[b].body[start..=pos].rotate_right(1);
+                        }
+                        count += 1;
+                        start += 1;
+                    }
+                    Op::Extract(..) if count != 0 && pos - start < 16 => {}
+                    _ => count = 0,
+                }
+            }
+        }
+    }
+
+    fn independent_sample(args: &[V], extracts: &[u32]) -> bool {
+        !args.iter().any(|v| matches!(v, V::Inst(i) if extracts.contains(i)))
     }
 
     /// Give long-latency reciprocals their inputs early. Stay in the same
@@ -8210,6 +8245,17 @@ mod tests {
             .map(V::Inst)
             .filter(|&v| m.call_args(v, name).is_some())
             .collect()
+    }
+
+    #[test]
+    fn sample_burst_checks_every_coordinate_and_lod() {
+        let mut args = [V::Inst(7); 11];
+        assert!(Module::independent_sample(&args, &[8, 9]));
+        for i in 0..args.len() {
+            args[i] = V::Inst(9);
+            assert!(!Module::independent_sample(&args, &[8, 9]));
+            args[i] = V::Inst(7);
+        }
     }
 
     #[test]

@@ -463,6 +463,14 @@ fn marked(
         zones.one.store(true, Ordering::Relaxed);
         return;
     }
+    // Different PSOs can name the same shader stages. In the bounded
+    // profile only, one interval suffices for contiguous identical labels.
+    // Keep exact PSO boundaries in full timing and Tracy captures.
+    if m.stamps.as_ref().is_some_and(|s| s.count == PROFILE_SPANS as u32 + 3)
+        && m.marks.last().is_some_and(|last| last.scope == scope && last.name == name)
+    {
+        return;
+    }
     if m.marks.len() > PROFILE_SPANS
         && m.stamps.as_ref().is_some_and(|s| s.count == PROFILE_SPANS as u32 + 3)
     {

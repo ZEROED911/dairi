@@ -101,7 +101,7 @@ int raster_pair(ID3D12Device* device, ID3D12InfoQueue* info, const char* const* 
         desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         return resource(desc,heap,state);
     };
-    constexpr UINT width=640,height=360,side=64;
+    constexpr UINT width=960,height=540,side=64;
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc.Width=desc.Height=side;

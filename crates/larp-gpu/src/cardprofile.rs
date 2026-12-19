@@ -72,6 +72,7 @@ pub(crate) struct Profile {
     barriers: [AtomicU32; BARRIER_KINDS],
     /// The pipeline of the calls now, by key, and its calls in a row.
     run_key: AtomicU64,
+    run_target: AtomicU64,
     run: AtomicU32,
     names: Mutex<Names>,
 }
@@ -112,6 +113,7 @@ impl Profile {
             b.store(0, Relaxed);
         }
         self.run_key.store(0, Relaxed);
+        self.run_target.store(0, Relaxed);
         *self.names.lock().unwrap_or_else(|e| e.into_inner()) = Names::default();
     }
 }
@@ -133,13 +135,15 @@ pub(crate) fn call(
     }
     let p = list.zones.profile();
     if compute { &p.dispatches } else { &p.draws }.fetch_add(1, Relaxed);
-    if p.run_key.load(Relaxed) == key {
+    let target = if compute { 0 } else { targets_key };
+    if p.run_key.load(Relaxed) == key && p.run_target.load(Relaxed) == target {
         p.run.fetch_add(1, Relaxed);
         return;
     }
     let mut n = p.names.lock().unwrap_or_else(|e| e.into_inner());
     n.close_run(p.run.swap(1, Relaxed));
     p.run_key.store(key, Relaxed);
+    p.run_target.store(target, Relaxed);
     n.now = pipeline();
     if compute {
         n.last_compute = n.now.clone();
@@ -169,6 +173,8 @@ pub(crate) fn foreign(list: &crate::host::HostList, name: &'static str) {
     let p = list.zones.profile();
     p.foreign.fetch_add(1, Relaxed);
     let mut n = p.names.lock().unwrap_or_else(|e| e.into_inner());
+    n.close_run(p.run.swap(0, Relaxed));
+    p.run_key.store(0, Relaxed);
     n.last_foreign = Cow::Borrowed(name);
 }
 
@@ -320,6 +326,21 @@ fn entry_text(e: &Entry, hz: [u64; 2]) -> String {
         if let Some((max_name, max_ticks)) = e.spans.iter().max_by_key(|(_, t)| *t) {
             let _ = write!(text, " max_span_us={:.0}\"{max_name}\"", ms(*max_ticks, hz[e.queue.min(1)]) * 1e3);
         }
+        // Only report measured intervals. The longest run by count need
+        // not be the most expensive, and the profile can be truncated.
+        if !e.pipeline.1.is_empty() {
+            let mut runs = 0;
+            let mut total = 0u64;
+            for (name, ticks) in &e.spans {
+                if *name == e.pipeline.1 {
+                    runs += 1;
+                    total = total.saturating_add(*ticks);
+                }
+            }
+            if runs != 0 {
+                let _ = write!(text, " pipeline_spans={runs} pipeline_span_us={:.0}", ms(total, hz[e.queue.min(1)]) * 1e3);
+            }
+        }
         text.push_str(" first_spans_us=[");
         for (i, (name, ticks)) in e.spans.iter().enumerate() {
             if i != 0 {
@@ -388,6 +409,14 @@ mod tests {
             last_foreign: Cow::Borrowed(""),
             spans: Vec::new(),
         }
+    }
+
+    #[test]
+    fn repeated_pipeline_counts_only_its_measured_intervals() {
+        let mut e = entry(100);
+        e.pipeline = (4, Cow::Borrowed("pair"));
+        e.spans = vec![("pair".into(), 12), ("other".into(), 60), ("pair".into(), 8)];
+        assert!(entry_text(&e, [1_000_000; 2]).contains("pipeline_spans=2 pipeline_span_us=20 "));
     }
 
     #[test]
