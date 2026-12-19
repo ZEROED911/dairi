@@ -1534,6 +1534,48 @@ fn live_ref<'a, T>(p: *const T) -> &'a T {
     unsafe { &*p }
 }
 
+// Isolated queue replay. Keep the previous placed view alive across a backing
+// change. The local descriptor heap has no slots in the process-wide region.
+#[cfg(test)]
+pub(crate) fn replay_rotation(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    resources: [&ID3D12Resource; 2],
+    visit: impl FnOnce(&Taken, &Taken),
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    assert!(heap().is_none());
+    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    // SAFETY: two valid typed textures, one slot each, owned through visit.
+    unsafe {
+        let slots: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: kind,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ..Default::default()
+        }).unwrap();
+        let mut at = slots.GetCPUDescriptorHandleForHeapStart();
+        let make = |slot, resource: &ID3D12Resource, at| {
+            device.CreateShaderResourceView(resource, None, at);
+            Arc::new(Kept {
+                staged: Staged {
+                    slot, index: slot, resource: Some(resource.clone()),
+                    #[cfg(feature = "diagnostics")]
+                    why: 0,
+                },
+                view: View::Placed(false, [2; 14], [0; 16]),
+                key: 1, range: None, stamp: 0, met: AtomicBool::new(false),
+                resolved: None, texture: None, is_texture: true, used: AtomicU64::new(0),
+            })
+        };
+        let old = make(0, resources[0], at);
+        let first = Taken::kept(&old, Found::Fallback, true);
+        old.met.store(true, SeqCst);
+        at.ptr += device.GetDescriptorHandleIncrementSize(kind) as usize;
+        let new = make(1, resources[1], at);
+        visit(&first, &Taken::kept(&new, Found::Fallback, true));
+    }
+}
+
 impl Taken {
     fn kept(kept: &Arc<Kept>, found: Found, made: bool) -> Self {
         Taken { shows: Shows::Kept(Arc::as_ptr(kept)), found, made }

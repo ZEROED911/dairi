@@ -11,7 +11,7 @@ fn reached(fence: &ID3D12Fence, value: u64) -> bool {
         }
         std::thread::yield_now();
     }
-    true
+    unsafe { fence.GetCompletedValue() != u64::MAX }
 }
 
 pub(crate) fn prove(device: ID3D12Device) {
@@ -166,7 +166,10 @@ pub(crate) fn prove(device: ID3D12Device) {
                 if mip {
                     host.mip_dependencies(std::iter::once(&texture));
                 } else {
-                    host.texture_fences.lock().unwrap().record([key].into_iter());
+                    host.texture_fences
+                        .lock()
+                        .unwrap()
+                        .record([key].into_iter());
                     host.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |t| {
                         t.registry_textures.contains(&key)
                     });
@@ -211,18 +214,30 @@ pub(crate) fn prove(device: ID3D12Device) {
             let independent = reached(&host.fences[COMPUTE], first);
             let reader_b = staged(Some(&keep[1].0));
             let unknown = staged(None);
-            let indexed = Touch { indexed_textures: true, ..Default::default() };
+            let indexed = Touch {
+                indexed_textures: true,
+                ..Default::default()
+            };
             for t in [&unknown, &indexed] {
-                assert_eq!(host.texture_fences.lock().unwrap().required(t, marks[1]), marks[1]);
+                assert_eq!(
+                    host.texture_fences.lock().unwrap().required(t, marks[1]),
+                    marks[1]
+                );
             }
             host.compute_lists(&reader_b, 0, 0, false);
             // Reverse direction uses the same selector as graphics_send.
             let matches = |t: &Touch| t.names_mip(std::iter::once(&keep[0].0));
             let flights = [(1, Some(&reader)), (2, Some(&reader_b))];
-            assert_eq!(Host::texture_dependency(&flights, 0, matches), Some((1, true)));
+            assert_eq!(
+                Host::texture_dependency(&flights, 0, matches),
+                Some((1, true))
+            );
             assert_eq!(Host::texture_dependency(&flights, 1, matches), None);
             for t in [&unknown, &indexed] {
-                assert_eq!(Host::texture_dependency(&[(2, Some(t))], 0, matches), Some((2, false)));
+                assert_eq!(
+                    Host::texture_dependency(&[(2, Some(t))], 0, matches),
+                    Some((2, false))
+                );
             }
             let ordered = host.waited.lock().unwrap()[COMPUTE];
             let last = host
@@ -233,14 +248,115 @@ pub(crate) fn prove(device: ID3D12Device) {
             assert!(reached(&host.fences[GRAPHICS], submitted[GRAPHICS]));
             assert!(independent);
             assert_eq!(ordered, marks[1]);
-            for (out, expected) in outputs.iter().zip(inputs) {
+            let verify = |out: &ID3D12Resource, expected: &[u32]| {
                 let mut ptr = std::ptr::null_mut();
                 out.Map(0, None, Some(&mut ptr)).unwrap();
                 assert_eq!(
                     std::slice::from_raw_parts(ptr.cast::<u32>(), 1024),
                     expected
                 );
+                // Poison the readback between submissions so a missing copy fails.
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0xcd, 4096);
                 out.Unmap(0, None);
+            };
+            for (out, expected) in outputs.iter().zip(&inputs) {
+                verify(out, expected);
+            }
+            if mip {
+                let mut views = Vec::new();
+                crate::descriptor::stage::replay_rotation(
+                    &device,
+                    [&keep[0].0, &keep[1].0],
+                    |old, new| {
+                        for view in [old, new] {
+                            views.push(staged(view.registry_resource()));
+                        }
+                    },
+                );
+                let current = views.pop().unwrap();
+                let previous = views.pop().unwrap();
+                assert!(current.names_mip(std::iter::once(&keep[1].0)));
+                assert!(!current.names_mip(std::iter::once(&keep[0].0)));
+                // Exercise both source and destination hazards.
+                let alloc: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .unwrap();
+                let copy: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .unwrap();
+                let (src, dst) = if deferred { (0, 1) } else { (1, 0) };
+                copy.CopyResource(&keep[dst].0, &keep[src].0);
+                copy.ResourceBarrier(&[transition(
+                    &keep[dst].0,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                copy.Close().unwrap();
+                // Delay a real read of A.
+
+                host.queues[COMPUTE].Wait(&gate, 2).unwrap();
+                let pending = host
+                    .send_lists(&mut submitted, COMPUTE, &reads[..1], None)
+                    .unwrap();
+                line().line.push(Late::Run(Flight {
+                    number: 0,
+                    queue: COMPUTE,
+                    fence: pending,
+                    lists: vec![],
+                    shared: None,
+                    order: vec![],
+                    card: None,
+                    back: vec![],
+                    closed: vec![],
+                    backs: vec![],
+                    touch: Some(FlightTouch::Ready(Box::new(previous))),
+                    layers: vec![],
+                    sent_at: Default::default(),
+                }));
+                let before = host.waited.lock().unwrap()[GRAPHICS];
+                host.mip_dependencies(std::iter::once(&keep[1].0));
+                let free = host
+                    .send_lists(&mut submitted, GRAPHICS, &[keep[1].2.1.clone()], None)
+                    .unwrap();
+                host.sends_signal(&mut submitted, true);
+                let progressed = reached(&host.fences[GRAPHICS], free);
+                let unrelated = host.waited.lock().unwrap()[GRAPHICS];
+                host.mip_dependencies([&keep[src].0, &keep[dst].0].into_iter());
+                let dependency = host.waited.lock().unwrap()[GRAPHICS];
+                let copied = host
+                    .send_lists(
+                        &mut submitted,
+                        GRAPHICS,
+                        &[Some(copy.cast().unwrap())],
+                        None,
+                    )
+                    .unwrap();
+                host.sends_signal(&mut submitted, true);
+                let blocked = host.fences[GRAPHICS].GetCompletedValue() < copied;
+                gate.Signal(2).unwrap();
+                assert!(reached(&host.fences[GRAPHICS], submitted[GRAPHICS]));
+                assert!(reached(&host.fences[COMPUTE], pending));
+                assert!(matches!(line().line.pop(), Some(Late::Run(f)) if f.fence == pending));
+                assert!(progressed && blocked);
+                assert_eq!(before, unrelated);
+                assert_eq!(dependency, pending);
+                for view in [&current, &staged(Some(&alias))] {
+                    assert_eq!(
+                        host.texture_fences
+                            .lock()
+                            .unwrap()
+                            .required(view, submitted[GRAPHICS]),
+                        submitted[GRAPHICS]
+                    );
+                }
+                verify(&outputs[0], &inputs[0]);
+                let done = host
+                    .send_lists(&mut submitted, COMPUTE, &reads, None)
+                    .unwrap();
+                assert!(reached(&host.fences[COMPUTE], done));
+                for out in &outputs {
+                    verify(out, &inputs[src]);
+                }
             }
         }
         assert_eq!(info.GetNumStoredMessages(), 0);
