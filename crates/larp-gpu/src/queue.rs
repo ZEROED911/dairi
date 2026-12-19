@@ -467,6 +467,20 @@ const PRESENT_WAIT_GRACE: std::time::Duration = std::time::Duration::from_millis
 // Both paths removing the last queue hold WAITING during publication.
 static PRESENT_EMPTY: std::sync::Condvar = std::sync::Condvar::new();
 
+// Both normal drain and final release publish while the queue list is locked.
+fn remove_waiting(
+    waiting: &mut Vec<usize>,
+    queue: usize,
+    count: &std::sync::atomic::AtomicUsize,
+    empty: &std::sync::Condvar,
+) {
+    waiting.retain(|&q| q != queue);
+    count.store(waiting.len(), Ordering::Release);
+    if waiting.is_empty() {
+        empty.notify_all();
+    }
+}
+
 fn park_present(
     queues: &std::sync::Mutex<Vec<usize>>,
     empty: &std::sync::Condvar,
@@ -731,11 +745,7 @@ fn drain_held(all: bool) {
             }
             if held.is_empty() {
                 let mut waiting = lock(&WAITING);
-                waiting.retain(|&w| w != q);
-                WAITING_LEN.store(waiting.len(), Ordering::Release);
-                if waiting.is_empty() {
-                    PRESENT_EMPTY.notify_all();
-                }
+                remove_waiting(&mut waiting, q, &WAITING_LEN, &PRESENT_EMPTY);
             }
         }
         if !moved {
@@ -891,11 +901,7 @@ extern "system" fn release(this: This) -> u32 {
         crate::submitahead::drain(crate::submitahead::Drain::Release);
         let one = releasing(Releaser::Queue);
         let mut waiting = lock(&WAITING);
-        waiting.retain(|&q| q != this as usize);
-        WAITING_LEN.store(waiting.len(), Ordering::Release);
-        if waiting.is_empty() {
-            PRESENT_EMPTY.notify_all();
-        }
+        remove_waiting(&mut waiting, this as usize, &WAITING_LEN, &PRESENT_EMPTY);
         (one, waiting)
     });
     // `LARP_OPT_RELEASE_HELD`: a holder of `RELEASING` too, so it reads the
@@ -1443,6 +1449,34 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 mod tests {
     use super::drain_with_present_grace;
     use std::time::Duration;
+
+    #[test]
+    fn present_polls_unsignalled_write_then_wakes_on_final_removal() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let queues = std::sync::Mutex::new(vec![1, 2]);
+        let empty = std::sync::Condvar::new();
+        let count = AtomicUsize::new(2);
+        let written = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(1));
+                written.store(true, Ordering::Release);
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !written.load(Ordering::Acquire) {
+                super::park_present(&queues, &empty, Duration::from_micros(250));
+                assert!(std::time::Instant::now() < deadline);
+            }
+            super::remove_waiting(&mut super::lock(&queues), 1, &count, &empty);
+            assert_eq!(count.load(Ordering::Acquire), 1);
+            scope.spawn(|| {
+                super::remove_waiting(&mut super::lock(&queues), 2, &count, &empty);
+            });
+            super::park_present(&queues, &empty, Duration::from_secs(2));
+            assert_eq!(count.load(Ordering::Acquire), 0);
+            assert!(std::time::Instant::now() < deadline);
+        });
+    }
 
     #[test]
     fn present_handoff_rechecks_before_sleep_and_after_wake() {

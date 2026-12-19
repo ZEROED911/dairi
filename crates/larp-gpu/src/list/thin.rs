@@ -501,6 +501,9 @@ impl Front {
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
+            if !inner.active && inner.chunks.len() == 1 {
+                inner.notify_batch();
+            }
             if !self.refs.is_empty() {
                 inner.refs.extend(self.refs.drain(..));
             }
@@ -1280,6 +1283,8 @@ impl Recording {
             } else {
                 inner.active = true;
                 inner.worker = crate::deadline::Producer::registered();
+                // A rewrite waiter cannot steal. Refresh its producer loan on claim.
+                inner.notify_batch();
                 true
             }
         };
@@ -1663,7 +1668,9 @@ impl BatchProgress {
         let generation = *held(&self.generation);
         // Keep the existing cooperative handoff on the first recording.
         // Other workers keep translating unless they already yield or finish.
-        let _handoff = WaiterGuard::new(&pending[0]);
+        // Rewrite forbids stealing. A baton with no eligible receiver
+        // would sit idle until the last waiter drops its guard.
+        let _handoff = (!REWRITING.get()).then(|| WaiterGuard::new(&pending[0]));
         let mut registered = Registered { batch: self, recordings: Default::default() };
         let mut loans = smallvec::SmallVec::<[crate::deadline::Loan; 8]>::new();
         for rec in pending {
@@ -1676,17 +1683,32 @@ impl BatchProgress {
             if inner.batch_waiters.iter().any(|batch| Arc::ptr_eq(batch, self)) {
                 continue;
             }
-            loans.extend(inner.boost_worker());
+            let producer = inner.worker.clone();
             inner.batch_waiters.push(self.clone());
             registered.recordings.push(rec);
+            drop(inner);
+            // Graph updates can change OS priorities. Keep them out of the
+            // recording lock. A concurrent release changes generation below.
+            if let Some(worker) = producer {
+                loans.extend(worker.waiting());
+            }
         }
 
         // Worker lock order is recording -> generation. Never hold generation
         // while collecting or dropping registrations.
         let since = std::time::Instant::now();
+        // Publication, worker claim, release (including unwind), and replay
+        // completion all bump generation. Keep registrations and priority
+        // loans intact through quiet periods. Retain a bounded recovery poll.
+        static EVENT_WAIT: OnceLock<bool> = OnceLock::new();
+        let timeout = if *EVENT_WAIT.get_or_init(|| crate::enabled_by_default("DAIRI_THIN_EVENT_WAIT")) {
+            std::time::Duration::from_millis(8)
+        } else {
+            std::time::Duration::from_micros(500)
+        };
         let result = self.moved.wait_timeout_while(
             held(&self.generation),
-            std::time::Duration::from_micros(500),
+            timeout,
             |current| *current == generation,
         );
         let timed_out = result.as_ref().is_ok_and(|(_, state)| state.timed_out());
@@ -1757,21 +1779,18 @@ fn drain_submission(
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This], can_detach: bool) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
+    #[derive(Default)]
+    struct Scratch {
+        slots: Vec<(Option<Arc<Recording>>, This, Option<Box<program::Key>>)>,
+        pending: Vec<Arc<Recording>>,
+        promoted: Vec<Arc<Recording>>,
+    }
     thread_local! {
-        static SUBMIT_SLOTS: std::cell::RefCell<Vec<(Option<Arc<Recording>>, This, Option<Box<program::Key>>)>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-        static SUBMIT_PENDING: std::cell::RefCell<Vec<Arc<Recording>>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-        static SUBMIT_PROMOTED: std::cell::RefCell<Vec<Arc<Recording>>> =
-            const { std::cell::RefCell::new(Vec::new()) };
+        static SCRATCH: std::cell::RefCell<Scratch> = Default::default();
     }
-    let mut slots = SUBMIT_SLOTS.take();
-    slots.clear();
-    if slots.capacity() < lists.len() {
-        slots.reserve(lists.len() - slots.capacity());
-    }
-    let mut pending = SUBMIT_PENDING.take();
-    pending.clear();
+    // Take ownership across translation so nested submissions are independent.
+    let Scratch { mut slots, mut pending, mut promoted } = SCRATCH.take();
+    slots.reserve(lists.len());
     for (index, &l) in lists.iter().enumerate() {
         if !is_front(l) {
             slots.push((None, l, None));
@@ -1797,10 +1816,8 @@ pub(crate) fn submitted(lists: &[This], can_detach: bool) -> Vec<This> {
         // shards into the front of `urgent` (preserving batch order) so workers
         // focus on this submission first while the submitting thread steals
         // chunks inline.
-        let mut promoted = SUBMIT_PROMOTED.take();
         READY_QUEUES.promote_batch(&pending, &mut promoted);
         promoted.clear();
-        SUBMIT_PROMOTED.set(promoted);
 
         static BATCH_PARK: OnceLock<bool> = OnceLock::new();
         let batch_park = *BATCH_PARK.get_or_init(|| crate::enabled_by_default("DAIRI_THIN_BATCH_PARK"));
@@ -1822,9 +1839,13 @@ pub(crate) fn submitted(lists: &[This], can_detach: bool) -> Vec<This> {
             }
         }
     }
-    pending.clear();
-    SUBMIT_PENDING.set(pending);
-    SUBMIT_SLOTS.set(slots);
+    // Never retain a pathological submission or live recording references.
+    debug_assert!(pending.is_empty() && promoted.is_empty());
+    if !crate::pressure::pressed() && slots.capacity().max(pending.capacity()).max(promoted.capacity()) <= 2048 {
+        SCRATCH.set(Scratch { slots, pending, promoted });
+    } else {
+        SCRATCH.set(Scratch::default());
+    }
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, thin_t0.elapsed().as_micros() as u64);
     final_out
 }
@@ -2695,6 +2716,66 @@ mod submission_tests {
         held(&rec.inner).chunks.extend(chunks.iter().map(|&tag| vec![tag]));
         rec.handed.store(chunks.len() as u64, Release);
         rec
+    }
+
+    #[test]
+    fn rewrite_batch_never_requests_a_baton_and_cleans_duplicate_waits() {
+        let rec = recording(&[1, 2]);
+        let batch = Arc::new(BatchProgress::default());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                REWRITING.set(true);
+                while !rec.done() {
+                    batch.wait(&[rec.clone(), rec.clone()]);
+                }
+                REWRITING.set(false);
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let inner = held(&rec.inner);
+                if !inner.batch_waiters.is_empty() {
+                    assert_eq!(inner.batch_waiters.len(), 1);
+                    assert_eq!(rec.waiters.load(Acquire), 0);
+                    break;
+                }
+                drop(inner);
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            rec.run_from_worker_with(true, |_, words, _| (1, words == [2]));
+        });
+        assert!(held(&rec.inner).batch_waiters.is_empty());
+        assert_eq!(rec.translated.load(Acquire), 2);
+    }
+
+    #[test]
+    fn abandoned_batch_releases_registration_on_worker_unwind() {
+        let rec = recording(&[1]);
+        rec.abandoned.store(true, Release);
+        let batch = Arc::new(BatchProgress::default());
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                rec.run_from_worker_with(true, |_, _, abandoned| {
+                    assert!(abandoned.load(Acquire));
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while held(&rec.inner).batch_waiters.is_empty() {
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                    panic!("test worker unwind");
+                });
+            });
+            while !worker.is_finished() {
+                batch.wait(std::slice::from_ref(&rec));
+                std::thread::yield_now();
+            }
+            let err = worker.join().unwrap_err();
+            assert_eq!(err.downcast_ref::<&str>(), Some(&"test worker unwind"));
+        });
+        let inner = held(&rec.inner);
+        assert!(!inner.active && inner.worker.is_none() && inner.batch_waiters.is_empty());
+        assert_eq!(rec.waiters.load(Acquire), 0);
+        assert!(!rec.done());
     }
 
     fn burn_for(micros: u64) {
