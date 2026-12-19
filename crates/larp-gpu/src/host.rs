@@ -245,6 +245,7 @@ pub(crate) struct Host {
     /// The graphics queue's fence value signalled behind the layer's last
     /// scoped texture uploads.
     tex_sends_at: std::sync::atomic::AtomicU64,
+    texture_fences: Mutex<TextureFences>,
     /// The copy queue: copies from upload memory into buffers in the
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
@@ -2771,6 +2772,7 @@ fn create() -> windows::core::Result<Host> {
             sends_at: std::sync::atomic::AtomicU64::new(0),
             tex_sends_made: std::sync::atomic::AtomicBool::new(false),
             tex_sends_at: std::sync::atomic::AtomicU64::new(0),
+            texture_fences: Mutex::new(TextureFences::default()),
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
@@ -5914,6 +5916,77 @@ fn scoped_texture_sends() -> bool {
     *ON.get_or_init(|| crate::enabled_by_default("DAIRI_SCOPED_TEXTURE_SENDS"))
 }
 
+// Submission order protects the interval from record to publish. A hash
+// collision or pointer reuse can only raise a wait: every slot holds the
+// latest graphics fence for ALL keys in it. Never clear a live dependency.
+const TEXTURE_SLOTS: usize = 2048;
+
+struct TextureFences {
+    slots: Box<[u64]>,
+    pending: [u64; TEXTURE_SLOTS / 64],
+    wildcard: u64,
+    pending_all: bool,
+}
+
+impl Default for TextureFences {
+    fn default() -> Self {
+        Self {
+            slots: vec![0; TEXTURE_SLOTS].into_boxed_slice(),
+            pending: [0; TEXTURE_SLOTS / 64],
+            wildcard: 0,
+            pending_all: false,
+        }
+    }
+}
+
+impl TextureFences {
+    fn slot(key: usize) -> usize {
+        ((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - TEXTURE_SLOTS.ilog2())) as usize
+    }
+
+    fn record(&mut self, keys: impl Iterator<Item = usize>) {
+        for key in keys {
+            let slot = Self::slot(key);
+            self.pending[slot / 64] |= 1u64 << (slot % 64);
+        }
+    }
+
+    fn publish(&mut self, fence: u64) {
+        if std::mem::take(&mut self.pending_all) {
+            self.wildcard = fence;
+        }
+        for (i, word) in self.pending.iter_mut().enumerate() {
+            let mut bits = std::mem::take(word);
+            while bits != 0 {
+                self.slots[i * 64 + bits.trailing_zeros() as usize] = fence;
+                bits &= bits - 1;
+            }
+        }
+    }
+
+    fn required(&self, c: &Touch, latest: u64) -> u64 {
+        if c.indexed_textures || c.registry_unknown {
+            return latest;
+        }
+        if c.textures.is_empty() && c.registry_textures.is_empty() {
+            return 0;
+        }
+        let mut need = self.wildcard;
+        for &key in c.textures.keys().chain(c.registry_textures.iter()) {
+            need = need.max(self.slots[Self::slot(key)]);
+            if need == latest {
+                break;
+            }
+        }
+        need
+    }
+}
+
+fn texture_fences_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| scoped_texture_sends() && crate::enabled_by_default("DAIRI_TEXTURE_FENCES"))
+}
+
 fn untold(t: &Touch, newest: &Touch) -> u32 {
     if scoped_texture_sends() && !newest.indexed_textures && !newest.registry_unknown { return 0; }
     t.textures.iter().filter(|(k, u)| u.bracket && !u.write && !newest.textures.contains_key(*k)).count() as u32
@@ -9055,6 +9128,9 @@ impl Host {
         if !textures.is_empty() {
             // These textures may be named by views in heaps, which are
             // not tracked per flight.
+            if texture_fences_enabled() {
+                self.texture_fences.lock().unwrap_or_else(|e| e.into_inner()).record(textures.iter().map(|(_, r)| r.as_raw() as usize));
+            }
             self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |t| {
                 textures.iter().any(|(_, resource)| t.registry_textures.contains(&(resource.as_raw() as usize)))
             });
@@ -9202,6 +9278,9 @@ impl Host {
         }
         let ahead = coalesce.is_none();
         // Mip copies can be named by private staged views, even without an indexed heap.
+        if texture_fences_enabled() {
+            self.texture_fences.lock().unwrap_or_else(|e| e.into_inner()).pending_all = true;
+        }
         self.graphics_send(crate::queues::SEND_MIP_HANDLES, |t| !t.registry_textures.is_empty());
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
@@ -9481,6 +9560,9 @@ impl Host {
             return;
         }
         let ahead = coalesce.is_none();
+        if texture_fences_enabled() {
+            self.texture_fences.lock().unwrap_or_else(|e| e.into_inner()).record(uploads.iter().map(|u| std::sync::Arc::as_ptr(&u.host) as usize));
+        }
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
         // Each texture is taken once to the copy layout and once out of it.
         // Reuse thread-local scratch buffers so uploads incur zero heap allocations.
@@ -11178,6 +11260,13 @@ impl Host {
         }
     }
 
+    fn publish_texture_sends(&self, value: u64) {
+        if texture_fences_enabled() {
+            self.texture_fences.lock().unwrap_or_else(|e| e.into_inner()).publish(value);
+        }
+        self.tex_sends_at.store(value, Ordering::Release);
+    }
+
     /// After a submission's sends to the graphics queue (if it made any):
     /// the graphics queue's fence is signalled behind them, and the value is
     /// what subsequent compute queue submissions go behind
@@ -11194,7 +11283,7 @@ impl Host {
                     self.sends_at.store(value, Ordering::Release);
                 }
                 if scoped_tex {
-                    self.tex_sends_at.store(value, Ordering::Release);
+                    self.publish_texture_sends(value);
                 }
             }
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
@@ -11329,7 +11418,13 @@ impl Host {
             || !c.registry_textures.is_empty()
             || !c.textures.is_empty()
         {
-            raise(self.tex_sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+            let latest = self.tex_sends_at.load(Ordering::Acquire);
+            let fence = if texture_fences_enabled() && latest > title {
+                self.texture_fences.lock().unwrap_or_else(|e| e.into_inner()).required(c, latest)
+            } else {
+                latest
+            };
+            raise(fence, crate::queues::WHY_SEND);
         }
         let mut found = [0; 2];
         if let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| across(COMPUTE, c, flights, waited, floor)) {
@@ -12320,7 +12415,7 @@ impl Host {
                     self.sends_at.store(mark, Ordering::Release);
                 }
                 if defer_tex_sends_signal {
-                    self.tex_sends_at.store(mark, Ordering::Release);
+                    self.publish_texture_sends(mark);
                 }
             }
             let mut closed: Vec<Closed> = Vec::new();
@@ -19016,6 +19111,51 @@ mod lazy_touch_and_submit_tests {
                 // HostList::clear takes this mask after the last flight lands.
                 assert_eq!(dirty.swap(0, Ordering::Relaxed), DIRTY_SCRATCH | a | b);
             }
+        }
+    }
+
+    #[test]
+    fn texture_fences_preserve_older_dependencies_and_unknown_readers() {
+        let mut f = super::TextureFences::default();
+        let mut c = Touch::default();
+        f.record([16, 32].into_iter());
+        f.publish(7);
+        f.record([48].into_iter());
+        f.publish(13);
+        assert_eq!(f.required(&c, 13), 0);
+        c.registry_textures.insert(64);
+        assert_eq!(f.required(&c, 13), 0);
+        c.textures.insert(16, super::TexUse { write: true, bracket: false });
+        assert_eq!(f.required(&c, 13), 7);
+        c.registry_unknown = true;
+        assert_eq!(f.required(&c, 13), 13);
+        c.registry_unknown = false;
+        c.indexed_textures = true;
+        assert_eq!(f.required(&c, 13), 13);
+        c.indexed_textures = false;
+        c.registry_textures.insert(48);
+        assert_eq!(f.required(&c, 13), 13);
+        f.pending_all = true;
+        f.publish(19);
+        f.record([32].into_iter());
+        f.publish(23);
+        assert_eq!(f.required(&c, 23), 19);
+        c.registry_textures.insert(32);
+        assert_eq!(f.required(&c, 23), 23);
+    }
+
+    #[test]
+    fn texture_fences_never_underwait_after_collisions() {
+        let mut f = super::TextureFences::default();
+        let mut c = Touch::default();
+        for i in 1..=8192 {
+            f.record(std::iter::once(i * 16));
+            f.publish(i as u64);
+        }
+        for i in 1..=8192 {
+            c.registry_textures.clear();
+            c.registry_textures.insert(i * 16);
+            assert!(f.required(&c, 8192) >= i as u64);
         }
     }
 
