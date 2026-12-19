@@ -464,6 +464,26 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// when `WAITING_LEN != 0` so clean frames pay zero overhead.
 const PRESENT_WAIT_GRACE: std::time::Duration = std::time::Duration::from_millis(8);
 
+// Both paths removing the last queue hold WAITING during publication.
+static PRESENT_EMPTY: std::sync::Condvar = std::sync::Condvar::new();
+
+fn park_present(
+    queues: &std::sync::Mutex<Vec<usize>>,
+    empty: &std::sync::Condvar,
+    budget: std::time::Duration,
+) {
+    // The producer may have finished after the last poll but before parking.
+    let guard = lock(queues);
+    if !guard.is_empty() {
+        drop(empty.wait_timeout_while(guard, budget, |q| !q.is_empty()));
+    }
+}
+
+fn present_handoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_PRESENT_HANDOFF"))
+}
+
 /// Polls `try_drain` up to `grace` until `done()` becomes true. Returns `true`
 /// if all held work drained naturally within the grace window, or `false` if
 /// the caller must force-drain to avoid a cross-frame hang.
@@ -478,9 +498,17 @@ fn drain_with_present_grace(
         return (true, start.elapsed());
     }
     let mut spins = 0u32;
+    let handoff = present_handoff();
     while start.elapsed() < grace {
         spins += 1;
-        if spins < 32 {
+        if handoff && spins >= 4 {
+            // Raw memory writes need not notify. Keep a bounded fallback poll.
+            let left = grace.saturating_sub(start.elapsed());
+            park_present(&WAITING, &PRESENT_EMPTY, left.min(std::time::Duration::from_micros(250)));
+            if done() {
+                return (true, start.elapsed());
+            }
+        } else if spins < 32 {
             std::hint::spin_loop();
         } else if spins < 96 {
             std::thread::yield_now();
@@ -505,7 +533,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
-    if lock(&WAITING).is_empty() {
+    if !present_handoff() && lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
@@ -573,11 +601,14 @@ fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
+    // Private scratch for the whole pass. Return any spill on exit.
+    let mut queues = smallvec::SmallVec::<[usize; 16]>::new();
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        queues.clear();
+        queues.extend_from_slice(&lock(&WAITING));
         let mut moved = false;
-        for q in queues {
+        for &q in &queues {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -702,6 +733,9 @@ fn drain_held(all: bool) {
                 let mut waiting = lock(&WAITING);
                 waiting.retain(|&w| w != q);
                 WAITING_LEN.store(waiting.len(), Ordering::Release);
+                if waiting.is_empty() {
+                    PRESENT_EMPTY.notify_all();
+                }
             }
         }
         if !moved {
@@ -859,6 +893,9 @@ extern "system" fn release(this: This) -> u32 {
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
         WAITING_LEN.store(waiting.len(), Ordering::Release);
+        if waiting.is_empty() {
+            PRESENT_EMPTY.notify_all();
+        }
         (one, waiting)
     });
     // `LARP_OPT_RELEASE_HELD`: a holder of `RELEASING` too, so it reads the
@@ -1406,6 +1443,23 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 mod tests {
     use super::drain_with_present_grace;
     use std::time::Duration;
+
+    #[test]
+    fn present_handoff_rechecks_before_sleep_and_after_wake() {
+        let queues = std::sync::Mutex::new(vec![1]);
+        let empty = std::sync::Condvar::new();
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                super::lock(&queues).clear();
+                empty.notify_all();
+            });
+            super::park_present(&queues, &empty, Duration::from_secs(2));
+            assert!(super::lock(&queues).is_empty());
+        });
+        super::park_present(&queues, &empty, Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn present_drain_grace_waits_for_late_value_and_bounds_stalled_waits() {

@@ -58,7 +58,7 @@ pub(super) struct Topology {
     processors: Vec<Processor>,
     refresh: Instant,
     occupied: HashSet<Core>,
-    candidates: Vec<(usize, GROUP_AFFINITY)>,
+    candidates: Vec<(usize, GROUP_AFFINITY, usize)>,
 }
 
 impl Topology {
@@ -119,13 +119,17 @@ impl Topology {
                 continue;
             }
             if state.heavy {
-                self.candidates.push((index, affinity));
+                self.candidates.push((index, affinity, 0));
             }
         }
-        // Give the narrowest masks first choice of the cores they can use.
-        self.candidates
-            .sort_unstable_by_key(|(index, mask)| (mask.Mask.count_ones(), *index));
-        for &(index, affinity) in &self.candidates {
+        // SMT siblings and unavailable CPU sets inflate the raw mask width.
+        // Rank by real choices after accounting for existing selections.
+        let mut available = HashSet::new();
+        for (_, affinity, choices) in &mut self.candidates {
+            *choices = core_choices(&self.processors, *affinity, &self.occupied, &mut available);
+        }
+        self.candidates.sort_unstable_by_key(|(index, _, choices)| (*choices, *index));
+        for &(index, affinity, _) in &self.candidates {
             let thread = threads[index].as_mut().unwrap();
             if let Some(cpu) = choose(&self.processors, affinity, &self.occupied)
                 && set(thread.handle.as_raw_handle(), Some(cpu.id))
@@ -144,6 +148,21 @@ impl Topology {
 
 fn allowed(cpu: Processor, mask: GROUP_AFFINITY) -> bool {
     cpu.core.group == mask.Group && mask.Mask & (1usize << cpu.index) != 0
+}
+
+fn core_choices(
+    processors: &[Processor],
+    affinity: GROUP_AFFINITY,
+    occupied: &HashSet<Core>,
+    available: &mut HashSet<Core>,
+) -> usize {
+    available.clear();
+    for cpu in processors {
+        if allowed(*cpu, affinity) && !occupied.contains(&cpu.core) {
+            available.insert(cpu.core);
+        }
+    }
+    available.len()
 }
 
 fn choose(
@@ -322,6 +341,9 @@ mod tests {
             Reserved: [0; 3],
         };
         let mut used = HashSet::new();
+        let mut scratch = HashSet::new();
+        assert_eq!(super::core_choices(&processors, mask(0, 0b011), &used, &mut scratch), 1);
+        assert_eq!(super::core_choices(&processors, mask(0, 0b101), &used, &mut scratch), 2);
         let first = choose(&processors, mask(0, 0b111), &used).unwrap();
         assert_eq!(first.index, 0);
         used.insert(first.core);
