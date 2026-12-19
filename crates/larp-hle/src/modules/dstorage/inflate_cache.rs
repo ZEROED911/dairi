@@ -305,14 +305,14 @@ fn serve_with_limit(
             super::inflate(compressed, &mut data).map_err(|hr| super::fail(request, hr, "zlib"))
         })?;
         data.truncate(n);
+        let decoded = Arc::new(data);
         if let Some(wanted) = store {
             wanted.made(n, decoding.elapsed());
-            if let Some(kept) = wanted.keep(&data) {
+            if let Some(kept) = wanted.keep_shared(&decoded) {
                 wanted.put(kept);
             }
         }
 
-        let decoded = Arc::new(data);
         bucket
             .lock()
             .unwrap_or_else(|e| e.into_inner())

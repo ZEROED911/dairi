@@ -134,7 +134,7 @@ pub(super) fn pressure(pressed: bool) -> u64 {
     PRESSURE.store(pressed, Release);
     let Some(store) = STORE.get().filter(|_| pressed) else { return 0 };
     let entries = std::mem::take(&mut *store.queue.lock().unwrap_or_else(|e| e.into_inner()));
-    let released = entries.iter().map(|e| e.bytes.0.len() as u64).sum();
+    let released = entries.iter().map(|e| e.bytes.1).sum();
     PRESSURE_RELEASED.fetch_add(released, Relaxed);
     released
 }
@@ -860,11 +860,11 @@ enum Unread {
 
 /// Decoded bytes held for the writer; their room in its queue is given
 /// back when they are dropped.
-pub(crate) struct Kept(Vec<u8>);
+pub(crate) struct Kept(Arc<Vec<u8>>, u64);
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        PENDING.fetch_sub(self.0.len() as u64, Relaxed);
+        PENDING.fetch_sub(self.1, Relaxed);
     }
 }
 
@@ -981,22 +981,33 @@ impl Wanted<'_> {
         }
     }
 
-    /// A copy of `bytes` for the writer, if its queue has room for them.
-    pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
+    fn reserve_writer(&self, n: u64) -> bool {
         if !WRITING.load(Acquire) || STATE.load(Acquire) == FAILED {
-            return None;
+            return false;
         }
         if FULL.load(Relaxed) && (!replace_enabled() || !repeated_miss(self.key)) {
             OVER_CAP.fetch_add(1, Relaxed);
-            return None;
+            return false;
         }
-        let n = bytes.len() as u64;
         if PENDING.fetch_add(n, Relaxed) + n > queue_room() {
             PENDING.fetch_sub(n, Relaxed);
             DROPPED.fetch_add(1, Relaxed);
-            return None;
+            return false;
         }
-        Some(Kept(bytes.to_vec()))
+        true
+    }
+
+    /// A copy of bytes for the writer, if its queue has room for them.
+    pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
+        let n = bytes.len() as u64;
+        self.reserve_writer(n).then(|| Kept(Arc::new(bytes.to_vec()), n))
+    }
+
+    /// Shared decode already owns immutable bytes. Keep that allocation
+    /// for the writer without copying it or undercounting spare capacity.
+    pub(crate) fn keep_shared(&self, bytes: &Arc<Vec<u8>>) -> Option<Kept> {
+        let n = bytes.capacity() as u64;
+        self.reserve_writer(n).then(|| Kept(bytes.clone(), n))
     }
 
     /// Hands a request's decoded bytes (its decode and destination done) to
@@ -1143,11 +1154,12 @@ mod tests {
 
     fn make_entry(file: &FileId, offset: u64, payload: Vec<u8>) -> Entry {
         let key = fake_key(file, offset, payload.len() as u32);
-        PENDING.fetch_add(payload.len() as u64, Relaxed);
+        let n = payload.len() as u64;
+        PENDING.fetch_add(n, Relaxed);
         Entry {
             key,
             path: file.path.clone(),
-            bytes: Kept(payload),
+            bytes: Kept(Arc::new(payload), n),
         }
     }
 
@@ -1224,7 +1236,7 @@ mod tests {
         };
         let key = Key::of(&file, &req);
         PENDING.fetch_add(n as u64, Relaxed);
-        let entry = Entry { key, path: file.path.clone(), bytes: Kept(inflated[..n].to_vec()) };
+        let entry = Entry { key, path: file.path.clone(), bytes: Kept(Arc::new(inflated[..n].to_vec()), n as u64) };
         let mut buf = Vec::new();
         assert!(matches!(append_entry(&store, &mut files, &entry, &mut buf), Ok(WriteOutcome::Stored)));
         let wanted = Wanted { key, file: &file };
@@ -1258,7 +1270,7 @@ mod tests {
         let wc = Wanted { key: c.key, file: &file };
         assert!(wb.get_from(&store).is_some());
         assert!(matches!(append_entry(&store, &mut files, &c, &mut buf), Ok(WriteOutcome::Stored)));
-        assert_eq!(wa.read(&store, *pin).ok().unwrap().bytes(), &a.bytes.0);
+        assert_eq!(wa.read(&store, *pin).ok().unwrap().bytes(), a.bytes.0.as_slice());
         assert!(wb.get_from(&store).is_none());
         drop(pin);
         assert!(wa.get_from(&store).is_some());
@@ -1274,7 +1286,7 @@ mod tests {
         let _files = load(&reloaded, &dir.0).unwrap();
         assert!(wa.get_from(&reloaded).is_none());
         let wd = Wanted { key: d.key, file: &file };
-        assert_eq!(wd.get_from(&reloaded).unwrap().bytes(), &d.bytes.0);
+        assert_eq!(wd.get_from(&reloaded).unwrap().bytes(), d.bytes.0.as_slice());
     }
 
     #[test]

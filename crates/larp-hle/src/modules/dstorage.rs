@@ -23,7 +23,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
@@ -454,6 +454,46 @@ impl Drop for FenceSignal {
     }
 }
 
+// Keep each lane's fence signals in submission order without holding the
+// storage scheduler across a signal (which can release held GPU work).
+#[derive(Default)]
+struct SignalDispatch {
+    pending: std::sync::Mutex<(bool, VecDeque<FenceSignal>)>,
+}
+
+impl SignalDispatch {
+    fn enqueue(self: &Arc<Self>, signal: FenceSignal, ready: &mut Vec<Arc<Self>>) {
+        let mut state = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        state.1.push_back(signal);
+        if !state.0 {
+            state.0 = true;
+            ready.push(self.clone());
+        }
+    }
+
+    fn drain(&self, scheduler: &Scheduler) {
+        loop {
+            let mut state = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(signal) = state.1.pop_front() else {
+                state.0 = false;
+                drop(state);
+                // Pair with the queue's capacity predicate under its lock.
+                let _lanes = scheduler.lock();
+                scheduler.finished.notify_all();
+                return;
+            };
+            drop(state);
+            signal.signal();
+        }
+    }
+
+    fn entries(&self) -> usize {
+        let state = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // A dispatcher that owns the lane also counts its in-hand signal.
+        state.1.len() + usize::from(state.0)
+    }
+}
+
 type QueueRef = *const Instance<Queue>;
 
 /// Every queue's requests, run by a pool of workers.
@@ -563,9 +603,12 @@ struct Lane {
     reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     signals: VecDeque<(u64, FenceSignal)>,
+    dispatch: Arc<SignalDispatch>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
     running: BTreeMap<u64, RunningRead>,
+    // Cancelled submitted mip reads still completing their destination holds.
+    retiring: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     error_event: Arc<AtomicUsize>,
     error_count: u32,
@@ -1026,7 +1069,7 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
         DECODING_BLOCKED.set(job.blocked);
         stats::started(job.queued);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let result = execute(&job.request, job.into.as_ref(), job.cancel.as_deref(), || {
+            let mut result = execute(&job.request, job.into.as_ref(), job.cancel.as_deref(), || {
                 refresh_demand(&mut job.blocked);
             });
             // Release source staging budget before synchronous mip landing so another
@@ -1044,8 +1087,12 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
             // (`Lanes::finish`): a view the title writes after the status never
             // names a level whose copy is not queued. Its hold on the buffer's
             // memory goes with it.
-            if let Some(into) = job.into.take() {
-                larp_gpu::mips::landed(into, result.is_ok());
+            if let Some(into @ Destination::Buffer(_)) = job.into.take() {
+                let start = std::time::Instant::now();
+                if !larp_gpu::mips::landed(into, result.is_ok()) && result.is_ok() {
+                    result = Err(E_FAIL);
+                }
+                waits::mip_landed(start.elapsed());
             }
             result
         }));
@@ -1066,7 +1113,7 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
-        let mut ready_signals: Vec<FenceSignal> = Vec::new();
+        let mut ready_signals: Vec<Arc<SignalDispatch>> = Vec::new();
         lanes = scheduler.lock();
         lanes.finish_with_signals(&job, result.map(drop), &mut ready_signals);
         if std::mem::take(&mut lanes.starved) {
@@ -1076,7 +1123,7 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
         if !ready_signals.is_empty() {
             drop(lanes);
             for sig in ready_signals {
-                sig.signal();
+                sig.drain(scheduler);
             }
             lanes = scheduler.lock();
         }
@@ -1104,7 +1151,7 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
-    /// smaller front requests from other lanes to bypass, then pauses bypasses
+    /// smaller requests from a bounded lookahead in any lane to bypass, then pauses bypasses
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
     #[cfg(test)]
@@ -1146,7 +1193,7 @@ impl Lanes {
         let clock = self.clock;
         let aged = self.blocked_aged;
         let (staged, ahead) = (self.staged, self.staged_ahead);
-        let (staging, ahead_staging) = self.staging_budget(larp_gpu::memory_critical());
+        let (staging, ahead_staging) = self.staging_budget(scratch::pressured());
         // Reads the title is blocked on first. Among them, one that has
         // waited BLOCKED_AGED goes first, the oldest; else the read of the
         // queue with the fewest reads left before the status the title
@@ -1177,20 +1224,20 @@ impl Lanes {
             }
         };
 
-        let (_, winner_id, winner_seq, winner_staging, winner_waits) = self
+        let (_, winner_id, winner_seq, winner_at, winner_staging, winner_waits) = self
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
                 let (seq, at, waits) = l.next_read(after)?;
-                (waits || !reserved).then(|| (key(l, seq, at, waits), id, seq, staging_bytes(&l.reads[at].1), waits))
+                (waits || !reserved).then(|| (key(l, seq, at, waits), id, seq, at, staging_bytes(&l.reads[at].1), waits))
             })
             .min_by_key(|e| e.0)?;
 
-        let id = if fits(winner_staging, winner_waits) {
+        let (id, at, blocked) = if fits(winner_staging, winner_waits) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
             }
-            winner_id
+            (winner_id, winner_at, winner_waits)
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
             // over while `staged > 0` so alternating leaders cannot starve.
@@ -1209,16 +1256,24 @@ impl Lanes {
                 return None;
             }
             // A read ahead never passes a blocked read waiting for space.
-            let Some(bypass_id) = self
+            let Some(bypass) = self
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, at, waits) = l.next_read(after)?;
-                    ((waits || !reserved) && (waits || !winner_waits) && fits(staging_bytes(&l.reads[at].1), waits))
-                        .then_some((key(l, seq, at, waits), id))
+                    let (_, preferred, _) = l.next_read(after)?;
+                    let before = l.blocked_before();
+                    // Search from the lane's preferred end. The existing
+                    // bypass limit still protects the staging winner.
+                    (0..l.reads.len().min(16)).find_map(|step| {
+                        let at = if preferred == 0 { step } else { l.reads.len() - 1 - step };
+                        let (seq, request, _, _) = &l.reads[at];
+                        let waits = before.is_some_and(|before| *seq < before);
+                        ((waits || !reserved) && (waits || !winner_waits) && fits(staging_bytes(request), waits))
+                            .then_some((key(l, *seq, at, waits), id, at, waits))
+                    })
                 })
                 .min_by_key(|e| e.0)
-                .map(|(_, id)| id)
+                .map(|(_, id, at, waits)| (id, at, waits))
             else {
                 self.starved = true;
                 stats::refused();
@@ -1228,16 +1283,15 @@ impl Lanes {
             if let Some(blocked) = &mut self.blocked {
                 blocked.bypasses += 1;
             }
-            bypass_id
+            bypass
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (_, at, blocked) = lane.next_read(after)?;
         let (seq, request, queued, into) = lane.reads.remove(at)?;
         let staging = staging_bytes(&request);
         let producer = larp_gpu::deadline::Producer::registered();
         let loan = if blocked { producer.as_ref().and_then(|p| p.critical()) } else { None };
-        let cancel = (join::enabled() && request.shared_key().is_some()).then(|| Arc::new(join::Cancellation::default()));
+        let cancel = Some(Arc::new(join::Cancellation::default()));
         lane.running.insert(seq, RunningRead { destination: request.address_destination(), producer, loan, tag: request.tag, cancel: cancel.clone() });
         self.staged += staging;
         if !blocked {
@@ -1330,7 +1384,7 @@ impl Lanes {
         &mut self,
         job: &Job,
         result: Result<(), HRESULT>,
-        ready_signals: &mut Vec<FenceSignal>,
+        ready_signals: &mut Vec<Arc<SignalDispatch>>,
     ) {
         self.give_back(job.staging, job.blocked);
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
@@ -1353,7 +1407,7 @@ impl Lanes {
 
     /// Moves a queue's enqueued commands to the workers (on the title's
     /// Submit, or because the queue fills).
-    fn submit_with_signals(&mut self, id: u64, ready_signals: &mut Vec<FenceSignal>) {
+    fn submit_with_signals(&mut self, id: u64, ready_signals: &mut Vec<Arc<SignalDispatch>>) {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return;
         };
@@ -1421,7 +1475,9 @@ impl Lane {
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
             signals: VecDeque::new(),
+            dispatch: Arc::new(SignalDispatch::default()),
             running: BTreeMap::new(),
+            retiring: BTreeSet::new(),
             failures: BTreeMap::new(),
             error_event,
             error_count: 0,
@@ -1448,7 +1504,9 @@ impl Lane {
             + self.reads.len()
             + self.statuses.len()
             + self.signals.len()
+            + self.dispatch.entries()
             + self.running.len()
+            + self.retiring.len()
     }
 
     /// The sequence number after which no read is waited on: that of the
@@ -1458,7 +1516,7 @@ impl Lane {
     }
 
     /// Reads not started before the status the title waits on (`reads`
-    /// stays in sequence order: reads leave from either end only).
+    /// stays in sequence order even after bounded staging bypasses).
     fn blocked_left(&self) -> usize {
         self.blocked_before().map_or(0, |before| self.reads.partition_point(|r| r.0 < before))
     }
@@ -1483,11 +1541,12 @@ impl Lane {
         waiting
             .into_iter()
             .chain(self.running.first_key_value().map(|r| *r.0))
+            .chain(self.retiring.first().copied())
             .any(|s| s < seq)
     }
 
     /// Writes the status entries and collects fence signals whose earlier reads have all finished.
-    fn flush(&mut self, ready_signals: &mut Vec<FenceSignal>) {
+    fn flush(&mut self, ready_signals: &mut Vec<Arc<SignalDispatch>>) {
         loop {
             let mut progressed = false;
             if let Some(&(seq, _)) = self.statuses.front()
@@ -1510,7 +1569,7 @@ impl Lane {
                 && !self.has_earlier_read(seq)
             {
                 if let Some((_, sig)) = self.signals.pop_front() {
-                    ready_signals.push(sig);
+                    self.dispatch.enqueue(sig, ready_signals);
                 }
                 progressed = true;
             }
@@ -1521,16 +1580,14 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Account for both scratch buffers a worker can hold concurrently.
+/// Raw file reads also bounce through scratch to preserve GPU write guards.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
-    }
+    let source = if request.options & MEMORY_SOURCE == 0 { u64::from(request.source_size) } else { 0 };
+    let packed = if request.options & ZLIB != 0 && request.options & BCPACK != 0 {
+        u64::from(request.intermediate_size)
+    } else { 0 };
+    source + packed
 }
 
 /// Notifies `larp_gpu::mips` that an unrun read's transient mip buffer failed
@@ -1538,7 +1595,7 @@ fn staging_bytes(request: &Request) -> u64 {
 /// without holding the scheduler lock.
 fn drop_unrun(command: Command) {
     match command {
-        Command::Read(_, Some(into)) => larp_gpu::mips::landed(into, false),
+        Command::Read(_, Some(into)) => { larp_gpu::mips::landed(into, false); }
         Command::Read(_, None) => {}
         Command::Status(status) => {
             status.entry().store(E_ABORT, Ordering::Release);
@@ -1589,7 +1646,7 @@ fn close_lane(id: u64) {
     }
     let mut watchdog = crate::watchdog::StallScope::new("DStorage");
     let wait_since = std::time::Instant::now();
-    while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+    while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty() || !l.retiring.is_empty()) {
         let (next, res) = scheduler
             .finished
             .wait_timeout(lanes, std::time::Duration::from_secs(1))
@@ -1835,7 +1892,7 @@ fn queue(this: QueueRef, command: Command) {
         drop_unrun(command);
         return;
     };
-    let mut ready_signals: Vec<FenceSignal> = Vec::new();
+    let mut ready_signals: Vec<Arc<SignalDispatch>> = Vec::new();
     let mut lanes = scheduler.lock();
     let mut watchdog = crate::watchdog::StallScope::new("DStorage");
     let wait_since = std::time::Instant::now();
@@ -1843,7 +1900,7 @@ fn queue(this: QueueRef, command: Command) {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             drop(lanes);
             for sig in ready_signals {
-                sig.signal();
+                sig.drain(scheduler);
             }
             drop_unrun(command);
             return; // closed: dropped (a status releases its array; mip reads land failed)
@@ -1859,6 +1916,12 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.wake(&lanes);
             continue;
         }
+        if !ready_signals.is_empty() {
+            drop(lanes);
+            for dispatch in ready_signals.drain(..) { dispatch.drain(scheduler); }
+            lanes = scheduler.lock();
+            continue;
+        }
         let (next, res) = scheduler
             .finished
             .wait_timeout(lanes, std::time::Duration::from_secs(1))
@@ -1871,7 +1934,7 @@ fn queue(this: QueueRef, command: Command) {
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         drop(lanes);
         for sig in ready_signals {
-            sig.signal();
+            sig.drain(scheduler);
         }
         drop_unrun(command);
         return;
@@ -1879,7 +1942,7 @@ fn queue(this: QueueRef, command: Command) {
     lane.unsubmitted.push(command);
     drop(lanes);
     for sig in ready_signals {
-        sig.signal();
+        sig.drain(scheduler);
     }
 }
 
@@ -1899,7 +1962,8 @@ extern "system" fn cancel_requests_with_tag(this: QueueRef, mask: u64, value: u6
     };
     let mut dropped = Vec::new();
     let mut dropped_requests = Vec::new();
-    let mut ready_signals: Vec<FenceSignal> = Vec::new();
+    let mut retiring = Vec::new();
+    let mut ready_signals: Vec<Arc<SignalDispatch>> = Vec::new();
     let mut lanes = scheduler.lock();
     if let Some(lane) = lanes.lanes.get_mut(&id) {
         let unsub = std::mem::take(&mut lane.unsubmitted);
@@ -1918,8 +1982,9 @@ extern "system" fn cancel_requests_with_tag(this: QueueRef, mask: u64, value: u6
         while let Some(item) = lane.reads.pop_front() {
             if (item.1.tag & mask) == value {
                 dropped_requests.push(item.1);
-                if let Some(into) = item.3 {
-                    dropped.push(into);
+                if let Some(into @ Destination::Buffer(_)) = item.3 {
+                    lane.retiring.insert(item.0);
+                    retiring.push((item.0, into));
                 }
             } else {
                 kept.push_back(item);
@@ -1932,13 +1997,29 @@ extern "system" fn cancel_requests_with_tag(this: QueueRef, mask: u64, value: u6
         lane.flush(&mut ready_signals);
     }
     scheduler.finished.notify_all();
+    scheduler.wake(&lanes);
     drop(lanes);
     drop(dropped_requests);
     for into in dropped {
         larp_gpu::mips::landed(into, false);
     }
+    for dispatch in ready_signals.drain(..) { dispatch.drain(scheduler); }
+    if !retiring.is_empty() {
+        let mut retired = Vec::with_capacity(retiring.len());
+        for (seq, into) in retiring {
+            larp_gpu::mips::landed(into, false);
+            retired.push(seq);
+        }
+        let mut lanes = scheduler.lock();
+        if let Some(lane) = lanes.lanes.get_mut(&id) {
+            for seq in retired { lane.retiring.remove(&seq); }
+            lane.flush(&mut ready_signals);
+        }
+        scheduler.finished.notify_all();
+        scheduler.wake(&lanes);
+    }
     for sig in ready_signals {
-        sig.signal();
+        sig.drain(scheduler);
     }
 }
 
@@ -2063,7 +2144,7 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut ready_signals: Vec<FenceSignal> = Vec::new();
+    let mut ready_signals: Vec<Arc<SignalDispatch>> = Vec::new();
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
@@ -2071,7 +2152,7 @@ extern "system" fn submit(this: QueueRef) {
     scheduler.wake(&lanes);
     drop(lanes);
     for sig in ready_signals {
-        sig.signal();
+        sig.drain(scheduler);
     }
 }
 
@@ -2145,19 +2226,24 @@ fn execute(
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
         let bounce = options & MEMORY_SOURCE == 0;
-        return stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                if !bounce {
-                    return read_into(request, out).map(|()| size);
-                }
-                scratch::with(scratch::Kind::Source, size, |data| {
-                    read_into(request, data)?;
-                    refresh_demand();
+        let claim = || {
+            if cancel.is_some_and(|cancel| !cancel.begin_write()) { Err(E_ABORT) } else { Ok(()) }
+        };
+        return if bounce {
+            scratch::with(scratch::Kind::Source, size, |data| {
+                read_into(request, data)?;
+                refresh_demand();
+                claim()?;
+                stats::timed(Phase::Write, || into_destination(request, into, size, |out| {
                     out.copy_from_slice(data);
                     Ok(size)
-                })
+                }))
             })
-        })
+        } else {
+            claim().and_then(|()| stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| read_into(request, out).map(|()| size))
+            }))
+        }
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
@@ -2184,12 +2270,15 @@ fn execute(
             }))?;
             return Ok(decoded.served());
         }
-        // No shared reservation: the normal path owns this destination from here.
-        if !cancel.begin_write() { return Err(E_ABORT); }
     }
+    // A non-shared request claims its destination only at the write boundary.
+    let claim = || {
+        if cancel.is_some_and(|cancel| !cancel.begin_write()) { Err(E_ABORT) } else { Ok(()) }
+    };
     if let Some(result) = inflate_cache::serve(request, wanted.as_ref(), &mut refresh_demand) {
         let data = result?;
         refresh_demand();
+        claim()?;
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 out[..data.len()].copy_from_slice(&data);
@@ -2212,6 +2301,7 @@ fn execute(
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
         let n = bytes.len().min(size);
+        claim()?;
         let copying = std::time::Instant::now();
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -2226,6 +2316,7 @@ fn execute(
     let mut made = 0;
     let decoding = std::time::Instant::now();
     with_unpacked_source(request, bc, &mut refresh_demand, |source| {
+        claim()?;
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 let n = unpack(request, bc, tables, source, out)?;
@@ -2282,11 +2373,12 @@ fn decode_shared(
     decoded.resize(size, 0);
     let n = with_unpacked_source(request, bc, &mut refresh, |source| unpack(request, bc, tables, source, &mut decoded))?;
     decoded.truncate(n);
+    let decoded = Arc::new(decoded);
     if let Some(wanted) = wanted {
         wanted.made(n, decoding.elapsed());
-        if let Some(kept) = stats::timed(Phase::Store, || wanted.keep(&decoded)) { wanted.put(kept); }
+        if let Some(kept) = stats::timed(Phase::Store, || wanted.keep_shared(&decoded)) { wanted.put(kept); }
     }
-    Ok((Arc::new(decoded), Served::Decoded))
+    Ok((decoded, Served::Decoded))
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -2842,6 +2934,19 @@ mod queue_tests {
     }
 
     #[test]
+    fn staging_accounts_for_raw_bounce_and_both_decode_buffers() {
+        let mut req = test_req(1024, 0);
+        assert_eq!(staging_bytes(&req), 1024);
+        req.options = MEMORY_SOURCE;
+        assert_eq!(staging_bytes(&req), 0);
+        req.options = ZLIB | 2;
+        req.intermediate_size = 4096;
+        assert_eq!(staging_bytes(&req), 5120);
+        req.options |= MEMORY_SOURCE;
+        assert_eq!(staging_bytes(&req), 4096);
+    }
+
+    #[test]
     fn start_bypasses_head_of_line_blocking_across_lanes_and_allows_first_large_request() {
         let mut lanes = test_lanes(16 << 20);
         lanes.lanes.insert(1, Lane::new(1, 8));
@@ -3019,7 +3124,15 @@ mod queue_tests {
 
         lanes.finish_with_signals(&read_job, Ok(()), &mut ready);
         assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].value, 42);
+        assert_eq!(ready[0].pending.lock().unwrap().1.front().unwrap().value, 42);
+        // A later completion must join the same dispatcher, even while
+        // the earlier owner has dropped the scheduler lock.
+        let mut later = Vec::new();
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Signal(FenceSignal { retained: 0, value: 43 }));
+        lanes.submit_with_signals(1, &mut later);
+        assert!(later.is_empty());
+        let state = ready[0].pending.lock().unwrap();
+        assert_eq!(state.1.iter().map(|s| s.value).collect::<Vec<_>>(), [42, 43]);
     }
 
     fn test_array(entries: usize) -> Array {
@@ -3035,6 +3148,46 @@ mod queue_tests {
         let status = Status { array, index, submitted: Stamp::now() };
         lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Status(status));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn cancelled_mip_retirement_blocks_status_and_fence_publication() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 16));
+        lanes.next_seq = 1;
+        let array = test_array(1);
+        lanes.lanes.get_mut(&1).unwrap().retiring.insert(0);
+        push_status(&mut lanes, 1, array, 0);
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.signals.push_back((2, FenceSignal { retained: 0, value: 42 }));
+        let mut ready = Vec::new();
+        lane.flush(&mut ready);
+        assert!(ready.is_empty());
+        assert!(!is_complete(array, 0));
+        assert!(lane.retiring.remove(&0));
+        lane.flush(&mut ready);
+        assert!(is_complete(array, 0));
+        assert_eq!(ready.len(), 1);
+        release(array);
+    }
+
+    #[test]
+    fn one_lane_bypasses_oversized_head_without_starving_it() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.oldest_first_after = std::time::Duration::from_secs(3600);
+        lanes.lanes.insert(1, Lane::new(0, 16));
+        push_read(&mut lanes, 1, 4 << 20);
+        let hold = lanes.start().unwrap();
+        push_read(&mut lanes, 1, 1 << 20);
+        push_read(&mut lanes, 1, 20 << 20);
+        let small = lanes.start().expect("small read behind oversized winner");
+        assert_eq!(small.staging, 1 << 20);
+        lanes.finish(&small, Ok(()));
+        assert!(lanes.start().is_none());
+        lanes.finish(&hold, Ok(()));
+        let oversized = lanes.start().unwrap();
+        assert_eq!(oversized.staging, 20 << 20);
+        lanes.finish(&oversized, Ok(()));
     }
 
     #[test]

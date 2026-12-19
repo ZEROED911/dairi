@@ -30,7 +30,11 @@ fn retain(pressed: bool, critical: bool) -> bool {
 }
 
 fn keeping() -> bool {
-    retain(PRESSED.load(Relaxed), larp_gpu::memory_critical())
+    !pressured()
+}
+
+pub(super) fn pressured() -> bool {
+    !retain(PRESSED.load(Relaxed), larp_gpu::memory_critical())
 }
 
 /// An idle worker gives back both kept buffers while memory is pressed.

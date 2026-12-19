@@ -6,8 +6,8 @@
 //! the phase a stretch is in when it ends is charged it alone), the waits
 //! (in the queue before a worker takes the request; from the title's
 //! Submit to the status entry it polls), the queue's depth, the staging
-//! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing.
+//! refusals and the decoded-result store's counts. Release builds also
+//! publish exclusive per-stage worker time in the storage queue report.
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -23,6 +23,41 @@ pub(super) enum Phase {
     /// Looking up and reading the decoded-result store, and copying a
     /// decoded result for it.
     Store,
+}
+
+const PHASES: usize = 5;
+use std::cell::Cell;
+use std::time::Instant;
+
+thread_local! {
+    static NOW: Cell<(Option<Phase>, Option<Instant>)> = const { Cell::new((None, None)) };
+    static SPENT: Cell<[u64; PHASES]> = const { Cell::new([0; PHASES]) };
+}
+
+fn boundary(next: Option<Phase>) -> Option<Phase> {
+    let now = Instant::now();
+    let (phase, since) = NOW.get();
+    if let (Some(phase), Some(since)) = (phase, since) {
+        let mut spent = SPENT.get();
+        spent[phase as usize] += now.duration_since(since).as_nanos() as u64;
+        SPENT.set(spent);
+    }
+    NOW.set((next, Some(now)));
+    phase
+}
+
+pub(super) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+    let outer = boundary(Some(phase));
+    let result = f();
+    boundary(outer);
+    result
+}
+
+fn finish_timing() -> [u64; PHASES] {
+    boundary(None);
+    let spent = SPENT.replace([0; PHASES]);
+    super::waits::stages(spent);
+    spent
 }
 
 /// How a request was served.
@@ -45,7 +80,7 @@ pub(super) use off::*;
 
 #[cfg(not(feature = "diagnostics"))]
 mod off {
-    use super::{Phase, Served};
+    use super::Served;
 
     /// When a request or status entry was submitted: kept for the session
     /// summary's read times (`larp_gpu::note_dstorage_read`).
@@ -62,11 +97,8 @@ mod off {
         }
     }
 
-    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
-        f()
-    }
     pub(crate) fn started(_: Stamp) {}
-    pub(crate) fn finished(_: &super::super::Request, _: Served) {}
+    pub(crate) fn finished(_: &super::super::Request, _: Served) { super::finish_timing(); }
     pub(crate) fn status_written(_: Stamp) {}
     pub(crate) fn depth(_: usize) {}
     pub(crate) fn refused() {}
@@ -74,13 +106,12 @@ mod off {
 
 #[cfg(feature = "diagnostics")]
 mod on {
-    use std::cell::Cell;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
     use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
-    use super::{Phase, Served};
+    use super::{PHASES, Served};
 
     /// When a request or status entry was submitted.
     #[derive(Clone, Copy)]
@@ -96,7 +127,6 @@ mod on {
         }
     }
 
-    const PHASES: usize = 5;
     /// Plain, decoded, stored (failed requests are counted, not timed).
     const SERVED: usize = 3;
     /// Kinds: plain, zlib, BCPack by BC format (2 + format), zlib then
@@ -123,35 +153,6 @@ mod on {
     static STATUS_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
-    thread_local! {
-        /// The phase this worker is in and since when, and the nanoseconds
-        /// charged to each phase of its request so far.
-        static NOW: Cell<(Option<Phase>, Option<Instant>)> = const { Cell::new((None, None)) };
-        static SPENT: Cell<[u64; PHASES]> = const { Cell::new([0; PHASES]) };
-    }
-
-    /// Charges the stretch since the last boundary to the phase it was in;
-    /// `next` is the phase from now.
-    fn boundary(next: Option<Phase>) -> Option<Phase> {
-        let now = Instant::now();
-        let (phase, since) = NOW.get();
-        if let (Some(phase), Some(since)) = (phase, since) {
-            let mut spent = SPENT.get();
-            spent[phase as usize] += now.duration_since(since).as_nanos() as u64;
-            SPENT.set(spent);
-        }
-        NOW.set((next, Some(now)));
-        phase
-    }
-
-    /// Runs `f` in `phase`; a phase inside it takes its own stretch.
-    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
-        let outer = boundary(Some(phase));
-        let result = f();
-        boundary(outer);
-        result
-    }
-
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
         push(&QUEUE_US, queued.0.elapsed().as_micros());
@@ -166,8 +167,7 @@ mod on {
 
     /// A worker has run `request`.
     pub(crate) fn finished(request: &Request, served: Served) {
-        boundary(None);
-        let spent = SPENT.replace([0; PHASES]);
+        let spent = super::finish_timing();
         let options = request.options;
         let bc = ((options & BCPACK) >> 1) as usize;
         let kind = match (options & ZLIB != 0, bc) {

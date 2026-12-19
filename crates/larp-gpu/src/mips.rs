@@ -365,6 +365,8 @@ struct Change {
     /// Its buffers not yet landed and detiled.
     open: u32,
     issued: bool,
+    /// A read or a detile failed. Keep the previous image on completion.
+    failed: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
     done: BTreeSet<(u32, u32)>,
     /// The name of its texture, if the handle's content has one.
@@ -396,6 +398,8 @@ struct Record {
     shown_hashes: Option<Arc<Hashes>>,
     /// The first level of the last change opened.
     target: u32,
+    /// A failed change left the actual image behind the title's queued target.
+    recovering: bool,
     /// Changes not complete, oldest first.
     changes: VecDeque<Change>,
     next_change: u64,
@@ -1005,6 +1009,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     r.next_change += 1;
     r.target = first;
     r.changes.push_back(Change {
+        failed: false,
         id,
         first,
         new,
@@ -1042,6 +1047,7 @@ pub fn hand_out(range: &Range) -> u64 {
         shown_whole: false,
         shown_hashes: None,
         target: range.first,
+        recovering: false,
         changes: VecDeque::new(),
         next_change: 0,
         cpu_slices: BTreeMap::new(),
@@ -1391,11 +1397,12 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
 /// If that lies in a transient buffer, the bytes it names are landed; the
 /// buffer whose every byte has then landed is detiled here and its uploads
 /// queued, and the changes this completes are completed here. The request's
-/// hold on the buffer's memory goes at the end.
-pub fn landed(into: Destination, ok: bool) {
-    let Destination::Buffer(hold) = into else { return };
+/// hold on the buffer's memory goes at the end. Returns false when an
+/// otherwise successful storage read could not be converted for upload.
+pub fn landed(into: Destination, ok: bool) -> bool {
+    let Destination::Buffer(hold) = into else { return true };
     if hold.len == 0 {
-        return;
+        return true;
     }
     // The buffer, once all its bytes have landed, with what its change
     // needs for the detiling (or, a read for the check, the found texture).
@@ -1465,12 +1472,13 @@ pub fn landed(into: Destination, ok: bool) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
             return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
         }
-        // (Nothing to detile: the change goes on without it.)
+        // A failed/cancelled read must not publish an incomplete replacement.
+        c.failed |= b.failed;
         c.open -= 1;
         advance(&mut m.store, handle, r);
         None
     });
-    let Some((b, work)) = complete else { return };
+    let Some((b, work)) = complete else { return true };
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
         Some((Some(layout), first)) => Some((layout, first)),
@@ -1493,12 +1501,12 @@ pub fn landed(into: Destination, ok: bool) {
             let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
-            return;
+            return true;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
-            if d.upload.is_some() || !d.gpu.is_empty() {
+            if !d.failed && (d.upload.is_some() || !d.gpu.is_empty()) {
                 made_at_landing(&hosted);
             }
             (id, d, shape, new, origin)
@@ -1522,29 +1530,34 @@ pub fn landed(into: Destination, ok: bool) {
             )
         });
     }
+    let detile_ok = !d.failed;
     // The buffer goes here, its bytes in upload memory: the map's reference
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        // Queued under the handles' lock, before a completion it allows.
-        if let Some(upload) = d.upload {
-            queue([upload]);
+        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
+        c.failed |= !detile_ok;
+        if !c.failed {
+            // Queue every successful piece before allowing its completion.
+            if let Some(upload) = d.upload {
+                queue([upload]);
+            }
+            queue(d.gpu);
+            c.done.extend(d.done);
+            c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
+            for (slice, image) in d.cpu {
+                r.cpu_slices.insert(slice, image);
+            }
         }
-        queue(d.gpu);
-        for (slice, image) in d.cpu {
-            r.cpu_slices.insert(slice, image);
-        }
+        c.open -= 1;
         if r.range.cpu_read && r.cpu_image.is_none() {
             r.cpu_image = cpu_image_of(r, &shape);
         }
-        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
-        c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
-        c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+    detile_ok
 }
 
 /// Help the drain resolve large bursts without waiting for a single
@@ -1746,6 +1759,8 @@ struct Detiled {
     done: Vec<(u32, u32)>,
     /// A level the change brings lies partly in the buffer, or none whole.
     misplaced: bool,
+    /// The detile could not complete because allocation or conversion failed.
+    failed: bool,
     /// Level 0's slices as plain images, for [`cpu_image`].
     cpu: Vec<(u32, Vec<u8>)>,
     /// Asked for ([`kept_check`]): a hash of each piece detiled, (level,
@@ -1886,6 +1901,7 @@ fn detile(
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
+        failed: false,
         cpu: Vec::new(),
         hashes: Vec::new(),
     };
@@ -1991,6 +2007,7 @@ fn detile(
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
+        d.failed = true;
         return d;
     };
     let mut copies = Vec::with_capacity(cpu_parts.len());
@@ -2012,6 +2029,7 @@ fn detile(
         crate::detile_gpu::cpu_timed(timed.elapsed().as_nanos() as u64, detile_parts.len() as u64);
         if !detiled {
             add(NOT_DETILED, 1);
+            d.failed = true;
             continue;
         }
         for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
@@ -2080,10 +2098,25 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
+fn failed_change(r: &mut Record, levels: u32) {
+    r.recovering = true;
+    if r.changes.is_empty() {
+        // A retry must request every missing level from the actual backing.
+        r.target = r.shown.as_ref().map_or(levels, |(first, ..)| *first);
+    }
+}
+
 fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+    if c.failed {
+        // Keep the last valid image; a retry must use its actual level set.
+        let levels = levels_of(r);
+        failed_change(r, levels);
+        return;
+    }
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
+        r.recovering = false;
         // The texture it shows already: the change's hold is let go.
         if r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &hosted)) {
             store.release(name, &hosted);
@@ -2114,6 +2147,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     // The levels it holds already, with nothing brought: no change.
     if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
+        r.recovering = false;
         return;
     }
     // Whether it will hold every piece of its levels, and their hashes.
@@ -2160,6 +2194,13 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
+    if r.recovering && !whole {
+        // Queued changes may assume the failed change supplied kept levels.
+        // Retain the last image until a complete replacement can be made.
+        failed_change(r, layout.desc.mips);
+        return;
+    }
+    r.recovering = false;
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -2945,6 +2986,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         shown_whole: false,
         shown_hashes: None,
         target: 0,
+        recovering: false,
         changes: VecDeque::new(),
         next_change: 0,
         cpu_slices: BTreeMap::new(),
@@ -4238,6 +4280,23 @@ mod kept_grace_tests {
         store.kept.insert(store.tick, name);
         store.kept_bytes += bytes;
         name
+    }
+
+    #[test]
+    fn cancelled_or_failed_initial_mip_can_retry_all_levels() {
+        let mut record = Record {
+            range: Range {
+                kind: Kind::Whole, texinfo: 0, class: 0, desc: [0; 14],
+                first: 2, size: 0, cpu_read: false, shifted: false, content: None,
+            },
+            key: [0; 14], shown: None, shown_name: None, shown_whole: false,
+            shown_hashes: None, target: 2, recovering: false, changes: VecDeque::new(),
+            next_change: 0, cpu_slices: BTreeMap::new(), cpu_image: None, loaded: None,
+        };
+        failed_change(&mut record, 8);
+        assert!(record.recovering);
+        assert_eq!(record.target, 8);
+        assert!(record.shown.is_none());
     }
 
     #[test]

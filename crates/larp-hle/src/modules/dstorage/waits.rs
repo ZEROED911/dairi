@@ -83,6 +83,19 @@ pub(super) fn quantiles(counts: &[u64]) -> (u64, u64, u64) {
 
 static BLOCKED: Spread = Spread::new();
 static AHEAD: Spread = Spread::new();
+// Exclusive worker time of completed requests, in Phase order.
+static STAGES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COMPLETED: AtomicU64 = AtomicU64::new(0);
+static MIP_NS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn mip_landed(spent: std::time::Duration) {
+    MIP_NS.fetch_add(spent.as_nanos() as u64, Relaxed);
+}
+
+pub(super) fn stages(ns: [u64; 5]) {
+    for (total, elapsed) in STAGES.iter().zip(ns) { total.fetch_add(elapsed, Relaxed); }
+    COMPLETED.fetch_add(1, Relaxed);
+}
 /// Reads the title's first ask of a status moved up while they waited,
 /// reads moved up while a worker held them, and starts refused for
 /// staging space: blocked reads, reads ahead.
@@ -144,7 +157,10 @@ pub(super) fn report() {
     let refused = REFUSED.each_ref().map(|r| r.swap(0, Relaxed));
     let (sn, _, s99, smost) = SHARED.take();
     let demanded = SHARED_DEMANDED.swap(0, Relaxed);
-    if bn + an == 0 {
+    let completed = COMPLETED.swap(0, Relaxed);
+    let mip_ns = MIP_NS.swap(0, Relaxed);
+    let stage = STAGES.each_ref().map(|total| total.swap(0, Relaxed));
+    if bn + an + completed == 0 && mip_ns == 0 && stage.iter().all(|&ns| ns == 0) {
         return;
     }
     let ms = |us: u64| us as f64 / 1e3;
@@ -165,6 +181,13 @@ pub(super) fn report() {
         shared_p99_ms = format!("{:.1}", ms(s99)),
         shared_max_ms = format!("{:.1}", ms(smost)),
         shared_demanded = demanded,
+        completed,
+        read_worker_ms = format!("{:.1}", stage[0] as f64 / 1e6),
+        inflate_worker_ms = format!("{:.1}", stage[1] as f64 / 1e6),
+        unpack_worker_ms = format!("{:.1}", stage[2] as f64 / 1e6),
+        write_worker_ms = format!("{:.1}", stage[3] as f64 / 1e6),
+        store_worker_ms = format!("{:.1}", stage[4] as f64 / 1e6),
+        mip_landing_worker_ms = format!("{:.1}", mip_ns as f64 / 1e6),
         "dstorage queue: the last 5 s"
     );
 }

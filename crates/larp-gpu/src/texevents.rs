@@ -3617,7 +3617,15 @@ pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
 /// `len` bytes of the upload memory the registry's copies are cut from: the
 /// buffer, the offset in it, where the CPU writes them (`crate::mips`).
 pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-    upload_then(len, |_| true, |_, cut| cut)
+    upload_then(len, |_| true, |_, cut| cut).or_else(|| {
+        // A small mip can still fit when the shared arena allocation fails
+        // under pressure. Large cuts already tried this dedicated route.
+        if len == 0 || len > OWN_UPLOAD { return None; }
+        match make_upload(Want::Own(len))? {
+            Made::Own(buffer, data) => Some((buffer, 0, data)),
+            Made::Arena(_) => None,
+        }
+    })
 }
 
 /// The memory `[start, start + len)` holds no texture any more: the entries
