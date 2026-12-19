@@ -87,6 +87,10 @@ static AHEAD: Spread = Spread::new();
 /// reads moved up while a worker held them, and starts refused for
 /// staging space: blocked reads, reads ahead.
 static PROMOTED: AtomicU64 = AtomicU64::new(0);
+/// Followers of a shared decode, from join to its result (the fanout's
+/// wait), and shared decodes promoted by a blocked follower.
+static SHARED: Spread = Spread::new();
+static SHARED_DEMANDED: AtomicU64 = AtomicU64::new(0);
 static PROMOTED_RUNNING: AtomicU64 = AtomicU64::new(0);
 static REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// First asks of a status while pending, ever: a worker holding a read
@@ -116,6 +120,16 @@ pub(super) fn promoted_running() {
     PROMOTED_RUNNING.fetch_add(1, Relaxed);
 }
 
+/// A follower waited `waited` for its shared decode's result.
+pub(super) fn shared_waited(waited: std::time::Duration) {
+    SHARED.note(u64::try_from(waited.as_micros()).unwrap_or(u64::MAX));
+}
+
+/// A blocked follower promoted the read-ahead leading its shared decode.
+pub(super) fn shared_demanded() {
+    SHARED_DEMANDED.fetch_add(1, Relaxed);
+}
+
 /// A start was refused for staging space.
 pub(super) fn refused(blocked: bool) {
     REFUSED[usize::from(!blocked)].fetch_add(1, Relaxed);
@@ -128,6 +142,8 @@ pub(super) fn report() {
     let promoted = PROMOTED.swap(0, Relaxed);
     let running = PROMOTED_RUNNING.swap(0, Relaxed);
     let refused = REFUSED.each_ref().map(|r| r.swap(0, Relaxed));
+    let (sn, _, s99, smost) = SHARED.take();
+    let demanded = SHARED_DEMANDED.swap(0, Relaxed);
     if bn + an == 0 {
         return;
     }
@@ -145,6 +161,10 @@ pub(super) fn report() {
         promoted_running = running,
         refused_blocked = refused[0],
         refused_ahead = refused[1],
+        shared_waits = sn,
+        shared_p99_ms = format!("{:.1}", ms(s99)),
+        shared_max_ms = format!("{:.1}", ms(smost)),
+        shared_demanded = demanded,
         "dstorage queue: the last 5 s"
     );
 }

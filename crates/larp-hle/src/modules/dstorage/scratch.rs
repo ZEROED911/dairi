@@ -14,6 +14,42 @@
 //! it this request: the bytes are the same.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// Memory pressure (`larp_gpu::on_pressure`): workers stop keeping buffers.
+static PRESSED: AtomicBool = AtomicBool::new(false);
+
+/// Records pressure; returns whether it newly began, so the caller can wake
+/// idle workers to give back what they keep ([`release_if_pressed`]).
+pub(super) fn pressure(pressed: bool) -> bool {
+    PRESSED.swap(pressed, Relaxed) != pressed && pressed
+}
+
+fn retain(pressed: bool, critical: bool) -> bool {
+    !pressed && !critical
+}
+
+fn keeping() -> bool {
+    retain(PRESSED.load(Relaxed), larp_gpu::memory_critical())
+}
+
+/// An idle worker gives back both kept buffers while memory is pressed.
+pub(super) fn release_if_pressed() {
+    if !keeping() {
+        release();
+    }
+}
+
+fn release() {
+    // Take the buffers out before freeing them, outside the cell borrows.
+    let kept = KEPT.with(|k| k.each_ref().map(|b| std::mem::take(&mut *b.borrow_mut())));
+    drop(kept);
+}
+
+#[cfg(test)]
+fn kept_bytes() -> usize {
+    KEPT.with(|k| k.iter().map(|b| b.borrow().capacity()).sum())
+}
 
 /// The largest buffer a worker keeps, of each kind: twelve workers keep 96
 /// MiB at most.
@@ -47,8 +83,9 @@ pub(super) fn with<R>(kind: Kind, len: usize, f: impl FnOnce(&mut [u8]) -> R) ->
         buffer.resize(len.next_power_of_two().min(KEPT_MOST), 0);
     }
     let result = f(&mut buffer[..len]);
-    // An active lane releases its spare as soon as commit is tight.
-    if !larp_gpu::memory_critical() {
+    // An active lane releases its spare under pressure, not only when commit
+    // is already critical.
+    if keeping() {
         KEPT.with(|k| *k[kind as usize].borrow_mut() = buffer);
     }
     result
@@ -80,5 +117,19 @@ mod tests {
             let at = outer.as_ptr() as usize;
             with(Kind::Source, 64, |inner| assert_ne!(inner.as_ptr() as usize, at));
         });
+    }
+
+    #[test]
+    fn pressure_stops_keeping_and_an_idle_release_returns_both_kinds() {
+        assert!(super::retain(false, false));
+        assert!(!super::retain(true, false));
+        assert!(!super::retain(false, true));
+        with(Kind::Source, 1 << 16, |b| b.fill(1));
+        with(Kind::Packed, 1 << 16, |b| b.fill(2));
+        assert!(super::kept_bytes() >= 2 << 16);
+        super::release();
+        assert_eq!(super::kept_bytes(), 0);
+        // Kept again afterwards, and the bytes a stage sees are its own.
+        assert_eq!(with(Kind::Source, 8, |b| { b.fill(5); b.iter().map(|&x| u32::from(x)).sum::<u32>() }), 40);
     }
 }

@@ -699,20 +699,44 @@ impl Slots {
         free > 0 && (blocked || blocked_waiting == 0)
     }
 
+    #[cfg(test)]
     fn take(&self, blocked: bool) -> SlotHeld<'_> {
+        self.take_with(|| blocked)
+    }
+
+    /// As [`Slots::take`], re-reading `blocked` at each wake: a read ahead
+    /// whose shared decode a blocked read joined meanwhile ([`join`]) is
+    /// counted and served as blocked from then on. Blocked never reverts.
+    fn take_with(&self, blocked: impl Fn() -> bool) -> SlotHeld<'_> {
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        if !Self::may_take(free.0, free.1, blocked) {
-            // A decode waits for a slot: counted for the session summary.
-            let waiting = std::time::Instant::now();
-            free.1 += usize::from(blocked);
-            while !Self::may_take(free.0, free.1, blocked) {
-                free = self.freed.wait(free).unwrap_or_else(|e| e.into_inner());
+        let mut counted = false;
+        let mut waiting = None;
+        loop {
+            let now_blocked = counted || blocked();
+            if Self::may_take(free.0, free.1, now_blocked) {
+                break;
             }
-            free.1 -= usize::from(blocked);
+            if now_blocked && !counted {
+                free.1 += 1;
+                counted = true;
+            }
+            // A decode waits for a slot: counted for the session summary.
+            waiting.get_or_insert_with(std::time::Instant::now);
+            free = self.freed.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        free.1 -= usize::from(counted);
+        if let Some(waiting) = waiting {
             larp_gpu::note_dstorage_slot_wait(waiting.elapsed());
         }
         free.0 -= 1;
         SlotHeld(self)
+    }
+
+    /// Wakes every slot waiter to re-read its demand, under the lock so a
+    /// waiter between its check and its wait cannot miss it.
+    fn wake(&self) {
+        drop(self.free.lock().unwrap_or_else(|e| e.into_inner()));
+        self.freed.notify_all();
     }
 }
 
@@ -740,7 +764,14 @@ static DECODE: OnceLock<Slots> = OnceLock::new();
 
 /// Holds a decode slot for an inflate or an unpack ([`decode_slots`]).
 fn decode_slot() -> Option<SlotHeld<'static>> {
-    DECODE.get().map(|slots| slots.take(DECODING_BLOCKED.get()))
+    DECODE.get().map(|slots| slots.take_with(|| DECODING_BLOCKED.get() || join::leader_demanded()))
+}
+
+/// A blocked read joined a shared decode: its leader may wait for a slot.
+fn wake_decode_slots() {
+    if let Some(slots) = DECODE.get() {
+        slots.wake();
+    }
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -820,7 +851,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         // for re-reads and data waiting for the store's writer.
         larp_gpu::on_dstorage_bytes(|| inflate_cache::held() + store::pending_bytes() + join::held());
         // Under memory pressure the decoded working set shrinks to a quarter.
-        larp_gpu::on_pressure(|pressed| { join::pressure(pressed); inflate_cache::pressure(pressed) });
+        let _ = RUNNING.set(scheduler);
+        larp_gpu::on_pressure(storage_pressure);
         if overridden.is_some() {
             tracing::info!(workers = started, decode_slots = slots, "dstorage: decode slots set by DAIRI_EXP_DSTORAGE_SLOTS");
         } else {
@@ -832,6 +864,26 @@ fn scheduler() -> Option<&'static Scheduler> {
         larp_gpu::on_report(stats::report);
     });
     Some(scheduler)
+}
+
+/// The DirectStorage giver: shrinks the shared and inflate working sets and
+/// stops workers keeping scratch. Idle workers keep theirs until woken, so
+/// they are woken once when pressure begins, under the lock: a worker
+/// deciding to sleep sees the new state or is already waiting.
+/// The scheduler once its workers started, for the pressure giver: never
+/// `scheduler()`, whose start-up may be waiting on the givers' lock.
+static RUNNING: OnceLock<&'static Scheduler> = OnceLock::new();
+
+fn storage_pressure(pressed: bool) -> u64 {
+    join::pressure(pressed);
+    if scratch::pressure(pressed)
+        && let Some(scheduler) = RUNNING.get()
+    {
+        drop(scheduler.lock());
+        scheduler.work.notify_all();
+        scheduler.blocked_work.notify_all();
+    }
+    inflate_cache::pressure(pressed)
 }
 
 impl Scheduler {
@@ -920,6 +972,7 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
             if let Some(urgent) = crate::modules::placement::worker_urgency(reserved, None, false) {
                 crate::modules::placement::set_background_urgent(urgent);
             }
+            scratch::release_if_pressed();
             lanes = wakes.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -948,11 +1001,13 @@ fn work(scheduler: &'static Scheduler, reserved: bool, index: usize, ahead: usiz
         let mut checked_asks = asks;
         let mut refresh_demand = |blocked: &mut bool| {
             let asks = waits::asks();
-            if *blocked || checked_asks == asks {
+            // A blocked follower joined the shared decode this worker leads.
+            let demanded = !*blocked && join::leader_demanded();
+            if *blocked || (!demanded && checked_asks == asks) {
                 return;
             }
             checked_asks = asks;
-            let promoted = scheduler.lock().promote(lane, seq, staging, blocked);
+            let promoted = scheduler.lock().promote(lane, seq, staging, blocked, demanded);
             if promoted {
                 waits::promoted_running();
                 crate::modules::placement::set_background_urgent(true);
@@ -1219,16 +1274,18 @@ impl Lanes {
     }
 
     /// Move an in-flight read's staging to the blocked readers' share
-    /// when the title asks for a status that depends on it.
-    fn promote(&mut self, lane: u64, seq: u64, staging: u64, blocked: &mut bool) -> bool {
+    /// when the title asks for a status that depends on it, or when a
+    /// blocked read waits on the shared decode it leads (`demanded`).
+    fn promote(&mut self, lane: u64, seq: u64, staging: u64, blocked: &mut bool, demanded: bool) -> bool {
         if *blocked {
             return false;
         }
-        let waited = self
-            .lanes
-            .get(&lane)
-            .and_then(Lane::blocked_before)
-            .is_some_and(|before| seq < before);
+        let waited = demanded
+            || self
+                .lanes
+                .get(&lane)
+                .and_then(Lane::blocked_before)
+                .is_some_and(|before| seq < before);
         if waited {
             *blocked = true;
             self.staged_ahead -= staging;
@@ -3155,15 +3212,15 @@ mod queue_tests {
         let mut job = lanes.start().expect("a read ahead");
         assert!(!job.blocked);
         assert_eq!(lanes.staged_ahead, 1 << 20);
-        assert!(!lanes.promote(job.lane, job.seq, job.staging, &mut job.blocked), "nothing waited on yet");
+        assert!(!lanes.promote(job.lane, job.seq, job.staging, &mut job.blocked, false), "nothing waited on yet");
         push_status(&mut lanes, 1, array, 0);
         let asks = waits::asks();
         assert_eq!(status_result(array, 0), E_PENDING);
         assert!(waits::asks() > asks, "a first ask is counted");
-        assert!(lanes.promote(job.lane, job.seq, job.staging, &mut job.blocked));
+        assert!(lanes.promote(job.lane, job.seq, job.staging, &mut job.blocked, false));
         assert!(job.blocked);
         assert_eq!((lanes.staged, lanes.staged_ahead), (1 << 20, 0));
-        assert!(!lanes.promote(job.lane, job.seq, job.staging, &mut job.blocked), "once");
+        assert!(!lanes.promote(job.lane, job.seq, job.staging, &mut job.blocked, false), "once");
         lanes.finish(&job, Ok(()));
         assert_eq!((lanes.staged, lanes.staged_ahead), (0, 0));
         assert!(is_complete(array, 0));
@@ -3180,6 +3237,50 @@ mod queue_tests {
         let held = slots.take(true);
         drop(held);
         let _again = slots.take(false);
+    }
+
+    #[test]
+    fn a_read_ahead_decode_turned_blocked_while_waiting_takes_the_next_slot_first() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let slots = Slots::new(1);
+        let held = slots.take(false);
+        let demanded = AtomicBool::new(false);
+        let order = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _slot = slots.take(false);
+                order.lock().unwrap().push("ahead");
+            });
+            s.spawn(|| {
+                let _slot = slots.take_with(|| demanded.load(Ordering::Acquire));
+                order.lock().unwrap().push("leader");
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            // A blocked follower joins the waiting leader's shared decode.
+            demanded.store(true, Ordering::Release);
+            slots.wake();
+            while slots.free.lock().unwrap().1 != 1 {
+                std::thread::yield_now();
+            }
+            drop(held);
+        });
+        assert_eq!(*order.lock().unwrap(), ["leader", "ahead"]);
+        assert_eq!(*slots.free.lock().unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn a_running_read_ahead_leading_a_demanded_decode_moves_to_the_blocked_share() {
+        let mut lanes = test_lanes(1 << 20);
+        lanes.staged = 300;
+        lanes.staged_ahead = 300;
+        let mut blocked = false;
+        assert!(!lanes.promote(7, 3, 300, &mut blocked, false));
+        assert!(lanes.promote(7, 3, 300, &mut blocked, true));
+        assert!(blocked);
+        assert_eq!((lanes.staged, lanes.staged_ahead), (300, 0));
+        // Once blocked, never promoted (and never counted) twice.
+        assert!(!lanes.promote(7, 3, 300, &mut blocked, true));
+        assert_eq!(lanes.staged_ahead, 0);
     }
 
     #[test]

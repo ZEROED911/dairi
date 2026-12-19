@@ -1,6 +1,7 @@
 //! A bounded single-flight table for immutable file decodes. No destination
 //! pointers, file ownership or scheduler status entries are stored here.
 use super::{E_ABORT, E_FAIL, HRESULT, Served};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -34,9 +35,42 @@ impl Cancellation {
 struct Flight {
     reserved: u64,
     members: AtomicUsize,
+    /// A follower whose own read the title is blocked on joined: the
+    /// leader's decode serves a blocked destination and must not queue
+    /// behind blocked decodes for a slot as a read ahead would.
+    demanded: AtomicBool,
     producer: Option<larp_gpu::deadline::Producer>,
     result: Mutex<Option<Decoded>>,
     complete: Condvar,
+}
+
+thread_local! {
+    /// The flight this worker is decoding as leader, while it decodes.
+    static LEADING: RefCell<Option<Arc<Flight>>> = const { RefCell::new(None) };
+}
+
+/// Publishes the leader's flight to its own thread for the duration of its
+/// decode, restored on unwind too.
+struct Leading(Option<Arc<Flight>>);
+impl Leading {
+    fn enter(flight: Arc<Flight>) -> Self { Leading(LEADING.with(|l| l.borrow_mut().replace(flight))) }
+}
+impl Drop for Leading {
+    fn drop(&mut self) { let prior = self.0.take(); LEADING.with(|l| *l.borrow_mut() = prior); }
+}
+
+/// Whether this thread leads a shared decode a blocked destination waits on.
+pub(super) fn leader_demanded() -> bool {
+    LEADING.with(|l| l.borrow().as_ref().is_some_and(|flight| flight.demanded.load(Ordering::Acquire)))
+}
+
+/// A follower blocked by the title marks its flight once and wakes the
+/// decode-slot waiters so a leader parked as a read ahead re-ranks itself.
+fn demand(flight: &Flight, blocked: bool) {
+    if blocked && !flight.demanded.swap(true, Ordering::AcqRel) {
+        super::waits::shared_demanded();
+        super::wake_decode_slots();
+    }
 }
 
 impl Drop for Flight {
@@ -101,7 +135,7 @@ fn find(key: Key) -> Option<(Member, bool)> {
     let budget = if PRESSED.load(Ordering::Relaxed) { MAX_BYTES / 4 } else { MAX_BYTES };
     BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used|
         (used.saturating_add(reserved) <= budget).then_some(used + reserved)).ok()?;
-    let flight = Arc::new(Flight { reserved, members: AtomicUsize::new(1),
+    let flight = Arc::new(Flight { reserved, members: AtomicUsize::new(1), demanded: AtomicBool::new(false),
         producer: larp_gpu::deadline::Producer::registered(),
         result: Mutex::new(None), complete: Condvar::new() });
     table.insert(key, Arc::downgrade(&flight));
@@ -120,6 +154,15 @@ pub(super) fn decode(
     key: Key, refresh: &mut impl FnMut(), cancelled: impl Fn() -> bool,
     decode: impl FnOnce(&mut dyn FnMut()) -> Decoded,
 ) -> Option<Result<SharedBytes, HRESULT>> {
+    decode_as(key, refresh, cancelled, || super::DECODING_BLOCKED.get(), decode)
+}
+
+/// As [`decode`], with `blocked` telling whether this worker's own read is
+/// one the title waits on (re-read after each refresh while following).
+fn decode_as(
+    key: Key, refresh: &mut impl FnMut(), cancelled: impl Fn() -> bool, blocked: impl Fn() -> bool,
+    decode: impl FnOnce(&mut dyn FnMut()) -> Decoded,
+) -> Option<Result<SharedBytes, HRESULT>> {
     if !enabled() { return None; }
     let (member, first) = find(key)?;
     let flight = &member.0;
@@ -130,6 +173,7 @@ pub(super) fn decode(
         let result = if cancelled() && flight.members.compare_exchange(1, MAX_MEMBERS + 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             Err(E_ABORT)
         } else {
+            let _leading = Leading::enter(flight.clone());
             decode(refresh).and_then(|(bytes, served)| {
                 if bytes.len() <= key.destination_size as usize { Ok((bytes, served)) } else { Err(E_FAIL) }
             })
@@ -138,15 +182,22 @@ pub(super) fn decode(
         result
     } else {
         let _loan = flight.producer.as_ref().and_then(|producer| producer.waiting());
+        let waiting = std::time::Instant::now();
+        demand(flight, blocked());
         let mut result = flight.result.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
+        let joined = loop {
             if cancelled() { return Some(Err(E_ABORT)); }
             if let Some(result) = result.as_ref() { break result.clone(); }
             let (guard, _) = flight.complete.wait_timeout(result, Duration::from_millis(2)).unwrap_or_else(|e| e.into_inner());
             drop(guard);
             refresh();
+            // The title may have begun waiting on this read meanwhile.
+            demand(flight, blocked());
             result = flight.result.lock().unwrap_or_else(|e| e.into_inner());
-        }
+        };
+        drop(result);
+        super::waits::shared_waited(waiting.elapsed());
+        joined
     };
     if cancelled() {
         return Some(Err(E_ABORT));
@@ -189,5 +240,49 @@ mod tests {
         assert!(held() >= 4096);
         assert_eq!(retained.bytes(), &result[..]);
         println!("immutable decode: 9 destinations, one decode, 4096 exact bytes each");
+    }
+
+    #[test]
+    fn a_blocked_follower_promotes_its_read_ahead_leader_and_a_read_ahead_follower_does_not() {
+        let key = Key { generation: 43, offset: 1024, source_size: 64, destination_size: 2048, intermediate_size: 0, options: 1 };
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let follower_in = Arc::new(AtomicBool::new(false));
+        let blocked_now = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|threads| {
+            let leader = {
+                let started = started.clone();
+                let follower_in = follower_in.clone();
+                threads.spawn(move || {
+                    decode_as(key, &mut || {}, || false, || false, |_| {
+                        assert!(!leader_demanded());
+                        started.wait();
+                        // A read-ahead follower joined: still not demanded.
+                        while !follower_in.load(Ordering::Acquire) { std::thread::yield_now(); }
+                        std::thread::sleep(Duration::from_millis(10));
+                        let early = leader_demanded();
+                        let begun = std::time::Instant::now();
+                        while !leader_demanded() && begun.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(1)); }
+                        assert!(!early, "a read-ahead follower must not promote the leader");
+                        assert!(leader_demanded(), "the blocked follower's demand never reached the leader");
+                        Ok((Arc::new(vec![9u8; 2048]), Served::Decoded))
+                    }).unwrap().unwrap()
+                })
+            };
+            started.wait();
+            let blocked_now = blocked_now.clone();
+            let follower_in2 = follower_in.clone();
+            let follower = threads.spawn(move || {
+                let mut once = false;
+                decode_as(key, &mut || {
+                    // The title begins waiting on this read after it joined.
+                    if !once { once = true; follower_in2.store(true, Ordering::Release); std::thread::sleep(Duration::from_millis(250)); blocked_now.store(true, Ordering::Release); }
+                }, || false, || blocked_now.load(Ordering::Acquire), |_| panic!("follower must not decode")).unwrap().unwrap()
+            });
+            let (led, followed) = (leader.join().unwrap(), follower.join().unwrap());
+            assert_eq!(led.bytes(), &[9u8; 2048]);
+            assert_eq!(followed.bytes(), &[9u8; 2048]);
+        });
+        // The leader's thread-local publication ended with its decode.
+        assert!(!leader_demanded());
     }
 }
