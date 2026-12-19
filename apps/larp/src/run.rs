@@ -304,6 +304,7 @@ pub fn run(
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::main_title_thread)? };
     let joined = main.join();
     // The one-line A/B summary of the session, whichever way it ended.
+    larp_gpu::pipeline::shutdown_workers();
     larp_gpu::log_session_summary();
     larp_core::logging::drain();
     let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;

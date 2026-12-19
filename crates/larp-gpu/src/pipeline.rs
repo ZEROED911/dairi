@@ -1423,6 +1423,16 @@ pub fn save_pipeline_cache() {
     blobs::save_created();
 }
 
+/// Terminates any active isolated driver-bake worker processes cleanly.
+pub fn shutdown_workers() {
+    driver::shutdown();
+}
+
+/// Trims idle isolated driver-bake worker processes under memory pressure.
+pub(crate) fn trim_idle_workers() -> u64 {
+    driver::trim_idle()
+}
+
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn blobs_report() {

@@ -28,6 +28,7 @@ const MAGIC: u32 = 0x3353_4f50;
 const COMPUTE: u32 = 0;
 const GRAPHICS: u32 = 1;
 static POOL: OnceLock<Vec<Mutex<Option<Worker>>>> = OnceLock::new();
+static ACTIVE_HANDLES: Mutex<Vec<(u32, OwnedHandle)>> = Mutex::new(Vec::new());
 static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 static WORK_US: AtomicU64 = AtomicU64::new(0);
@@ -36,6 +37,30 @@ pub(super) fn accepted() { ACCEPTED.fetch_add(1, Relaxed); }
 
 pub(super) fn totals() -> (u64, u64, u64) {
     (ATTEMPTS.load(Relaxed), ACCEPTED.load(Relaxed), WORK_US.load(Relaxed))
+}
+
+/// Drops idle isolated driver-bake helpers without blocking on active jobs.
+pub(super) fn trim_idle() -> u64 {
+    let Some(pool) = POOL.get() else { return 0 };
+    let mut dropped = 0u64;
+    for slot in pool {
+        if let Ok(mut guard) = slot.try_lock()
+            && guard.take().is_some()
+        {
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+/// Best-effort non-blocking termination of all driver-bake helper processes at exit.
+pub(super) fn shutdown() {
+    let _ = trim_idle();
+    let handles = std::mem::take(&mut *ACTIVE_HANDLES.lock().unwrap_or_else(|e| e.into_inner()));
+    for (_, handle) in handles {
+        // SAFETY: duplicated handle to a helper child process owned by this pool.
+        unsafe { TerminateProcess(handle.as_raw_handle(), 1); }
+    }
 }
 
 fn enabled() -> bool {
@@ -129,7 +154,20 @@ impl Worker {
             .spawn()?;
         let result = Self::from_child(&mut child);
         match result {
-            Ok((input, output, watch, monitor)) => Ok(Self { child, input, output, watch, monitor: Some(monitor), jobs: 0 }),
+            Ok((input, output, watch, monitor)) => {
+                let mut dup = std::ptr::null_mut();
+                // SAFETY: duplicate child handle for non-blocking process-exit cleanup.
+                let registered = unsafe {
+                    let current = GetCurrentProcess();
+                    DuplicateHandle(current, child.as_raw_handle(), current, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS) != 0
+                };
+                if registered {
+                    // SAFETY: `dup` is a valid duplicated process handle.
+                    let owned = unsafe { OwnedHandle::from_raw_handle(dup) };
+                    ACTIVE_HANDLES.lock().unwrap_or_else(|e| e.into_inner()).push((child.id(), owned));
+                }
+                Ok(Self { child, input, output, watch, monitor: Some(monitor), jobs: 0 })
+            }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -222,6 +260,11 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        let id = self.child.id();
+        ACTIVE_HANDLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(pid, _)| *pid != id);
         self.watch.state.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
         self.watch.changed.notify_one();
         let _ = self.child.kill();
@@ -463,4 +506,9 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trim_idle_and_shutdown_are_non_blocking_when_pool_uninitialized_or_empty() {
+        assert_eq!(trim_idle(), 0);
+        shutdown();
+    }
 }

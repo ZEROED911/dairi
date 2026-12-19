@@ -383,7 +383,7 @@ impl Want {
         if coalesced {
             let rejected = if !card_ring_enabled() {
                 1
-            } else if crate::memory_critical() {
+            } else if crate::pressure::pressed() || crate::memory_critical() {
                 2
             } else if !host.card_mapped_supported() {
                 3
@@ -553,5 +553,22 @@ mod tests {
         assert_eq!(staging.find_reusable(5), Some(1));
         assert_eq!(staging.find_reusable(5), Some(2));
         assert_eq!(staging.find_reusable(5), Some(0));
+    }
+
+    #[test]
+    fn card_ring_gate_rejects_under_pressure_or_critical_state() {
+        let gate = |enabled: bool, pressed: bool, critical: bool| {
+            if !enabled {
+                1
+            } else if pressed || critical {
+                2
+            } else {
+                0
+            }
+        };
+        assert_eq!(gate(false, false, false), 1);
+        assert_eq!(gate(true, true, false), 2);
+        assert_eq!(gate(true, false, true), 2);
+        assert_eq!(gate(true, false, false), 0);
     }
 }

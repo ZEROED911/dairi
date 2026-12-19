@@ -168,6 +168,9 @@ pub(crate) fn line(private: u64, commit_free: u64) {
     }
     let givers = GIVERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut given = give(now, &givers, crate::pager::pressure);
+    if now {
+        let _ = crate::pipeline::trim_idle_workers();
+    }
     if sweep {
         // The same idle-only paths used on card budget overflow. Neither
         // holds a cache lock when releasing resources. Once per crossing

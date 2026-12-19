@@ -302,9 +302,11 @@ fn end() {
     super::gameinput::shutdown();
     // Drain any in-flight background XGameSave writes before terminating.
     super::xgamesave::flush_pending_saves();
-    // Compiled host pipelines kept for the next run.
+    // Stop isolated driver helpers and keep compiled host pipelines for the next run.
+    larp_gpu::pipeline::shutdown_workers();
     larp_gpu::pipeline::save_pipeline_cache();
     larp_gpu::log_session_summary();
+    larp_core::logging::drain();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
