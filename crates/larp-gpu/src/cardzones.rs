@@ -240,15 +240,15 @@ pub(crate) fn busy_summary() -> [u64; 2] {
     [sum / n.max(1), most]
 }
 
-pub(crate) const PROFILE_SPANS: usize = 12;
+pub(crate) const PROFILE_SPANS: usize = 16;
 
-/// Bounded per-pipeline timings for the profile. At most twelve extra
+/// Bounded per-pipeline timings for the profile. At most sixteen extra
 /// timestamp writes per list and a longer readback. No additional fence
-/// or wait. The thirteenth mark closes the twelfth span even in long lists.
+/// or wait. Enabled by default when card profiling is on (`DAIRI_CARD_SPANS=0` disables it).
 pub(crate) fn spans() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        crate::cardprofile::on() && crate::env_var("DAIRI_CARD_SPANS").is_ok_and(|v| crate::exp_value_on(&v))
+        crate::cardprofile::on() && crate::enabled_by_default("DAIRI_CARD_SPANS")
     })
 }
 

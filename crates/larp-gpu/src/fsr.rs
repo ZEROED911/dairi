@@ -367,8 +367,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             .filter(|&i| title.resources[i].state & needs(i) == 0)
             .map(|i| (i, ffx::legacy_state(title.resources[i].state), ffx::legacy_state(needs(i))))
             .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        {
+            let _batch = crate::barriers::defer_scope(list);
+            for &(i, from, to) in &moved {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+            }
         }
         let host: Vec<_> = (0..7)
             .map(|i| match i {
@@ -409,6 +412,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.reset = u8::from(effective_reset);
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
+            crate::cardprofile::foreign(list, "layer: upscaler (FSR)");
             let status = unsafe { (api.dispatch)(&mut *context, &d.header) };
             runtime.last_evaluated.store(if status == ffx::OK { dispatch } else { 0 }, Relaxed);
             result = Some(status);
@@ -423,8 +427,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+        {
+            let _batch = crate::barriers::defer_scope(list);
+            for &(i, from, to) in &moved {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            }
         }
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.

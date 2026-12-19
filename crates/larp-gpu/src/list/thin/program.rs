@@ -244,6 +244,7 @@ impl Bindings {
     }
 
     fn apply(&self, list: &HostList, pipeline: &HostPipeline) {
+        list.note_texture_scope(pipeline.stages.iter().any(|stage| stage.reads_title_heap(0)));
         for (kind, heap) in self.heaps.iter().enumerate() {
             let Some(heap) = heap else { continue };
             list.keep(&heap.heap);

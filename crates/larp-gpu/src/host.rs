@@ -237,8 +237,14 @@ pub(crate) struct Host {
     /// being prepared ([`Host::graphics_send`], [`Host::sends_signal`]).
     sends_made: std::sync::atomic::AtomicBool,
     /// The graphics queue's fence value signalled behind the layer's last
-    /// sends ([`Host::sends_signal`]).
+    /// unconditional sends (buffer copies, readbacks, tile unmaps).
     sends_at: std::sync::atomic::AtomicU64,
+    /// A scoped texture upload went to the graphics queue in the submission
+    /// being prepared ([`Host::graphics_send`], [`Host::sends_signal`]).
+    tex_sends_made: std::sync::atomic::AtomicBool,
+    /// The graphics queue's fence value signalled behind the layer's last
+    /// scoped texture uploads.
+    tex_sends_at: std::sync::atomic::AtomicU64,
     /// The copy queue: copies from upload memory into buffers in the
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
@@ -1882,6 +1888,7 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
     let heap_ring_routes = crate::staging::ring_routes();
     let heap_tail = crate::heapfeed::tail_join_totals();
     let barrier_batches = crate::barriers::batch_counts();
+    let overlap = crate::queues::overlap_totals();
     vec![
         ("mips_paced", crate::mips::paced_total()),
         ("mips_inline", crate::mips::inline_total()),
@@ -2005,8 +2012,23 @@ fn streaming_counters() -> Vec<(&'static str, u64)> {
         ("profile_timed_lists", crate::cardprofile::totals()[3]),
         ("async_preserved", u64::from(crate::preserve_async())),
         ("async_shared_layout_sides", crate::barriers::shared_layout_sides()),
+        ("host_async_queue", u64::from(crate::queues::async_compute())),
+        ("title_async_setting", u64::from(crate::queues::title_async_observed())),
         ("host_translation_budget", crate::thread_budget().translate_workers as u64),
         ("compute_submissions", crate::cardprofile::totals()[4]),
+        ("graphics_overlap_submissions", overlap[1]),
+        ("compute_overlap_submissions", overlap[3]),
+        ("graphics_wait_title", overlap[4]),
+        ("graphics_wait_shared", overlap[5]),
+        ("graphics_wait_send", overlap[6]),
+        ("graphics_wait_untold", overlap[7]),
+        ("graphics_wait_setup", overlap[8]),
+        ("compute_wait_title", overlap[9]),
+        ("compute_wait_shared", overlap[10]),
+        ("compute_wait_send", overlap[11]),
+        ("compute_wait_untold", overlap[12]),
+        ("compute_wait_setup", overlap[13]),
+        ("compute_wait_fetch", overlap[14]),
         ("heap_ring_arenas", crate::staging::card_ring_arenas()),
         ("heap_ring_system_arenas", heap_ring_routes[0]),
         ("heap_ring_disabled", heap_ring_routes[1]),
@@ -2741,6 +2763,8 @@ fn create() -> windows::core::Result<Host> {
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
+            tex_sends_made: std::sync::atomic::AtomicBool::new(false),
+            tex_sends_at: std::sync::atomic::AtomicU64::new(0),
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
@@ -2989,6 +3013,8 @@ pub(crate) struct HostList {
     /// (larp #5507).
     rt_read: std::sync::atomic::AtomicBool,
     rt_write: std::sync::atomic::AtomicBool,
+    // 0 unknown recording, 1 explicit translated texture bindings, 2 indexed or foreign.
+    texture_scope: std::sync::atomic::AtomicU8,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -4809,6 +4835,8 @@ struct Deferred {
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
     title_heaps: Vec<(std::sync::Arc<crate::descriptor::host::HostHeap>, bool)>,
+    registry_textures: FastSet<usize>,
+    registry_unknown: bool,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
@@ -5018,6 +5046,8 @@ impl Deferred {
             copies_held,
             held,
             title_heaps,
+            registry_textures,
+            registry_unknown,
             refreshed,
             textures,
             writes,
@@ -5046,6 +5076,8 @@ impl Deferred {
         copies_held.reuse();
         held.reuse();
         title_heaps.reuse();
+        registry_textures.reuse();
+        *registry_unknown = false;
         refreshed.reuse();
         textures.reuse();
         writes.reuse();
@@ -5658,6 +5690,9 @@ struct TexUse {
 #[derive(Default)]
 struct Touch {
     textures: FastMap<usize, TexUse>,
+    indexed_textures: bool,
+    registry_textures: FastSet<usize>,
+    registry_unknown: bool,
     /// By host copy (its pointer): title address ranges, sorted and joined.
     reads: FastMap<usize, Vec<(usize, usize)>>,
     writes: FastMap<usize, Vec<(usize, usize)>>,
@@ -5696,6 +5731,7 @@ impl Touch {
         for list in runs {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
+            t.indexed_textures |= list.texture_scope.load(Ordering::Relaxed) == 2 && list.replay.is_none();
             if list.has_dirty(DIRTY_NAMED) {
                 for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                     t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
@@ -5703,6 +5739,8 @@ impl Touch {
             }
             {
                 let deferred = list.deferred();
+                t.registry_textures.extend(deferred.registry_textures.iter().copied());
+                t.registry_unknown |= deferred.registry_unknown;
                 for step in &deferred.copies {
                     match step {
                         Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
@@ -5863,7 +5901,13 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
 /// of the other queue the submission is not behind yet: one that names the
 /// texture is behind every flight before it on its queue, and [`meet`]
 /// puts the submission behind it.
+fn scoped_texture_sends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("DAIRI_SCOPED_TEXTURE_SENDS"))
+}
+
 fn untold(t: &Touch, newest: &Touch) -> u32 {
+    if scoped_texture_sends() && !newest.indexed_textures && !newest.registry_unknown { return 0; }
     t.textures.iter().filter(|(k, u)| u.bracket && !u.write && !newest.textures.contains_key(*k)).count() as u32
 }
 
@@ -5883,6 +5927,7 @@ fn untold(t: &Touch, newest: &Touch) -> u32 {
 /// not write (a first copy into a buffer just asked for) is asked about
 /// whatever the title's waits. A texture `t` names is [`meet`]'s.
 fn bracketed(t: &Touch, f: &Touch, floor: u64) -> u32 {
+    if scoped_texture_sends() && !t.indexed_textures && !t.registry_unknown { return 0; }
     let into = floor > f.from;
     f.textures.iter().filter(|(k, u)| u.bracket && (into || !u.write) && !t.textures.contains_key(*k)).count() as u32
 }
@@ -5924,10 +5969,14 @@ fn across(
                 latest = fence;
                 found[1] += n;
             }
+            if scoped_texture_sends() {
+                let n = untold(t, other);
+                if n > 0 { latest = fence; found[0] += n; }
+            }
         }
     }
     crate::queues::unordered(queue, pairs);
-    if let Some(&(fence, Some(newest))) = flights.last()
+    if !scoped_texture_sends() && let Some(&(fence, Some(newest))) = flights.last()
         && fence > waited
     {
         let n = untold(t, newest);
@@ -8272,6 +8321,7 @@ impl Host {
                 card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
+                texture_scope: std::sync::atomic::AtomicU8::new(0),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
@@ -8994,7 +9044,9 @@ impl Host {
         if !textures.is_empty() {
             // These textures may be named by views in heaps, which are
             // not tracked per flight.
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |t| {
+                textures.iter().any(|(_, resource)| t.registry_textures.contains(&(resource.as_raw() as usize)))
+            });
             let read = crate::texevents::shader_read();
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
@@ -9138,7 +9190,8 @@ impl Host {
             }
         }
         let ahead = coalesce.is_none();
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        // Mip copies can be named by private staged views, even without an indexed heap.
+        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |t| !t.registry_textures.is_empty());
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -11079,9 +11132,30 @@ impl Host {
     /// send's `kind` (a `SEND_` place of `crate::queues`). The send is
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
-        self.sends_made.store(true, Ordering::Relaxed);
+        let is_tex = matches!(
+            kind,
+            crate::queues::SEND_EVENT_TEXTURES | crate::queues::SEND_MIP_HANDLES | crate::queues::SEND_OBJECT_TEXTURES
+        );
+        if scoped_texture_sends() && is_tex {
+            self.tex_sends_made.store(true, Ordering::Relaxed);
+        } else {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
             let live = |fence| fence > waited;
+            if scoped_texture_sends() && is_tex {
+                let mut latest = 0;
+                let mut named = false;
+                for (fence, touch) in flights.iter().filter(|(fence, _)| live(*fence)) {
+                    let names = touch.is_none_or(&touches);
+                    let unknown = touch.is_none_or(|t| t.indexed_textures || t.registry_unknown);
+                    if names || unknown {
+                        latest = *fence;
+                        named |= names;
+                    }
+                }
+                return (latest != 0).then_some((latest, named));
+            }
             let latest = flights.iter().rev().find(|f| live(f.0))?.0;
             Some((latest, flights.iter().any(|(fence, t)| live(*fence) && t.is_none_or(&touches))))
         });
@@ -11095,15 +11169,23 @@ impl Host {
 
     /// After a submission's sends to the graphics queue (if it made any):
     /// the graphics queue's fence is signalled behind them, and the value is
-    /// what every compute queue submission from here on goes behind
-    /// ([`Host::compute_lists`]), whatever ran on the graphics queue after
-    /// it.
+    /// what subsequent compute queue submissions go behind
+    /// ([`Host::compute_lists`]).
     fn sends_signal(&self, submitted: &mut [u64; 2], late: bool) {
-        if !self.sends_made.swap(false, Ordering::Relaxed) || !late {
+        let unconditional = self.sends_made.swap(false, Ordering::Relaxed);
+        let scoped_tex = self.tex_sends_made.swap(false, Ordering::Relaxed);
+        if (!unconditional && !scoped_tex) || !late {
             return;
         }
         match self.signal(submitted, crate::queues::GRAPHICS) {
-            Ok(value) => self.sends_at.store(value, Ordering::Release),
+            Ok(value) => {
+                if unconditional {
+                    self.sends_at.store(value, Ordering::Release);
+                }
+                if scoped_tex {
+                    self.tex_sends_at.store(value, Ordering::Release);
+                }
+            }
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
         }
     }
@@ -11230,6 +11312,14 @@ impl Host {
             raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
         }
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        if !scoped_texture_sends()
+            || c.indexed_textures
+            || c.registry_unknown
+            || !c.registry_textures.is_empty()
+            || !c.textures.is_empty()
+        {
+            raise(self.tex_sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        }
         let mut found = [0; 2];
         if let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| across(COMPUTE, c, flights, waited, floor)) {
             raise(shared, crate::queues::WHY_SHARED);
@@ -11259,6 +11349,9 @@ impl Host {
             raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
         }
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        if !scoped_texture_sends() {
+            raise(self.tex_sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        }
         self.order(COMPUTE, need.0, need.1);
     }
 
@@ -12064,13 +12157,28 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        // The first graphics group signals after the prepended helper lists.
-        let defer_sends_signal = if prelude_sends.as_ref().is_some_and(|prelude| !prelude.is_empty()) {
-            self.sends_made.swap(false, Ordering::Relaxed)
-        } else {
-            self.sends_signal(&mut submitted, late);
-            false
-        };
+        // When preparing a GRAPHICS submission with true async compute enabled,
+        // flush unconditional helper sends before the title's graphics lists so
+        // `sends_at` marks the end of the helpers rather than a multi-ms render pass.
+        let (defer_sends_signal, defer_tex_sends_signal) =
+            if prelude_sends.as_ref().is_some_and(|prelude| !prelude.is_empty()) {
+                let unconditional = self.sends_made.load(Ordering::Relaxed);
+                if unconditional && queue == crate::queues::GRAPHICS && crate::queues::async_compute() {
+                    if let Some(ref mut prelude) = prelude_sends {
+                        self.flush_prelude_sends(prelude);
+                    }
+                    self.sends_signal(&mut submitted, late);
+                    (false, false)
+                } else {
+                    (
+                        self.sends_made.swap(false, Ordering::Relaxed),
+                        self.tex_sends_made.swap(false, Ordering::Relaxed),
+                    )
+                }
+            } else {
+                self.sends_signal(&mut submitted, late);
+                (false, false)
+            };
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -12098,7 +12206,9 @@ impl Host {
                         built: std::sync::OnceLock::new(),
                     })
                 }
-            } else if self.has_flights(crate::queues::GRAPHICS, floor) {
+            } else if self.has_flights(crate::queues::GRAPHICS, floor)
+                || (scoped_texture_sends() && self.tex_sends_at.load(Ordering::Acquire) > after[crate::queues::GRAPHICS])
+            {
                 let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
                 self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
                 Some(FlightTouch::Ready(t))
@@ -12190,9 +12300,14 @@ impl Host {
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(self);
             }
-            if defer_sends_signal {
+            if defer_sends_signal || defer_tex_sends_signal {
                 let mark = marks.first().copied().unwrap_or(fence);
-                self.sends_at.store(mark, Ordering::Release);
+                if defer_sends_signal {
+                    self.sends_at.store(mark, Ordering::Release);
+                }
+                if defer_tex_sends_signal {
+                    self.tex_sends_at.store(mark, Ordering::Release);
+                }
             }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs = Vec::new();
@@ -12867,6 +12982,7 @@ impl HostList {
     }
 
     fn prepare_close(&self) {
+        crate::barriers::flush_deferred_list(self);
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -13030,6 +13146,7 @@ impl HostList {
         }
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
+        self.texture_scope.store(0, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         if dirty & DIRTY_CARD_CONSTANTS != 0
             && let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
@@ -13109,6 +13226,12 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn has_gpu_work(&self) -> bool {
         self.gpu_work.load(Ordering::Relaxed) != GPU_EMPTY
+    }
+
+    /// Whether commands other than foldable title barriers were recorded.
+    #[inline(always)]
+    pub(crate) fn has_non_barrier_commands(&self) -> bool {
+        self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS
     }
 
     /// Keep native recordings for diagnostic command traces and for lists
@@ -14338,6 +14461,19 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+    }
+
+    pub(crate) fn note_texture_scope(&self, indexed: bool) {
+        self.texture_scope.fetch_max(if indexed { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    pub(crate) fn registry_texture_read(&self, resource: Option<&ID3D12Resource>) {
+        let mut deferred = self.deferred();
+        if let Some(resource) = resource {
+            deferred.registry_textures.insert(resource.as_raw() as usize);
+        } else {
+            deferred.registry_unknown = true;
+        }
     }
 
     pub(crate) fn hold_title_heap(&self, heap: std::sync::Arc<crate::descriptor::host::HostHeap>, reads: bool) {
@@ -19544,6 +19680,10 @@ mod mips_retire_batch_tests {
                 "residency_cpu_wait_ms",
                 "residency_cpu_wait_most_ms",
                 "residency_waits_spared",
+                "descriptor_publication_pages",
+                "descriptor_publication_slots",
+                "descriptor_publication_queue_waits",
+                "descriptor_publication_reader_wait_ms",
                 "byteview_by_element",
                 "byteview_null",
                 "uav_on_grid",
@@ -19623,8 +19763,23 @@ mod mips_retire_batch_tests {
                 "profile_timed_lists",
                 "async_preserved",
                 "async_shared_layout_sides",
+                "host_async_queue",
+                "title_async_setting",
                 "host_translation_budget",
                 "compute_submissions",
+                "graphics_overlap_submissions",
+                "compute_overlap_submissions",
+                "graphics_wait_title",
+                "graphics_wait_shared",
+                "graphics_wait_send",
+                "graphics_wait_untold",
+                "graphics_wait_setup",
+                "compute_wait_title",
+                "compute_wait_shared",
+                "compute_wait_send",
+                "compute_wait_untold",
+                "compute_wait_setup",
+                "compute_wait_fetch",
                 "heap_ring_arenas",
                 "heap_ring_system_arenas",
                 "heap_ring_disabled",

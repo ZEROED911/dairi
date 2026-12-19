@@ -68,6 +68,7 @@ pub(crate) struct Profile {
     draws: AtomicU32,
     dispatches: AtomicU32,
     builds: AtomicU32,
+    foreign: AtomicU32,
     barriers: [AtomicU32; BARRIER_KINDS],
     /// The pipeline of the calls now, by key, and its calls in a row.
     run_key: AtomicU64,
@@ -87,6 +88,9 @@ struct Names {
     first_targets: Cow<'static, str>,
     /// The targets of the longest run.
     longest_targets: Cow<'static, str>,
+    /// Last compute dispatch and foreign/layer pass recorded in this list.
+    last_compute: Cow<'static, str>,
+    last_foreign: Cow<'static, str>,
 }
 
 impl Names {
@@ -101,7 +105,7 @@ impl Names {
 impl Profile {
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        for a in [&self.draws, &self.dispatches, &self.builds, &self.run] {
+        for a in [&self.draws, &self.dispatches, &self.builds, &self.foreign, &self.run] {
             a.store(0, Relaxed);
         }
         for b in &self.barriers {
@@ -137,6 +141,9 @@ pub(crate) fn call(
     n.close_run(p.run.swap(1, Relaxed));
     p.run_key.store(key, Relaxed);
     n.now = pipeline();
+    if compute {
+        n.last_compute = n.now.clone();
+    }
     if !compute && n.targets_key != targets_key {
         n.targets_key = targets_key;
         n.targets = targets();
@@ -151,6 +158,18 @@ pub(crate) fn build(list: &crate::host::HostList) {
     if on() {
         list.zones.profile().builds.fetch_add(1, Relaxed);
     }
+}
+
+/// A foreign SDK or layer GPU pass (upscaler, denoiser, sharpener, RT build)
+/// recorded into `list`.
+pub(crate) fn foreign(list: &crate::host::HostList, name: &'static str) {
+    if !on() {
+        return;
+    }
+    let p = list.zones.profile();
+    p.foreign.fetch_add(1, Relaxed);
+    let mut n = p.names.lock().unwrap_or_else(|e| e.into_inner());
+    n.last_foreign = Cow::Borrowed(name);
 }
 
 /// The global barriers that wait for everything before and hold
@@ -190,9 +209,12 @@ struct Entry {
     draws: u32,
     dispatches: u32,
     builds: u32,
+    foreign: u32,
     barriers: [u32; BARRIER_KINDS],
     pipeline: (u32, Cow<'static, str>),
     targets: Cow<'static, str>,
+    last_compute: Cow<'static, str>,
+    last_foreign: Cow<'static, str>,
     // Only for detailed card timing, never inferred from draw counts.
     spans: Vec<(Cow<'static, str>, u64)>,
 }
@@ -240,9 +262,12 @@ pub(crate) fn landed(
         draws: profile.draws.load(Relaxed),
         dispatches: profile.dispatches.load(Relaxed),
         builds: profile.builds.load(Relaxed),
+        foreign: profile.foreign.load(Relaxed),
         barriers,
         pipeline: n.longest.clone(),
         targets,
+        last_compute: n.last_compute.clone(),
+        last_foreign: n.last_foreign.clone(),
         spans: if crate::cardzones::draws_by_pipeline() {
             spans.take(crate::cardzones::PROFILE_SPANS).collect()
         } else {
@@ -284,8 +309,17 @@ fn entry_text(e: &Entry, hz: [u64; 2]) -> String {
     if !e.pipeline.1.is_empty() {
         text.push_str(&format!(" longest_run={}x\"{}\"", e.pipeline.0, e.pipeline.1));
     }
+    if e.dispatches > 0 && !e.last_compute.is_empty() && !e.pipeline.1.starts_with("compute") {
+        text.push_str(&format!(" compute=\"{}\"", e.last_compute));
+    }
+    if e.foreign > 0 && !e.last_foreign.is_empty() {
+        text.push_str(&format!(" foreign=\"{}\"", e.last_foreign));
+    }
     if !e.spans.is_empty() {
         use std::fmt::Write;
+        if let Some((max_name, max_ticks)) = e.spans.iter().max_by_key(|(_, t)| *t) {
+            let _ = write!(text, " max_span_us={:.0}\"{max_name}\"", ms(*max_ticks, hz[e.queue.min(1)]) * 1e3);
+        }
         text.push_str(" first_spans_us=[");
         for (i, (name, ticks)) in e.spans.iter().enumerate() {
             if i != 0 {
@@ -346,9 +380,12 @@ mod tests {
             draws: 1,
             dispatches: 0,
             builds: 0,
+            foreign: 0,
             barriers: [0; BARRIER_KINDS],
             pipeline: (0, Cow::Borrowed("")),
             targets: Cow::Borrowed(""),
+            last_compute: Cow::Borrowed(""),
+            last_foreign: Cow::Borrowed(""),
             spans: Vec::new(),
         }
     }
@@ -356,14 +393,21 @@ mod tests {
     #[test]
     fn mixed_list_keeps_dispatch_times_separate_from_longest_run() {
         let mut e = entry(8200);
+        e.dispatches = 2;
+        e.foreign = 1;
         e.pipeline = (1, Cow::Borrowed("draws: pixel 1"));
+        e.last_compute = Cow::Borrowed("compute 2");
+        e.last_foreign = Cow::Borrowed("layer: DLSS upscale");
         e.spans = vec![
             (Cow::Borrowed("draws: pixel 1"), 100),
             (Cow::Borrowed("compute 2"), 7500),
             (Cow::Borrowed("compute 3"), 600),
         ];
         let line = entry_text(&e, [1_000_000, 1]);
-        assert!(line.contains("first_spans_us=[100 draws: pixel 1, 7500 compute 2, 600 compute 3]"));
+        assert!(line.contains("compute=\"compute 2\""), "{line}");
+        assert!(line.contains("foreign=\"layer: DLSS upscale\""), "{line}");
+        assert!(line.contains("max_span_us=7500\"compute 2\""), "{line}");
+        assert!(line.contains("first_spans_us=[100 draws: pixel 1, 7500 compute 2, 600 compute 3]"), "{line}");
     }
 
     #[test]

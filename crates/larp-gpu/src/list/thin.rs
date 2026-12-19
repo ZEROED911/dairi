@@ -2411,6 +2411,30 @@ extern "system" fn copy_texture_region_x(
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    struct DeferGuard;
+    impl Drop for DeferGuard {
+        fn drop(&mut self) {
+            crate::barriers::end_defer_list();
+        }
+    }
+    let _defer_guard = DeferGuard;
+    let is_cpu_only = |op: u64| -> bool {
+        matches!(
+            op,
+            UPLOAD
+                | BARRIER_GROUPS
+                | COMPUTE_CONSTANTS
+                | GRAPHICS_CONSTANTS
+                | TABLE
+                | ROOT_VIEW
+        ) || op == Plain::SYNC_WAIT as u64
+            || op == Plain::COMPUTE_CONSTANT as u64
+            || op == Plain::GRAPHICS_CONSTANT as u64
+            || op == Plain::COMPUTE_VIEW as u64
+            || op == Plain::GRAPHICS_VIEW as u64
+            || op == Plain::QUAD_MASK as u64
+            || op == Plain::SET_PIPELINE as u64
+    };
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
     while i < stream.len() {
@@ -2420,6 +2444,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
+        }
+        if !is_cpu_only(op) {
+            crate::barriers::flush_deferred();
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
@@ -2434,6 +2461,11 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         }
         if skip && op != CLOSE && op != RESET {
             continue;
+        }
+        if op == Plain::SYNC_WAIT as u64
+            && let Some(host) = super::host_list(list)
+        {
+            crate::barriers::begin_defer_list(host, host.has_non_barrier_commands());
         }
         if run_plain(op, list, w) {
             continue;
@@ -2453,6 +2485,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 super::barrier(list, n as u32, at_or(w, 1));
             }
             BARRIER_GROUPS => {
+                if let Some(host) = super::host_list(list) {
+                    crate::barriers::begin_defer_list(host, host.has_non_barrier_commands());
+                }
                 let carried = w.get(1) == Some(&1);
                 if !carried {
                     super::barrier_groups(list, n as u32, std::ptr::null());

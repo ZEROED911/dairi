@@ -1587,6 +1587,13 @@ impl Taken {
 
     /// Of a texture view, what a use of it finds it to be, if its making
     /// kept that ([`Kept::texture`]).
+    pub(crate) fn registry_resource(&self) -> Option<&ID3D12Resource> {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).staged.resource.as_ref(),
+            Shows::Framed(_) => None,
+        }
+    }
+
     pub(crate) fn texture(&self) -> Option<&super::host::TextureUse> {
         match &self.shows {
             Shows::Kept(k) => live_ref(*k).texture.as_ref(),

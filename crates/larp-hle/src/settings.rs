@@ -839,6 +839,9 @@ pub unsafe fn applying(block: *mut u8) {
                 {
                     o.title = Some(was);
                 }
+                if o.def.key == "async_compute_enabled" {
+                    larp_gpu::observe_title_async(was >= 0.5);
+                }
             }
             Some(v) => {
                 if first {
@@ -850,6 +853,9 @@ pub unsafe fn applying(block: *mut u8) {
                     // Enforce configured/saved frame_rate caps (such as 40 FPS)
                     // directly on the pacing clock from boot and across resets (#1023).
                     larp_gpu::frame::apply_live_fps(Some(v.round() as u32));
+                }
+                if o.def.key == "async_compute_enabled" {
+                    larp_gpu::observe_title_async(v >= 0.5);
                 }
                 if first {
                     ours.push(format!(

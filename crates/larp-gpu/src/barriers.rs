@@ -286,6 +286,37 @@ fn title_texture_ranges_fit_the_host_shape() {
     assert_eq!(host_subresources([64, 0, 0, 0, 0, 0], shape), None);
 }
 
+#[test]
+fn shared_layouts_are_transferable_across_queues() {
+    for layout in [
+        LAYOUT_UNDEFINED,
+        LAYOUT_COMMON,
+        LAYOUT_GENERIC_READ,
+        LAYOUT_UNORDERED_ACCESS,
+        LAYOUT_SHADER_RESOURCE,
+        LAYOUT_COPY_SOURCE,
+        LAYOUT_COPY_DEST,
+        LAYOUT_DIRECT_COMMON,
+        LAYOUT_COMPUTE_COMMON,
+        LAYOUT_DIRECT_UNORDERED_ACCESS,
+        LAYOUT_COMPUTE_UNORDERED_ACCESS,
+        LAYOUT_DIRECT_SHADER_RESOURCE,
+        LAYOUT_COMPUTE_SHADER_RESOURCE,
+        LAYOUT_DIRECT_COPY_SOURCE,
+        LAYOUT_COMPUTE_COPY_SOURCE,
+        LAYOUT_DIRECT_COPY_DEST,
+        LAYOUT_COMPUTE_COPY_DEST,
+        LAYOUT_COMPUTE_GENERIC_READ,
+    ] {
+        let shared = shared_texture_layout(layout);
+        let host = side(shared, ACCESS_COMMON, SYNC_ALL, false).0;
+        assert_eq!(compute_layout(host), host, "layout {layout} -> {shared} -> {host} not transferable");
+    }
+    assert_eq!(shared_texture_layout(LAYOUT_DIRECT_COMMON), LAYOUT_COMMON);
+    assert_eq!(shared_texture_layout(LAYOUT_COMPUTE_COMMON), LAYOUT_COMMON);
+    assert_eq!(shared_texture_layout(LAYOUT_DIRECT_GENERIC_READ), LAYOUT_DIRECT_GENERIC_READ);
+}
+
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these): a list whose entry takes a texture to one names it
@@ -302,10 +333,14 @@ fn written_layout(layout: u32) -> bool {
 }
 
 /// Use one physical layout for both queues when the specialized layouts
-/// differ only in which queue is permitted to access them. COMMON and
-/// direct GENERIC_READ have extra permitted accesses and keep their meaning.
+/// differ only in which queue is permitted to access them. Queue-specific
+/// `COMMON` layouts map to `LAYOUT_COMMON` (transferable across queues with
+/// shader, copy, and UAV access); `LAYOUT_DIRECT_GENERIC_READ` retains its
+/// direct-only read accesses (`DEPTH_STENCIL_READ`, `RESOLVE_SOURCE`,
+/// `SHADING_RATE_SOURCE`).
 fn shared_texture_layout(layout: u32) -> u32 {
     match layout {
+        LAYOUT_DIRECT_COMMON | LAYOUT_COMPUTE_COMMON => LAYOUT_COMMON,
         LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS => LAYOUT_UNORDERED_ACCESS,
         LAYOUT_DIRECT_SHADER_RESOURCE | LAYOUT_COMPUTE_SHADER_RESOURCE => LAYOUT_SHADER_RESOURCE,
         LAYOUT_DIRECT_COPY_SOURCE | LAYOUT_COMPUTE_COPY_SOURCE => LAYOUT_COPY_SOURCE,
@@ -938,6 +973,7 @@ pub(crate) struct Read {
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
     textures: Vec<Texture>,
+    aliased: Vec<bool>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
@@ -977,6 +1013,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.widened = 0;
     read.any_access = 0;
     read.textures.clear();
+    read.aliased.clear();
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
@@ -1375,6 +1412,7 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
+        let is_aliased = crate::resource::alias_of(resource).is_some();
         let Some(sub) = host_subresources(r.sub, copy.shape()) else {
             self.refused += 1;
             return;
@@ -1411,6 +1449,7 @@ impl Read {
             sub,
             flags: r.flags,
         });
+        self.aliased.push(is_aliased);
         let writes = written_layout(r.layout[1])
             || r.flags & BARRIER_FLAG_DISCARD != 0
             || (r.access[1] != ACCESS_NO_ACCESS
@@ -1850,6 +1889,9 @@ fn barrier_groups(groups: &mut [D3D12_BARRIER_GROUP], globals: &[Global], textur
 pub(crate) struct Batch {
     globals: Vec<Global>,
     textures: Vec<Texture>,
+    /// Parallel to `textures`: true if the resource is a placed alias-pool member.
+    /// Kept outside `#[repr(C)] Texture` so `Texture` matches `D3D12_TEXTURE_BARRIER` verbatim.
+    aliased: Vec<bool>,
 }
 
 // SAFETY: texture pointers reference free-threaded D3D12 resources. The
@@ -1924,34 +1966,84 @@ fn texture_runs_stop_at_dependency_boundaries() {
     assert!(!can_join_textures(&first, &Batch::new(&[], &[t])));
 }
 
+fn textures_conflict(
+    seen: &mut Vec<(*mut core::ffi::c_void, [u32; 6], bool)>,
+    textures: &[Texture],
+    aliased: &[bool],
+) -> bool {
+    textures.iter().enumerate().any(|(idx, t)| {
+        let is_alias = aliased.get(idx).copied().unwrap_or(false);
+        seen.iter().any(|&(seen_res, seen_sub, seen_alias)| {
+            if seen_res == t.resource {
+                !disjoint_subresources(seen_sub, t.sub)
+            } else {
+                seen_alias || is_alias
+            }
+        })
+    })
+}
+
 /// The API orders barriers by call, group, then entry. Preserve each
-/// group's contents and order, including across possibly aliased textures.
+/// group's contents and order, splitting before any overlapping subresource
+/// on the same resource or any alias-pool resource boundary.
 fn record_ordered_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) -> usize {
     const MOST_GROUPS: usize = 32;
+    let on_compute = crate::queues::async_compute()
+        && unsafe { list.GetType() }
+            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let sanitized: Option<Vec<(Vec<Global>, Vec<Texture>)>> = on_compute.then(|| {
+        batches
+            .iter()
+            .map(|b| {
+                (
+                    b.globals.iter().map(sanitize_compute_global).collect(),
+                    b.textures.iter().map(sanitize_compute_texture).collect(),
+                )
+            })
+            .collect()
+    });
     let mut groups = [D3D12_BARRIER_GROUP::default(); MOST_GROUPS];
+    let mut seen: Vec<(*mut core::ffi::c_void, [u32; 6], bool)> = Vec::new();
     let mut used = 0;
     let mut calls = 0;
     let flush = |groups: &[D3D12_BARRIER_GROUP]| {
         // SAFETY: valid groups in their original order. Their backing slices
-        // are in batches, kept alive until all native calls return.
+        // live in `batches` or `sanitized` until all native calls return.
         unsafe { list.Barrier(groups) };
+    };
+    let slice_of = |i: usize| -> (&[Global], &[Texture]) {
+        if let Some(ref san) = sanitized {
+            (&san[i].0, &san[i].1)
+        } else {
+            (&batches[i].globals, &batches[i].textures)
+        }
     };
     for (i, batch) in batches.iter().enumerate() {
         if i > 0 && duplicate_wait(&batches[i - 1], batch) {
             continue;
         }
-        let boundary = batch.globals.iter().copied().any(has_split)
-            || batch.textures.iter().any(|t| t.discards_contents() || t.sync.iter().any(|s| s & SYNC_SPLIT != 0));
-        if used != 0 && (boundary || used + 2 > groups.len()) {
+        let (globals, textures) = slice_of(i);
+        if globals.is_empty() && textures.is_empty() {
+            continue;
+        }
+        let needed = usize::from(!globals.is_empty()) + usize::from(!textures.is_empty());
+        let boundary = globals.iter().copied().any(has_split)
+            || textures.iter().any(|t| t.discards_contents() || t.sync.iter().any(|s| s & SYNC_SPLIT != 0));
+        let conflict = !textures.is_empty() && textures_conflict(&mut seen, textures, &batch.aliased);
+        if used != 0 && (boundary || used + needed > groups.len() || conflict) {
             flush(&groups[..used]);
             calls += 1;
             used = 0;
+            seen.clear();
         }
         if boundary {
-            batch.record(list);
+            record_native(list, globals, textures);
             calls += 1;
         } else {
-            used += barrier_groups(&mut groups[used..], &batch.globals, &batch.textures);
+            used += barrier_groups(&mut groups[used..], globals, textures);
+            for (idx, t) in textures.iter().enumerate() {
+                seen.push((t.resource, t.sub, batch.aliased.get(idx).copied().unwrap_or(false)));
+            }
         }
     }
     if used != 0 {
@@ -1961,7 +2053,34 @@ fn record_ordered_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) 
     calls
 }
 
+#[test]
+fn ordered_batches_split_overlapping_and_aliased_textures() {
+    let base: *mut core::ffi::c_void = std::ptr::dangling_mut();
+    let other: *mut core::ffi::c_void = base.wrapping_byte_add(16);
+    let tex = |resource, sub| Texture {
+        sync: [SYNC_RENDER_TARGET, SYNC_COPY],
+        access: [0, 0],
+        layout: [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE],
+        resource,
+        sub,
+        flags: 0,
+    };
+    let mut seen = vec![(base, WHOLE, false)];
+    assert!(textures_conflict(&mut seen, &[tex(base, WHOLE)], &[false]));
+    assert!(!textures_conflict(&mut seen, &[tex(other, WHOLE)], &[false]));
+    assert!(textures_conflict(&mut seen, &[tex(other, WHOLE)], &[true]));
+    let mut seen_disjoint = vec![(base, [0, 1, 0, 1, 0, 1], false)];
+    assert!(!textures_conflict(&mut seen_disjoint, &[tex(base, [0, 1, 1, 1, 0, 1])], &[false]));
+    assert!(textures_conflict(&mut seen_disjoint, &[tex(base, [0, 1, 0, 2, 0, 1])], &[false]));
+    let mut seen_aliased = vec![(base, WHOLE, true)];
+    assert!(textures_conflict(&mut seen_aliased, &[tex(other, WHOLE)], &[false]));
+}
+
 pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) {
+    record_batches_counted(list, batches, true);
+}
+
+fn record_batches_counted(list: &ID3D12GraphicsCommandList7, batches: &[Batch], count_stats: bool) {
     if batches.len() <= 1 {
         for batch in batches {
             batch.record(list);
@@ -1971,12 +2090,11 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
     let baseline = batches.iter().filter(|b| !b.globals.is_empty() || !b.textures.is_empty()).count();
     let candidates = baseline.saturating_sub(1);
     let enabled = barrier_batch_enabled();
-    let native_compute = candidates != 0 && enabled && crate::queues::async_compute() && unsafe { list.GetType() } ==
-        windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    if candidates != 0 && enabled && !native_compute
-    {
+    if candidates != 0 && enabled {
         let saved = baseline.saturating_sub(record_ordered_batches(list, batches));
-        note_batch_result(candidates, saved, true, false);
+        if count_stats {
+            note_batch_result(candidates, saved, true, false);
+        }
         return;
     }
     let mut saved = 0;
@@ -2003,7 +2121,9 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
         }
         i += 1;
     }
-    note_batch_result(candidates, saved, enabled, native_compute);
+    if count_stats {
+        note_batch_result(candidates, saved, enabled, false);
+    }
 }
 
 /// Nonempty adjacency candidates, calls actually saved, boundaries still
@@ -2055,6 +2175,27 @@ pub(crate) fn verify_ordered_targets(
         flags: 0,
     }]));
     assert_eq!(record_ordered_batches(&list.list7, &to_copy), 1);
+    // Also prove back-to-back overlapping transitions on the same texture split into 2 Barrier() calls
+    // without D3D12 Enhanced Barriers validation errors.
+    let same_overlap = [
+        Batch::new(&[], &[Texture {
+            sync: [SYNC_COPY, SYNC_ALL_SHADING],
+            access: [ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ],
+            resource: targets[0].0.as_raw(),
+            sub: WHOLE,
+            flags: 0,
+        }]),
+        Batch::new(&[], &[Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_COPY],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
+            layout: [LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE],
+            resource: targets[0].0.as_raw(),
+            sub: WHOLE,
+            flags: 0,
+        }]),
+    ];
+    assert_eq!(record_ordered_batches(&list.list7, &same_overlap), 2);
     for (i, (texture, _)) in targets.iter().enumerate() {
         let mut src = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::ManuallyDrop::new(Some((*texture).clone())),
@@ -2099,7 +2240,20 @@ pub(crate) fn verify_ordered_targets(
 
 impl Batch {
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
-        Self { globals: globals.to_vec(), textures: textures.to_vec() }
+        Self {
+            globals: globals.to_vec(),
+            textures: textures.to_vec(),
+            aliased: vec![false; textures.len()],
+        }
+    }
+
+    pub(crate) fn with_aliases(globals: &[Global], textures: &[Texture], aliased: &[bool]) -> Self {
+        debug_assert_eq!(textures.len(), aliased.len());
+        Self {
+            globals: globals.to_vec(),
+            textures: textures.to_vec(),
+            aliased: aliased.to_vec(),
+        }
     }
 
     pub(crate) fn full(&self) -> bool {
@@ -2108,6 +2262,137 @@ impl Batch {
 
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
         record(list, &self.globals, &self.textures);
+    }
+}
+
+struct DeferredBarriers {
+    raw_list7: usize,
+    list7: ID3D12GraphicsCommandList7,
+    batches: Vec<Batch>,
+    count_stats: bool,
+}
+
+thread_local! {
+    static DEFERRED_BARRIERS: std::cell::RefCell<Option<DeferredBarriers>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct DeferScope {
+    active: bool,
+    prev: Option<DeferredBarriers>,
+}
+
+impl Drop for DeferScope {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        flush_deferred();
+        if let Some(prev) = self.prev.take() {
+            DEFERRED_BARRIERS.with_borrow_mut(|slot| *slot = Some(prev));
+        }
+    }
+}
+
+/// Defers consecutive title barriers recorded on `list` in this thread until
+/// [`flush_deferred`] or scope drop so adjacent compatible calls merge into one
+/// `ID3D12GraphicsCommandList7::Barrier`.
+pub(crate) fn defer_scope(list: &HostList) -> DeferScope {
+    if !barrier_batch_enabled() {
+        return DeferScope { active: false, prev: None };
+    }
+    let prev = DEFERRED_BARRIERS.with_borrow_mut(|slot| {
+        slot.replace(DeferredBarriers {
+            raw_list7: list.list7.as_raw() as usize,
+            list7: list.list7.clone(),
+            batches: Vec::new(),
+            count_stats: false,
+        })
+    });
+    DeferScope { active: true, prev }
+}
+
+/// Opens a barrier-deferral scope for callers that know the active host list
+/// (such as `thin::translate`). Flushes any previously queued batch when the
+/// underlying native command list changes.
+pub(crate) fn begin_defer_list(list: &HostList, count_stats: bool) {
+    if !barrier_batch_enabled() {
+        return;
+    }
+    let raw_list7 = list.list7.as_raw() as usize;
+    let needs_flush = DEFERRED_BARRIERS.with_borrow(|slot| {
+        slot.as_ref().is_some_and(|d| d.raw_list7 != raw_list7)
+    });
+    if needs_flush {
+        flush_deferred();
+    }
+    DEFERRED_BARRIERS.with_borrow_mut(|slot| {
+        if let Some(d) = slot.as_mut() {
+            d.count_stats |= count_stats;
+        } else {
+            *slot = Some(DeferredBarriers {
+                raw_list7,
+                list7: list.list7.clone(),
+                batches: Vec::new(),
+                count_stats,
+            });
+        }
+    });
+}
+
+fn push_deferred(list: &HostList, globals: &[Global], textures: &[Texture], aliased: &[bool]) -> bool {
+    let raw_list7 = list.list7.as_raw() as usize;
+    DEFERRED_BARRIERS.with_borrow_mut(|slot| {
+        let Some(d) = slot.as_mut() else {
+            return false;
+        };
+        if d.raw_list7 != raw_list7 {
+            return false;
+        }
+        d.batches.push(Batch::with_aliases(globals, textures, aliased));
+        true
+    })
+}
+
+/// Flushes any thread-local deferred barriers immediately, preserving exact
+/// command order before any subsequent draw, dispatch, copy, or state flush.
+pub(crate) fn flush_deferred() {
+    let pending = DEFERRED_BARRIERS.with_borrow_mut(|slot| {
+        let d = slot.as_mut()?;
+        if d.batches.is_empty() {
+            return None;
+        }
+        Some((d.list7.clone(), std::mem::take(&mut d.batches), d.count_stats))
+    });
+    if let Some((list7, batches, count_stats)) = pending {
+        record_batches_counted(&list7, &batches, count_stats);
+    }
+}
+
+/// Flushes and clears any deferred barriers queued for `list` before it closes.
+pub(crate) fn flush_deferred_list(list: &HostList) {
+    let raw_list7 = list.list7.as_raw() as usize;
+    let taken = DEFERRED_BARRIERS.with_borrow_mut(|slot| {
+        if slot.as_ref().is_some_and(|d| d.raw_list7 == raw_list7) {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    if let Some(d) = taken
+        && !d.batches.is_empty()
+    {
+        record_batches_counted(&d.list7, &d.batches, d.count_stats);
+    }
+}
+
+/// Clears any deferred scope created via [`begin_defer_list`] after flushing.
+pub(crate) fn end_defer_list() {
+    let taken = DEFERRED_BARRIERS.with_borrow_mut(Option::take);
+    if let Some(d) = taken
+        && !d.batches.is_empty()
+    {
+        record_batches_counted(&d.list7, &d.batches, d.count_stats);
     }
 }
 
@@ -2154,6 +2439,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.invalidate_twin_contents();
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+            flush_deferred();
             list.twin_out(&read.copies[*at], twin, *sub);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
@@ -2162,11 +2448,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if read.twins.is_empty() {
                 list.note_barriers(&read.kept, &read.textures);
             } else {
+                flush_deferred();
                 list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
             crate::cardprofile::barriers(list, &read.kept, &read.textures);
-            record(&list.list7, &read.kept, &read.textures);
+            if !read.twins.is_empty() || !push_deferred(list, &read.kept, &read.textures, &read.aliased) {
+                record(&list.list7, &read.kept, &read.textures);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -2174,10 +2463,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.invalidate_twin_contents();
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+            flush_deferred();
             list.twin_in(&read.copies[*at], twin, *sub);
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
+        read.aliased.clear();
         read.copies.clear();
         read.twins.clear();
         read.orders_indirect
@@ -2212,7 +2503,9 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.note_barriers(&[FULL], &[]);
     list.bump_indirect_epoch();
     crate::cardprofile::barriers(list, &[FULL], &[]);
-    record(&list.list7, &[FULL], &[]);
+    if !push_deferred(list, &[FULL], &[], &[]) {
+        record(&list.list7, &[FULL], &[]);
+    }
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -2763,8 +3056,8 @@ mod tests {
                 assert_eq!(compute_texture_side(sync, access, layout), (sync, access, layout));
             }
         }
-        assert_eq!(shared_texture_layout(LAYOUT_DIRECT_COMMON), LAYOUT_DIRECT_COMMON);
-        assert_eq!(shared_texture_layout(LAYOUT_COMPUTE_COMMON), LAYOUT_COMPUTE_COMMON);
+        assert_eq!(shared_texture_layout(LAYOUT_DIRECT_COMMON), LAYOUT_COMMON);
+        assert_eq!(shared_texture_layout(LAYOUT_COMPUTE_COMMON), LAYOUT_COMMON);
         assert_eq!(shared_texture_layout(LAYOUT_DIRECT_GENERIC_READ), LAYOUT_DIRECT_GENERIC_READ);
     }
 

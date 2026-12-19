@@ -115,6 +115,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+pub use queues::observe_title_async;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;

@@ -2532,8 +2532,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             (from != to).then_some((res, from, to))
         })
         .collect();
-        for &(res, from, to) in &moved {
-            crate::barriers::title_transition(list, res as usize, u32::MAX, from, to);
+        {
+            let _batch = crate::barriers::defer_scope(list);
+            for &(res, from, to) in &moved {
+                crate::barriers::title_transition(list, res as usize, u32::MAX, from, to);
+            }
         }
 
         let exposure = input(list, exposure);
@@ -2580,6 +2583,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
+                crate::cardprofile::foreign(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
                 let wtv = guides.view.map(|v| v.world_to_view);
                 let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
@@ -2695,6 +2699,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let _ = sr_bias_ran;
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
                 crate::cardzones::own(list, "layer: DLSS upscale");
+                crate::cardprofile::foreign(list, "layer: DLSS upscale");
                 let sr_reset = reset || crate::rr::switching(false);
                 let (result, sr_reset) = {
                     let _held = lock();
@@ -2729,8 +2734,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
-        for &(res, from, to) in &moved {
-            crate::barriers::title_transition(list, res as usize, u32::MAX, to, from);
+        {
+            let _batch = crate::barriers::defer_scope(list);
+            for &(res, from, to) in &moved {
+                crate::barriers::title_transition(list, res as usize, u32::MAX, to, from);
+            }
         }
 
         if code == FFX_OK {

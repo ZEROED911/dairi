@@ -106,7 +106,7 @@ export function report(s) {
   const m=s.memory, curve=m.filter((_,i)=>i%Math.ceil(m.length/6)===0||i===m.length-1)
   const top=t=>Object.entries(t).sort((a,b)=>b[1].sum-a[1].sum).slice(0,10)
   const selected=Object.entries(s.metrics)
-    .filter(([k])=>k in goals||/^(secs|frames|severe_hitches|image_boost_ups|psos_live|pso_waits|frame_variance_us2|first_post_startup_ms|over_100ms|over_250ms|commit_sweeps|compute_submissions|barrier_calls_saved|(?:logger|log|pso_post|heap_direct|heap_snapshot|pad|aim|map_pan|thin|scheduler|timer|frame_generation|gameplay|latency)_\w+)$/.test(k))
+    .filter(([k])=>k in goals||/^(secs|frames|severe_hitches|image_boost_ups|psos_live|pso_waits|frame_variance_us2|first_post_startup_ms|over_100ms|over_250ms|commit_sweeps|compute_submissions|barrier_calls_saved|host_async_queue|title_async_setting|async_preserved|(?:graphics|compute)_(?:overlap_submissions|wait_\w+)|barrier_batch_\w+|(?:logger|log|pso_post|heap_direct|heap_snapshot|pad|aim|map_pan|thin|scheduler|timer|frame_generation|gameplay|latency)_\w+)$/.test(k))
     .filter(([k])=>!(/^latency_(avg|p99|most)_ms$/.test(k)&&unavailableLatency(s)))
   return [
     'Lines '+s.line+'-'+s.end+' '+s.id+' '+s.status+' limit='+(s.limit??'?'),

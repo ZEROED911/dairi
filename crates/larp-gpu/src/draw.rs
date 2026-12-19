@@ -3753,6 +3753,7 @@ impl State {
     /// pipeline, and graphics fixed-function state is replayed before the next
     /// graphics draw.
     pub(crate) fn after_foreign(&mut self, _list: &HostList) {
+        _list.note_texture_scope(true);
         self.mark_replay_needed(true);
     }
 
@@ -4155,6 +4156,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        list.note_texture_scope(p.stages.iter().any(|stage| stage.reads_title_heap(0)));
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -8735,6 +8737,9 @@ fn readable(
         }
     };
     let view = placed.unwrap_or(view);
+    if matches!(view, View::Placed(false, resource, _) if resource[0] != 1) {
+        list.registry_texture_read(staged.and_then(crate::descriptor::stage::Taken::registry_resource));
+    }
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     let fresh;

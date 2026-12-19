@@ -181,28 +181,53 @@ pub(crate) const WHY_SETUP: usize = 4;
 /// on the graphics queue (a wait on the relay's own fence).
 pub(crate) const WHY_FETCH: usize = 5;
 /// The reasons counted.
-#[cfg(feature = "diagnostics")]
 const WHYS: usize = 6;
 
-/// Diagnostics, since the last report, per host queue: the title's
-/// submissions prepared for it, the `ExecuteCommandLists` of their lists,
-/// of them those sent with work of the other queue the card may still run
-/// that the queue was not told to wait for, the waits for the other queue
-/// it was told by reason.
-#[cfg(feature = "diagnostics")]
+/// Lightweight relaxed counters for retail overlap and cross-queue wait reporting.
 static COUNTS: [[std::sync::atomic::AtomicU64; 3 + WHYS]; 2] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3 + WHYS] }; 2];
-/// Diagnostics, since the last report, per host queue: of the submissions
-/// that were told to wait for [`WHY_UNTOLD`] by them, the textures
-/// `crate::host`'s `untold` found in the submissions, and those its
-/// `bracketed` found in the other queue's flights.
-#[cfg(feature = "diagnostics")]
 static UNTOLD: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
-/// Diagnostics, since the last report: the graphics queue's waits for
-/// [`WHY_UNTOLD`] asked by a send of the layer's, by the send's kind (the
-/// `SEND_` places).
-#[cfg(feature = "diagnostics")]
 static UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Observed state of the title's `async_compute_enabled` setting (read-only):
+/// 0 = unknown, 1 = off, 2 = on.
+static TITLE_ASYNC_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Records the title's observed `async_compute_enabled` setting without altering it.
+pub fn observe_title_async(enabled: bool) {
+    TITLE_ASYNC_ENABLED.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn title_async_observed() -> u8 {
+    TITLE_ASYNC_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Snapshot of lifetime submission/overlap/wait totals for `SESSION SUMMARY`.
+/// `[gfx_sent, gfx_overlap, compute_sent, compute_overlap,
+///   gfx_why_title, gfx_why_shared, gfx_why_send, gfx_why_untold, gfx_why_setup,
+///   cmp_why_title, cmp_why_shared, cmp_why_send, cmp_why_untold, cmp_why_setup, cmp_why_fetch]`.
+pub(crate) fn overlap_totals() -> [u64; 15] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let g = &COUNTS[GRAPHICS];
+    let c = &COUNTS[COMPUTE];
+    [
+        g[1].load(Relaxed),
+        g[2].load(Relaxed),
+        c[1].load(Relaxed),
+        c[2].load(Relaxed),
+        g[3 + WHY_TITLE].load(Relaxed),
+        g[3 + WHY_SHARED].load(Relaxed),
+        g[3 + WHY_SEND].load(Relaxed),
+        g[3 + WHY_UNTOLD].load(Relaxed),
+        g[3 + WHY_SETUP].load(Relaxed),
+        c[3 + WHY_TITLE].load(Relaxed),
+        c[3 + WHY_SHARED].load(Relaxed),
+        c[3 + WHY_SEND].load(Relaxed),
+        c[3 + WHY_UNTOLD].load(Relaxed),
+        c[3 + WHY_SETUP].load(Relaxed),
+        c[3 + WHY_FETCH].load(Relaxed),
+    ]
+}
 
 /// The kinds of the layer's sends to the graphics queue that go behind the
 /// compute flights (`crate::host::Host::graphics_send`): the readback
@@ -250,67 +275,48 @@ pub(crate) fn repeated(queue: usize, syncs: bool, worked: bool) {
     let _ = (queue, syncs, worked);
 }
 
-#[cfg(feature = "diagnostics")]
 fn count(queue: usize, at: usize) {
     COUNTS[queue][at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A submission is prepared for host queue `queue` (diagnostics).
+/// A submission is prepared for host queue `queue`.
 pub(crate) fn submitted(queue: usize) {
-    #[cfg(feature = "diagnostics")]
     count(queue, 0);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = queue;
 }
 
 /// A submission's lists went to host queue `queue`; `beside`: the other
 /// queue had work the card may still run that this one was not told to
-/// wait for (diagnostics).
+/// wait for.
 pub(crate) fn sent(queue: usize, beside: bool) {
     if queue == COMPUTE && async_compute() {
         crate::cardprofile::compute_submitted();
     }
-    #[cfg(feature = "diagnostics")]
-    {
-        count(queue, 1);
-        if beside {
-            count(queue, 2);
-        }
+    count(queue, 1);
+    if beside {
+        count(queue, 2);
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (queue, beside);
 }
 
-/// Host queue `queue` was told to wait for the other, for `why`
-/// (diagnostics).
+/// Host queue `queue` was told to wait for the other, for `why`.
 pub(crate) fn waited(queue: usize, why: usize) {
-    #[cfg(feature = "diagnostics")]
     count(queue, 3 + why);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (queue, why);
 }
 
 /// The textures `crate::host`'s `untold` and `bracketed` found for a
 /// submission to host queue `queue`; `waited`: the queue was told to wait
-/// for [`WHY_UNTOLD`] by them (diagnostics).
+/// for [`WHY_UNTOLD`] by them.
 pub(crate) fn untold_textures(queue: usize, found: [u32; 2], waited: bool) {
-    #[cfg(feature = "diagnostics")]
     if waited {
         for (c, n) in UNTOLD[queue].iter().zip(found) {
             c.fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
         }
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (queue, found, waited);
 }
 
 /// The graphics queue was told to wait for [`WHY_UNTOLD`] by a send of the
-/// layer's of `kind` (a `SEND_` place; diagnostics).
+/// layer's of `kind` (a `SEND_` place).
 pub(crate) fn untold_send(kind: usize) {
-    #[cfg(feature = "diagnostics")]
     UNTOLD_SENDS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = kind;
 }
 
 /// A settle waited while compute flights were in the air (diagnostics).
