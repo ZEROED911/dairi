@@ -14,11 +14,16 @@ fn reached(fence: &ID3D12Fence, value: u64) -> bool {
     unsafe { fence.GetCompletedValue() != u64::MAX }
 }
 
-pub(crate) fn prove(device: ID3D12Device) {
+pub(crate) fn prove<H>(
+    device: ID3D12Device,
+    pipeline: &crate::pipeline::host::HostPipeline,
+    view_heap: impl Fn() -> (crate::object::This, H),
+) {
     assert!(texture_fences_enabled() && crate::queues::async_compute());
     assert!(HOST.set(Some(create_queues(device.clone(), true).unwrap())).is_ok());
     let host = host().unwrap();
-    let heap = crate::descriptor::host::HostHeap::new(false, 64).unwrap();
+    let (title, _owner) = view_heap();
+    let heap = crate::descriptor::heap(title).host().unwrap();
     let mut submitted = host.submitted.lock().unwrap();
     let info: ID3D12InfoQueue = device.cast().unwrap();
     // SAFETY: resources and allocators outlive both queue fences. Each row is
@@ -164,7 +169,7 @@ pub(crate) fn prove(device: ID3D12Device) {
                         )]);
                     } else {
                         list.CopyTextureRegion(&row, 0, 0, 0, &tex, None);
-                        if index == 0 {
+                        if broad && index == 0 {
                             if let Some(run) = &compute {
                                 run.note_gpu_work();
                                 run.list.CopyTextureRegion(&row, 0, 0, 0, &tex, None);
@@ -288,20 +293,53 @@ pub(crate) fn prove(device: ID3D12Device) {
                 let mut second = crate::draw::State::default();
                 let mut old = None;
                 let stale = broad && !deferred;
+                let table = crate::descriptor::heap(title).handle(0).unwrap();
+                let mut layout = [0u32; 8];
+                layout[2] = 1 | 1 << 24;
+                let results = (!broad).then(|| [0, 1].map(|_| make(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..buffer },
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )));
                 let images = crate::descriptor::stage::replay_rotation(
                     [&keep[0].0, &keep[1].0],
-                    |step, record| match step {
-                        0 => {
-                            let slot = first.replay_table_read(
-                                if stale { &next } else { &run }, &heap, record,
-                                !stale, broad && deferred, None,
-                            );
-                            old = Some(slot);
-                            slot
+                    table,
+                    |step, record| {
+                        if let Some(results) = &results {
+                            // Only State::bind may register these reads. A manual
+                            // entry here would mask missing dependencies.
+                            let (state, list) = match step {
+                                0 => (&mut first, &run),
+                                1 => (&mut second, &next),
+                                _ => return None,
+                            };
+                            crate::tablefill::filled(table, layout.as_ptr() as u64);
+                            state.set_heaps(&[title]);
+                            state.set_table(true, 0, table);
+                            assert!(state.bind(list, pipeline, true));
+                            let result = &results[step];
+                            list.list.SetComputeRootUnorderedAccessView(2, result.GetGPUVirtualAddress());
+                            list.list.Dispatch(8, 2, 1);
+                            list.list.ResourceBarrier(&[transition(
+                                result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            )]);
+                            list.list.CopyResource(&outputs[step], result);
+                            list.note_gpu_work();
+                            return None;
                         }
-                        1 => second.replay_table_read(&next, &heap, record, false, false, None),
-                        _ if stale => first.replay_table_read(&run, &heap, record, true, false, old),
-                        _ => old.unwrap(),
+                        Some(match step {
+                            0 => {
+                                let slot = first.replay_table_read(
+                                    if stale { &next } else { &run }, heap, record,
+                                    !stale, broad && deferred, None,
+                                );
+                                old = Some(slot);
+                                slot
+                            }
+                            1 => second.replay_table_read(&next, heap, record, false, false, None),
+                            _ if stale => first.replay_table_read(&run, heap, record, true, false, old),
+                            _ => old.unwrap(),
+                        })
                     },
                 );
                 next.close();
@@ -327,8 +365,9 @@ pub(crate) fn prove(device: ID3D12Device) {
                 assert!(pending > after[COMPUTE]);
                 let before = host.waited.lock().unwrap()[GRAPHICS];
                 host.mip_dependencies(std::iter::once(&keep[1].0));
+                let independent_list = if broad { keep[1].2.1.clone() } else { Some(next.list.cast().unwrap()) };
                 let free = host
-                    .send_lists(&mut submitted, GRAPHICS, &[keep[1].2.1.clone()], None)
+                    .send_lists(&mut submitted, GRAPHICS, &[independent_list], None)
                     .unwrap();
                 host.sends_signal(&mut submitted, true);
                 let progressed = if broad {
@@ -373,6 +412,7 @@ pub(crate) fn prove(device: ID3D12Device) {
                     );
                 }
                 verify(&outputs[0], &inputs[0]);
+                if !broad { verify(&outputs[1], &inputs[1]); }
                 let done = host
                     .send_lists(&mut submitted, COMPUTE, &reads, None)
                     .unwrap();

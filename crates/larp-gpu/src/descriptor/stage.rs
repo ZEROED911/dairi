@@ -1538,7 +1538,8 @@ fn live_ref<'a, T>(p: *const T) -> &'a T {
 #[cfg(test)]
 pub(crate) fn replay_rotation(
     resources: [&ID3D12Resource; 2],
-    mut bind: impl FnMut(usize, super::DecodedRecord) -> u32,
+    table: u64,
+    mut bind: impl FnMut(usize, super::DecodedRecord) -> Option<u32>,
 ) -> [Arc<crate::texevents::Hosted>; 2] {
     use windows::Win32::Graphics::Direct3D12::*;
     use crate::texevents::{Hosted, handle_shape, handle_shows};
@@ -1553,13 +1554,12 @@ pub(crate) fn replay_rotation(
     let view = View::Placed(false, key, desc);
     let [i, generation] = super::words_for(view.clone());
     handle_shows(handle, key, 0, shape.clone(), images[0].clone());
-    let mut words = [0u64; 4];
-    super::write_words(words.as_mut_ptr() as u64, i, generation, Some(carry(&view, i, generation)));
-    let decode = || super::record_from_words(words).unwrap();
+    super::write_words(table, i, generation, Some(carry(&view, i, generation)));
+    let decode = || super::record_from_words(super::record_words(table)).unwrap();
     let old = bind(0, decode());
     handle_shows(handle, key, 0, shape, images[1].clone());
     let new = bind(1, decode());
-    assert_ne!(old, new);
+    if old.is_some() { assert_ne!(old, new); }
     bind(2, decode());
     images
 }

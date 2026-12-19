@@ -354,10 +354,85 @@ mod tests {
         }
     }
 
+    fn image_shader(profile: &str, hlsl: &str) -> Vec<u8> {
+        let compiler = std::env::var_os("DAIRI_TEST_DXC").unwrap_or_else(|| "dxc.exe".into());
+        let dir = std::env::temp_dir().join(format!("dairi-image-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("image.hlsl");
+        let binary = dir.join("image.dxil");
+        std::fs::write(&source, hlsl).unwrap();
+        assert!(std::process::Command::new(compiler).args(["-T", profile, "-E", "main", "-Fo"])
+            .arg(&binary).arg(&source).status().unwrap().success());
+        let bytes = std::fs::read(&binary).unwrap();
+        std::fs::remove_file(binary).unwrap();
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        bytes
+    }
+
+    fn image_root(device: &ID3D12Device, output: bool) -> ID3D12RootSignature {
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let range = D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, ..Default::default() };
+        let params = [
+            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 1, ..Default::default() } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &range } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1::default() },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+        ];
+        let root_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: 2 + u32::from(output), pParameters: params.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, ..Default::default() } } };
+        let root: ID3D12RootSignature = unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeVersionedRootSignature(&root_desc, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize())).unwrap()
+        };
+        root
+    }
+
     #[test]
     #[ignore = "isolated graphics and compute queues with GPU validation"]
     fn prove_texture_upload_order() {
-        crate::host::upload_order::prove(choose_device());
+        let device = choose_device();
+        let root = image_root(&device, true);
+        let cs = image_shader("cs_6_6", r#"
+            cbuffer Input : register(b0) { uint offset; };
+            ByteAddressBuffer words : register(t0);
+            RWByteAddressBuffer result : register(u0);
+            [numthreads(8, 8, 1)]
+            void main(uint3 id : SV_DispatchThreadID) {
+                Texture2D<uint> image = ResourceDescriptorHeap[words.Load(offset / 8)];
+                result.Store(4 * (64 * id.y + id.x), image.Load(int3(id.xy, 0)));
+            }"#);
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr().cast(), BytecodeLength: cs.len() },
+            ..Default::default()
+        };
+        // SAFETY: root and bytecode stay alive until creation returns.
+        let pso: ID3D12PipelineState = unsafe {
+            let result = device.CreateComputePipelineState(&desc);
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            result.unwrap()
+        };
+        let pipeline = crate::pipeline::host::HostPipeline {
+            compute: true, mesh: false, pso_unk: pso.cast().ok(), pso, root_unk: root.cast().ok(), root,
+            stages: vec![crate::pipeline::replay_image_stage(true)], slots: 0, inputs: [].into(), input_ranges: [(0, 0); 32],
+            rects: crate::pipeline::host::RectMode::None, name: "mip-read".into(), state: String::new(), samples: 1,
+            sample_mask: u32::MAX, quad_stage: false, card_name: OnceLock::new(), group_base: None,
+        };
+        crate::host::upload_order::prove(device, &pipeline, || {
+            let heap = Texture(crate::descriptor::replay_view_heap());
+            (heap.0, heap)
+        });
     }
 
     #[test]
@@ -825,47 +900,13 @@ mod tests {
     #[test]
     #[ignore = "D3D12 image table replay benchmark (requires DXC)"]
     fn bench_translated_image_replay() {
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
         crate::host::wait_test_support::DEVICE.set(choose_device()).unwrap();
         crate::host::set_offline_probe(true);
         let host = crate::host::host().unwrap();
         let device = &host.device;
-        let compiler = std::env::var_os("DAIRI_TEST_DXC").unwrap_or_else(|| "dxc.exe".into());
-        let dir = std::env::temp_dir().join(format!("dairi-image-replay-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("image.hlsl");
-        let binary = dir.join("image.dxil");
-        std::fs::write(&source, "cbuffer Input: register(b0) { uint offset; };\nByteAddressBuffer words:register(t0);\nfloat main():SV_Target { Texture2D<float> image = ResourceDescriptorHeap[words.Load(offset / 8)]; return image.Load(int3(0,0,0)); }").unwrap();
-        assert!(std::process::Command::new(&compiler).arg("-T").arg("ps_6_6").arg("-E").arg("main")
-            .arg("-Fo").arg(&binary).arg(&source).status().unwrap().success());
-        let ps = std::fs::read(&binary).unwrap();
-        std::fs::write(&source, "float4 main(uint n:SV_VertexID):SV_Position { return float4(n==2?3:-1,n==1?3:-1,0,1); }").unwrap();
-        assert!(std::process::Command::new(&compiler).arg("-T").arg("vs_6_6").arg("-E").arg("main")
-            .arg("-Fo").arg(&binary).arg(&source).status().unwrap().success());
-        let vs = std::fs::read(&binary).unwrap();
-        std::fs::remove_file(binary).unwrap();
-        std::fs::remove_file(source).unwrap();
-        std::fs::remove_dir(dir).unwrap();
-        let range = D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1,
-            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, ..Default::default() };
-        let params = [
-            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 1, ..Default::default() } },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
-            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &range } },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
-        ];
-        let root_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
-            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                NumParameters: params.len() as u32, pParameters: params.as_ptr(),
-                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, ..Default::default() } } };
-        let root: ID3D12RootSignature = unsafe {
-            let mut blob: Option<ID3DBlob> = None;
-            D3D12SerializeVersionedRootSignature(&root_desc, &mut blob, None).unwrap();
-            let blob = blob.unwrap();
-            device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize())).unwrap()
-        };
+        let ps = image_shader("ps_6_6", "cbuffer Input: register(b0) { uint offset; };\nByteAddressBuffer words:register(t0);\nfloat main():SV_Target { Texture2D<float> image = ResourceDescriptorHeap[words.Load(offset / 8)]; return image.Load(int3(0,0,0)); }");
+        let vs = image_shader("vs_6_6", "float4 main(uint n:SV_VertexID):SV_Position { return float4(n==2?3:-1,n==1?3:-1,0,1); }");
+        let root = image_root(device, false);
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())), VS: code(&vs), PS: code(&ps),
