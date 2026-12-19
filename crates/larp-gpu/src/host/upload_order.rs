@@ -18,6 +18,7 @@ pub(crate) fn prove(device: ID3D12Device) {
     assert!(texture_fences_enabled() && crate::queues::async_compute());
     assert!(HOST.set(Some(create_queues(device.clone(), true).unwrap())).is_ok());
     let host = host().unwrap();
+    let heap = crate::descriptor::host::HostHeap::new(false, 64).unwrap();
     let mut submitted = host.submitted.lock().unwrap();
     let info: ID3D12InfoQueue = device.cast().unwrap();
     // SAFETY: resources and allocators outlive both queue fences. Each row is
@@ -282,21 +283,33 @@ pub(crate) fn prove(device: ID3D12Device) {
             }
             if mip {
                 let run = compute.unwrap();
-                let mut current = None;
+                let next = host.new_list_for(false).unwrap();
+                let mut first = crate::draw::State::default();
+                let mut second = crate::draw::State::default();
+                let mut old = None;
+                let stale = broad && !deferred;
                 let images = crate::descriptor::stage::replay_rotation(
-                    &device,
                     [&keep[0].0, &keep[1].0],
-                    |old, new| {
-                        current = Some(staged(crate::draw::registry_resource(Some(new))));
-                        run.note_texture_scope(broad && deferred);
-                        if !broad || !deferred {
-                            run.registry_texture_read(crate::draw::registry_resource((!broad).then_some(old)));
+                    |step, record| match step {
+                        0 => {
+                            let slot = first.replay_table_read(
+                                if stale { &next } else { &run }, &heap, record,
+                                !stale, broad && deferred, None,
+                            );
+                            old = Some(slot);
+                            slot
                         }
+                        1 => second.replay_table_read(&next, &heap, record, false, false, None),
+                        _ if stale => first.replay_table_read(&run, &heap, record, true, false, old),
+                        _ => old.unwrap(),
                     },
                 );
-                let current = current.unwrap();
+                next.close();
+                let current = Touch::of(&[&next], None, &PreludeNotes::default(), 0);
+                assert!(!current.registry_unknown, "unresolved rotated SRV");
+                assert!(!current.indexed_textures, "unexpected indexed stage");
                 assert!(current.names_mip(std::iter::once(&keep[1].0)));
-                assert!(!current.names_mip(std::iter::once(&keep[0].0)));
+                assert_eq!(stale, current.names_mip(std::iter::once(&keep[0].0)));
                 // Exercise both source and destination hazards.
                 let (src, dst) = if deferred { (0, 1) } else { (1, 0) };
                 // Delay a real read of A. Only a precise binding can exclude B.
@@ -344,7 +357,7 @@ pub(crate) fn prove(device: ID3D12Device) {
                 assert!(reached(&host.fences[COMPUTE], pending));
                 host.settle(&mut submitted, WHY_READ);
                 assert_eq!(line().lists, 0);
-                assert_eq!(observed, Some((pending, broad && deferred, broad && !deferred, !broad, false)));
+                assert_eq!(observed, Some((pending, broad && deferred, stale, !stale, false)));
                 assert_eq!(progressed, !broad);
                 assert!(blocked);
                 assert!(before < pending);

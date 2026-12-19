@@ -4160,7 +4160,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        list.note_texture_scope(p.stages.iter().any(|stage| stage.reads_title_heap(0)));
+        bind_texture_scope(list, &p.stages);
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -8674,6 +8674,43 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
         DEPTH_READ
     } else {
         DEPTH_WRITE
+    }
+}
+
+#[inline]
+fn bind_texture_scope(list: &HostList, stages: &[crate::pipeline::host::Stage]) {
+    list.note_texture_scope(stages.iter().any(|stage| stage.reads_title_heap(0)));
+}
+
+#[cfg(test)]
+impl State {
+    pub(crate) fn replay_table_read(
+        &mut self,
+        list: &HostList,
+        heap: &crate::descriptor::host::HostHeap,
+        record: DecodedRecord,
+        compute: bool,
+        indexed: bool,
+        stale: Option<u32>,
+    ) -> u32 {
+        let mut stage = crate::pipeline::replay_stage(compute);
+        stage.walks_listed = indexed;
+        bind_texture_scope(list, &[stage]);
+        let live = self.live.begin();
+        self.seen.begin(list, live);
+        if let Some(word) = stale {
+            // Revisit a captured entry whose staged slot has since rotated.
+            self.read_entry(list, word, Some(record), ResourceType::Srv);
+            return word;
+        }
+        let here = crate::descriptor::stage::region_in(&heap.heap);
+        assert!(here);
+        let entry = self.list_entry(
+            list, Some(0), heap, std::ptr::from_ref(heap) as usize, here,
+            ResourceType::Srv, true, None, Some(record),
+        ).expect("staged SRV");
+        assert!(crate::descriptor::stage::numbered(entry.word).is_some());
+        entry.word
     }
 }
 

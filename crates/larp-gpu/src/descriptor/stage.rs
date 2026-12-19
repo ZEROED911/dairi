@@ -1537,26 +1537,11 @@ fn live_ref<'a, T>(p: *const T) -> &'a T {
 // Isolated process. Use the real placed-record cache and its retirement list.
 #[cfg(test)]
 pub(crate) fn replay_rotation(
-    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
     resources: [&ID3D12Resource; 2],
-    visit: impl FnOnce(&Taken, &Taken),
+    mut bind: impl FnMut(usize, super::DecodedRecord) -> u32,
 ) -> [Arc<crate::texevents::Hosted>; 2] {
     use windows::Win32::Graphics::Direct3D12::*;
     use crate::texevents::{Hosted, handle_shape, handle_shows};
-    if heap().is_none() {
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // SAFETY: the staging region retains the whole heap.
-        unsafe {
-            let slots: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: kind,
-                NumDescriptors: BLOCK,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                ..Default::default()
-            }).unwrap();
-            use_region(&slots, slots.GetCPUDescriptorHandleForHeapStart().ptr,
-                device.GetDescriptorHandleIncrementSize(kind), 0, BLOCK, None);
-        }
-    }
     let handle = crate::mips::HANDLE | (1 << 24) | 17;
     let key = [3, 0, 0, 0, 64, 0, 16, 0x10001, 42, 1, 0, 1, 0, 0];
     let shape = handle_shape(&key, 0).unwrap();
@@ -1565,23 +1550,17 @@ pub(crate) fn replay_rotation(
     desc[..6].copy_from_slice(&[42, 4, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, 0, 1]);
     desc[10] = handle as u32;
     desc[11] = (handle >> 32) as u32;
-    let [i, generation] = super::words_for(View::Placed(false, key, desc));
-    let take = |make| {
-        let Got::Staged(view) = take_placed(i, generation, make) else { panic!("placed SRV missing") };
-        view
-    };
+    let view = View::Placed(false, key, desc);
+    let [i, generation] = super::words_for(view.clone());
     handle_shows(handle, key, 0, shape.clone(), images[0].clone());
-    let mut recording = Live::default();
-    recording.begin();
-    let old = take(true);
-    assert_eq!(take(false).index(), old.index());
+    let mut words = [0u64; 4];
+    super::write_words(words.as_mut_ptr() as u64, i, generation, Some(carry(&view, i, generation)));
+    let decode = || super::record_from_words(words).unwrap();
+    let old = bind(0, decode());
     handle_shows(handle, key, 0, shape, images[1].clone());
-    let new = take(true);
-    assert_ne!(old.index(), new.index());
-    assert_eq!(take(false).index(), new.index());
-    assert_eq!(old.registry_resource(), Some(resources[0]));
-    assert_eq!(new.registry_resource(), Some(resources[1]));
-    visit(&old, &new);
+    let new = bind(1, decode());
+    assert_ne!(old, new);
+    bind(2, decode());
     images
 }
 
