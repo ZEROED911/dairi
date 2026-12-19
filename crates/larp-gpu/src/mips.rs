@@ -669,6 +669,11 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
+#[cfg(test)]
+pub(crate) fn replay_copy(from: Arc<Hosted>, into: Arc<Hosted>) {
+    queue([Op::Copy { from, into, subresources: vec![(0, 0)] }]);
+}
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }

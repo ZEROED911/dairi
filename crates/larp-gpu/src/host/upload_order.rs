@@ -16,7 +16,8 @@ fn reached(fence: &ID3D12Fence, value: u64) -> bool {
 
 pub(crate) fn prove(device: ID3D12Device) {
     assert!(texture_fences_enabled() && crate::queues::async_compute());
-    let host = create_queues(device.clone(), true).unwrap();
+    assert!(HOST.set(Some(create_queues(device.clone(), true).unwrap())).is_ok());
+    let host = host().unwrap();
     let mut submitted = host.submitted.lock().unwrap();
     let info: ID3D12InfoQueue = device.cast().unwrap();
     // SAFETY: resources and allocators outlive both queue fences. Each row is
@@ -63,7 +64,15 @@ pub(crate) fn prove(device: ID3D12Device) {
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             ..buffer
         };
-        for (deferred, mip) in [(false, false), (true, false), (false, true), (true, true)] {
+        // Repeat the mip rows with incomplete binding information in both directions.
+        for (deferred, mip, broad) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
             let gate: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let mut keep = Vec::new();
             let mut collisions = Vec::new();
@@ -213,7 +222,8 @@ pub(crate) fn prove(device: ID3D12Device) {
                 .unwrap();
             let independent = reached(&host.fences[COMPUTE], first);
             let reader_b = staged(Some(&keep[1].0));
-            let unknown = staged(None);
+            let unknown = staged(crate::draw::registry_resource(None));
+            assert!(unknown.registry_unknown && unknown.registry_textures.is_empty());
             let indexed = Touch {
                 indexed_textures: true,
                 ..Default::default()
@@ -224,7 +234,8 @@ pub(crate) fn prove(device: ID3D12Device) {
                     marks[1]
                 );
             }
-            host.compute_lists(&reader_b, 0, 0, false);
+            let fallback = if deferred { &indexed } else { &unknown };
+            host.compute_lists(if broad { fallback } else { &reader_b }, 0, 0, false);
             // Reverse direction uses the same selector as graphics_send.
             let matches = |t: &Touch| t.names_mip(std::iter::once(&keep[0].0));
             let flights = [(1, Some(&reader)), (2, Some(&reader_b))];
@@ -264,12 +275,12 @@ pub(crate) fn prove(device: ID3D12Device) {
             }
             if mip {
                 let mut views = Vec::new();
-                crate::descriptor::stage::replay_rotation(
+                let images = crate::descriptor::stage::replay_rotation(
                     &device,
                     [&keep[0].0, &keep[1].0],
                     |old, new| {
                         for view in [old, new] {
-                            views.push(staged(view.registry_resource()));
+                            views.push(staged(crate::draw::registry_resource(Some(view))));
                         }
                     },
                 );
@@ -278,22 +289,9 @@ pub(crate) fn prove(device: ID3D12Device) {
                 assert!(current.names_mip(std::iter::once(&keep[1].0)));
                 assert!(!current.names_mip(std::iter::once(&keep[0].0)));
                 // Exercise both source and destination hazards.
-                let alloc: ID3D12CommandAllocator = device
-                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                    .unwrap();
-                let copy: ID3D12GraphicsCommandList = device
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
-                    .unwrap();
                 let (src, dst) = if deferred { (0, 1) } else { (1, 0) };
-                copy.CopyResource(&keep[dst].0, &keep[src].0);
-                copy.ResourceBarrier(&[transition(
-                    &keep[dst].0,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COMMON,
-                )]);
-                copy.Close().unwrap();
-                // Delay a real read of A.
-
+                // Delay a real read of A. Only a precise binding can exclude B.
+                let touch = if !broad { previous } else if deferred { indexed } else { unknown };
                 host.queues[COMPUTE].Wait(&gate, 2).unwrap();
                 let pending = host
                     .send_lists(&mut submitted, COMPUTE, &reads[..1], None)
@@ -309,7 +307,7 @@ pub(crate) fn prove(device: ID3D12Device) {
                     back: vec![],
                     closed: vec![],
                     backs: vec![],
-                    touch: Some(FlightTouch::Ready(Box::new(previous))),
+                    touch: Some(FlightTouch::Ready(Box::new(touch))),
                     layers: vec![],
                     sent_at: Default::default(),
                 }));
@@ -319,26 +317,27 @@ pub(crate) fn prove(device: ID3D12Device) {
                     .send_lists(&mut submitted, GRAPHICS, &[keep[1].2.1.clone()], None)
                     .unwrap();
                 host.sends_signal(&mut submitted, true);
-                let progressed = reached(&host.fences[GRAPHICS], free);
+                let progressed = if broad {
+                    host.fences[GRAPHICS].GetCompletedValue() >= free
+                } else {
+                    reached(&host.fences[GRAPHICS], free)
+                };
                 let unrelated = host.waited.lock().unwrap()[GRAPHICS];
-                host.mip_dependencies([&keep[src].0, &keep[dst].0].into_iter());
+                crate::mips::replay_copy(images[src].clone(), images[dst].clone());
+                host.mips_send(submitted[GRAPHICS] + 1, None);
                 let dependency = host.waited.lock().unwrap()[GRAPHICS];
-                let copied = host
-                    .send_lists(
-                        &mut submitted,
-                        GRAPHICS,
-                        &[Some(copy.cast().unwrap())],
-                        None,
-                    )
-                    .unwrap();
                 host.sends_signal(&mut submitted, true);
+                let copied = submitted[GRAPHICS];
+                assert!(copied > free);
                 let blocked = host.fences[GRAPHICS].GetCompletedValue() < copied;
                 gate.Signal(2).unwrap();
                 assert!(reached(&host.fences[GRAPHICS], submitted[GRAPHICS]));
                 assert!(reached(&host.fences[COMPUTE], pending));
                 assert!(matches!(line().line.pop(), Some(Late::Run(f)) if f.fence == pending));
-                assert!(progressed && blocked);
-                assert_eq!(before, unrelated);
+                assert_eq!(progressed, !broad);
+                assert!(blocked);
+                assert!(before < pending);
+                assert_eq!(unrelated, if broad { pending } else { before });
                 assert_eq!(dependency, pending);
                 for view in [&current, &staged(Some(&alias))] {
                     assert_eq!(

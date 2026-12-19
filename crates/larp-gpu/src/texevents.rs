@@ -775,6 +775,17 @@ pub(crate) enum Maker {
 }
 
 impl Hosted {
+    // Existing replay images are already populated and return to COMMON.
+    #[cfg(test)]
+    pub(crate) fn replay_image(texture: &ID3D12Resource, key: [u32; 14]) -> Arc<Self> {
+        // SAFETY: a live committed replay texture.
+        let mut image = Self::described(unsafe { texture.GetDesc() }, key, MIP_HANDLE);
+        image.rest = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
+        assert!(image.made.set(Some((texture.clone(), 0))).is_ok());
+        image.set_sent(1);
+        Arc::new(image)
+    }
+
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {

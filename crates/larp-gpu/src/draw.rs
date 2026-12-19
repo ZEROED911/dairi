@@ -8677,6 +8677,13 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
     }
 }
 
+#[inline]
+pub(crate) fn registry_resource(staged: Option<&crate::descriptor::stage::Taken>)
+    -> Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>
+{
+    staged.and_then(crate::descriptor::stage::Taken::registry_resource)
+}
+
 /// `staged`: the staged view the list took for `view`. What its making
 /// resolved is used in place of resolving the view again: a buffer view's
 /// copy (`crate::descriptor::stage`'s `Answer`), and what a use of a texture
@@ -8742,7 +8749,7 @@ fn readable(
     };
     let view = placed.unwrap_or(view);
     if matches!(view, View::Placed(false, resource, _) if resource[0] != 1) {
-        list.registry_texture_read(staged.and_then(crate::descriptor::stage::Taken::registry_resource));
+        list.registry_texture_read(registry_resource(staged));
     }
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
@@ -9579,4 +9586,3 @@ mod draw_storm_tests {
         assert!(spares.is_empty());
     }
 }
-
